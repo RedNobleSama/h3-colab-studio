@@ -1,0 +1,312 @@
+"""Local HTTP server for H3 Colab Studio Web Console & REST API."""
+from __future__ import annotations
+
+import json
+import mimetypes
+import re
+import threading
+import time
+import urllib.parse
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from .comfy_client import COMFY, MONITOR
+from .config import (
+    LIBRARY_DIR,
+    OUTPUTS_DIR,
+    STATIC_DIR,
+    THUMBS_DIR,
+    ensure_dirs,
+    load_config,
+    public_config,
+    save_config,
+)
+from .jobs import (
+    add_asset_bytes,
+    cancel_job,
+    delete_asset,
+    delete_job,
+    list_assets,
+    refresh_jobs,
+    run_rewrite,
+    save_output_to_library,
+    submit_image_job,
+    submit_video_job,
+)
+from .rewriter import guides_status, sync_official_guides, test_provider
+
+RANGE_RE = re.compile(r"bytes=(\d+)-(\d*)")
+
+
+class StudioHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        # Keep terminal clean unless debugging
+        pass
+
+    def _send_json(self, data: Any, status: int = 200) -> None:
+        raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_error(self, message: str, status: int = 400) -> None:
+        self._send_json({"ok": False, "error": message}, status=status)
+
+    def _read_json(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            return {}
+        raw = self.rfile.read(length)
+        return json.loads(raw.decode("utf-8"))
+
+    def _serve_file(self, path: Path, cache: str = "no-cache") -> None:
+        if not path.is_file():
+            self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
+            return
+        total = path.stat().st_size
+        mime = mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+        range_hdr = self.headers.get("Range")
+
+        if range_hdr:
+            m = RANGE_RE.match(range_hdr.strip())
+            if m:
+                start = int(m.group(1))
+                end = int(m.group(2)) if m.group(2) else total - 1
+                end = min(end, total - 1)
+                if start <= end < total:
+                    length = end - start + 1
+                    self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                    self.send_header("Content-Type", mime)
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
+                    self.send_header("Content-Length", str(length))
+                    self.send_header("Cache-Control", cache)
+                    self.end_headers()
+                    with open(path, "rb") as fh:
+                        fh.seek(start)
+                        remaining = length
+                        while remaining > 0:
+                            chunk = fh.read(min(65536, remaining))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            remaining -= len(chunk)
+                    return
+
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", mime)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(total))
+        self.send_header("Cache-Control", cache)
+        self.end_headers()
+        with open(path, "rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+
+    def _safe_under(self, base: Path, rel: str) -> Path | None:
+        name = urllib.parse.unquote(rel).lstrip("/")
+        if "/" in name or "\\" in name or ".." in name:
+            return None
+        target = (base / name).resolve()
+        if target.parent != base.resolve():
+            return None
+        return target
+
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        try:
+            if path == "/" or path == "/index.html":
+                self._serve_file(STATIC_DIR / "index.html")
+                return
+            if path.startswith("/static/"):
+                target = self._safe_under(STATIC_DIR, path[len("/static/"):])
+                if not target:
+                    self.send_error(403)
+                    return
+                self._serve_file(target)
+                return
+            if path.startswith("/media/library/"):
+                target = self._safe_under(LIBRARY_DIR, path[len("/media/library/"):])
+                if not target:
+                    self.send_error(403)
+                    return
+                self._serve_file(target, cache="public, max-age=3600")
+                return
+            if path.startswith("/media/thumbs/"):
+                target = self._safe_under(THUMBS_DIR, path[len("/media/thumbs/"):])
+                if not target:
+                    self.send_error(403)
+                    return
+                self._serve_file(target, cache="public, max-age=3600")
+                return
+            if path.startswith("/media/outputs/"):
+                target = self._safe_under(OUTPUTS_DIR, path[len("/media/outputs/"):])
+                if not target:
+                    self.send_error(403)
+                    return
+                self._serve_file(target, cache="public, max-age=3600")
+                return
+
+            if path == "/api/config":
+                cfg = load_config()
+                self._send_json({
+                    "ok": True,
+                    "config": public_config(cfg),
+                    "ws_connected": MONITOR.connected,
+                    "ws_url": MONITOR.connected_url,
+                    "guides": guides_status(),
+                })
+                return
+            if path == "/api/assets":
+                self._send_json({"ok": True, "assets": list_assets()})
+                return
+            if path == "/api/jobs":
+                self._send_json({"ok": True, "jobs": refresh_jobs(), "ws_connected": MONITOR.connected})
+                return
+
+            self._send_error("未知接口", status=404)
+        except Exception as exc:
+            self._send_error(str(exc), status=500)
+
+    def do_POST(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        try:
+            if path == "/api/assets/upload":
+                length = int(self.headers.get("Content-Length") or 0)
+                if length <= 0:
+                    self._send_error("空文件")
+                    return
+                raw_name = urllib.parse.unquote(self.headers.get("X-Filename") or "upload.png")
+                data = self.rfile.read(length)
+                item = add_asset_bytes(raw_name, data)
+                self._send_json({"ok": True, "asset": item})
+                return
+
+            body = self._read_json()
+
+            if path == "/api/config":
+                prev_url = load_config().get("colab_url", "")
+                cfg = save_config(body)
+                if cfg.get("colab_url", "") != prev_url:
+                    MONITOR.notify_url_changed()
+                self._send_json({"ok": True, "config": public_config(cfg)})
+                return
+
+            if path == "/api/colab/check":
+                url = str(body.get("colab_url") or load_config().get("colab_url") or "")
+                if body.get("save") and url:
+                    save_config({"colab_url": url})
+                    MONITOR.notify_url_changed()
+                info = COMFY.check_connection(url)
+                self._send_json(info)
+                return
+
+            if path == "/api/colab/free":
+                url = load_config().get("colab_url", "")
+                COMFY.free_memory(url)
+                self._send_json({"ok": True})
+                return
+
+            if path == "/api/rewriter/test":
+                cfg = load_config()
+                res = test_provider(cfg, str(body.get("provider") or ""), body.get("conf"))
+                self._send_json(res)
+                return
+
+            if path == "/api/guides/sync":
+                res = sync_official_guides(force=bool(body.get("force", True)))
+                self._send_json({"ok": True, "result": res, "guides": guides_status()})
+                return
+
+            if path == "/api/rewrite":
+                res = run_rewrite(body)
+                self._send_json({"ok": True, **res})
+                return
+
+            if path == "/api/generate/video":
+                job = submit_video_job(body)
+                self._send_json({"ok": True, "job": job})
+                return
+
+            if path == "/api/generate/image":
+                job = submit_image_job(body)
+                self._send_json({"ok": True, "job": job})
+                return
+
+            m = re.fullmatch(r"/api/jobs/([^/]+)/cancel", path)
+            if m:
+                cancel_job(urllib.parse.unquote(m.group(1)))
+                self._send_json({"ok": True})
+                return
+
+            m = re.fullmatch(r"/api/jobs/([^/]+)/to-library", path)
+            if m:
+                asset = save_output_to_library(urllib.parse.unquote(m.group(1)))
+                self._send_json({"ok": True, "asset": asset})
+                return
+
+            self._send_error("未知接口", status=404)
+        except ValueError as exc:
+            self._send_error(str(exc), status=400)
+        except Exception as exc:
+            self._send_error(str(exc), status=500)
+
+    def do_DELETE(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        try:
+            m = re.fullmatch(r"/api/assets/([^/]+)", path)
+            if m:
+                delete_asset(urllib.parse.unquote(m.group(1)))
+                self._send_json({"ok": True})
+                return
+            m = re.fullmatch(r"/api/jobs/([^/]+)", path)
+            if m:
+                delete_job(urllib.parse.unquote(m.group(1)))
+                self._send_json({"ok": True})
+                return
+            self._send_error("未知接口", status=404)
+        except Exception as exc:
+            self._send_error(str(exc), status=500)
+
+
+def _background_poller(stop_event: threading.Event) -> None:
+    while not stop_event.is_set():
+        try:
+            refresh_jobs()
+        except Exception:
+            pass
+        stop_event.wait(4.0)
+
+
+def run_server(host: str = "127.0.0.1", port: int = 8190) -> None:
+    ensure_dirs()
+    if not MONITOR.is_alive():
+        MONITOR.start()
+    stop_event = threading.Event()
+    poller = threading.Thread(target=_background_poller, args=(stop_event,), daemon=True)
+    poller.start()
+
+    httpd = ThreadingHTTPServer((host, port), StudioHandler)
+    print(f"H3 Colab Studio Web Console running at http://{host}:{port}", flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down H3 Colab Studio...")
+    finally:
+        stop_event.set()
+        httpd.server_close()

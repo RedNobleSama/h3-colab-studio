@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>H3 Colab Studio · 本地控制台</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">H3</div>
+      <div>
+        <div class="brand-title">H3 Colab Studio</div>
+        <div class="brand-sub">本地素材与控制台 · Colab GPU 云端算力</div>
+      </div>
+    </div>
+
+    <div class="colab-bar">
+      <div class="status-dot" id="connDot" title="未连接"></div>
+      <input
+        id="colabUrlInput"
+        type="text"
+        placeholder="粘贴 Colab ③ 输出的 https://xxxx.trycloudflare.com 链接"
+        autocomplete="off"
+      />
+      <button class="btn btn-primary" id="btnCheckColab">连接检测</button>
+      <button class="btn btn-ghost" id="btnFreeMem" title="卸载 Colab ComfyUI 显存缓存">释放显存</button>
+      <button class="btn btn-ghost" id="btnOpenSettings">⚙ 设置</button>
+    </div>
+  </header>
+
+  <div class="cap-strip" id="capStrip">
+    <span class="cap-hint" id="gpuSummary">尚未连接 Colab 算力端 — 请先运行 <code>colab/H3_Colab_Worker.ipynb</code> 并将链接贴到上方。</span>
+    <div class="cap-badges" id="capBadges"></div>
+  </div>
+
+  <main class="studio-grid">
+    <!-- Left: Local Asset Library -->
+    <section class="panel library-panel">
+      <div class="panel-header">
+        <h2>本地素材库</h2>
+        <label class="btn btn-sm btn-secondary upload-btn">
+          + 上传素材
+          <input type="file" id="assetFileInput" multiple accept="image/*,video/*,audio/*" hidden />
+        </label>
+      </div>
+
+      <div class="dropzone" id="dropZone">
+        拖拽图片 / 视频 / 音频到此，自动保存在本地 <code>data/library</code>
+      </div>
+
+      <div class="filter-row" id="assetFilters">
+        <button class="chip active" data-kind="all">全部</button>
+        <button class="chip" data-kind="image">图片</button>
+        <button class="chip" data-kind="video">视频</button>
+        <button class="chip" data-kind="audio">音频</button>
+      </div>
+
+      <div class="asset-list" id="assetList"></div>
+    </section>
+
+    <!-- Center: Composer Workspace -->
+    <section class="panel composer-panel">
+      <div class="mode-tabs" id="modeTabs">
+        <button class="tab active" data-mode="ref">参考生视频 / 数字人</button>
+        <button class="tab" data-mode="frames">首尾帧生视频</button>
+        <button class="tab" data-mode="text">纯文生视频</button>
+        <button class="tab" data-mode="image">P-H3 生图 / 修图</button>
+      </div>
+
+      <!-- Mode-specific reference area -->
+      <div class="tray-box" id="trayBox">
+        <div class="tray-header">
+          <span id="trayTitle">当前引用素材（点击左侧素材加入；点击标签插入提示词）</span>
+          <button class="btn-link" id="btnClearTray">清空</button>
+        </div>
+        <div class="tray-items" id="trayItems">
+          <div class="empty-hint">暂未选择素材。Ref2VA 支持最多 9 图 / 3 视频 / 3 音频；勾选视频「延伸」可无缝续写原片。</div>
+        </div>
+      </div>
+
+      <div class="frames-box hidden" id="framesBox">
+        <div class="frame-slot" id="firstSlot">
+          <div class="slot-label">首帧 (First Frame · 0.0s)</div>
+          <div class="slot-body" id="firstSlotBody">从左侧点击图片设为首帧</div>
+        </div>
+        <div class="frame-slot" id="lastSlot">
+          <div class="slot-label">尾帧 (Last Frame · 结束帧)</div>
+          <div class="slot-body" id="lastSlotBody">从左侧点击图片设为尾帧（可选）</div>
+        </div>
+      </div>
+
+      <!-- Prompt Box -->
+      <div class="field">
+        <div class="field-head">
+          <label for="promptInput">创意描述 / 提示词</label>
+          <span class="muted" id="promptHint">支持中文描述 + @图片1 / @视频1 / @音频1 引用，可一键用外部 LLM 改写为 H3 规范英文</span>
+        </div>
+        <textarea
+          id="promptInput"
+          rows="5"
+          placeholder="例如：@图片1 中的女孩坐在午后阳光洒进的咖啡馆窗边，微笑着面向镜头，用温柔的语气说中文台词：「你好呀，今天过得开心吗？」镜头缓缓推进，背景有轻柔的爵士吉他。"
+        ></textarea>
+      </div>
+
+      <!-- Rewrite action + Final Prompt -->
+      <div class="rewrite-bar">
+        <button class="btn btn-accent" id="btnRewrite">✨ AI 改写为 H3 规范提示词</button>
+        <span class="muted" id="rewriteStatus">使用设置中的 Gemini / OpenAI 接口，不占用 Colab 显存</span>
+      </div>
+
+      <details class="final-prompt-details" id="finalPromptDetails">
+        <summary>
+          <span>最终送出提示词（可手动微调；留空则直接使用上方描述）</span>
+          <span class="badge-count" id="finalWordCount">0 words</span>
+        </summary>
+        <textarea
+          id="finalPromptInput"
+          rows="7"
+          placeholder="点击「AI 改写」后会填充完整 H3 规范提示词，也可直接粘贴现成的英文 H3 提示词..."
+        ></textarea>
+        <div class="details-actions">
+          <button class="btn-link" id="btnClearFinalPrompt">清空最终提示词</button>
+        </div>
+      </details>
+
+      <!-- Video Params -->
+      <div class="params-grid" id="videoParams">
+        <label class="param">
+          <span>时长 (<b id="secVal">10</b> 秒)</span>
+          <input type="range" id="secondsInput" min="4" max="15" step="1" value="10" />
+        </label>
+        <label class="param">
+          <span>画幅比例</span>
+          <select id="aspectInput">
+            <option value="16:9">16:9 横屏</option>
+            <option value="9:16">9:16 竖屏</option>
+            <option value="1:1">1:1 方形</option>
+            <option value="4:3">4:3</option>
+            <option value="3:4">3:4</option>
+            <option value="21:9">21:9 电影宽幅</option>
+            <option value="auto">跟随参考/首帧</option>
+          </select>
+        </label>
+        <label class="param">
+          <span>短边分辨率</span>
+          <select id="resInput">
+            <option value="480p">480p（更快）</option>
+            <option value="540p" selected>540p（L4 推荐）</option>
+            <option value="720p">720p（高清较慢）</option>
+          </select>
+        </label>
+        <label class="param">
+          <span>生成引擎</span>
+          <select id="engineInput">
+            <option value="enhanced" selected>SelfLift 增强（放大+语义桥）</option>
+            <option value="lite">Lite 6步原生（仅需 37GB 核心）</option>
+          </select>
+        </label>
+        <label class="param" id="speedParam">
+          <span>采样步数</span>
+          <select id="fastInput">
+            <option value="true" selected>快速模式（8 步：4低+4高）</option>
+            <option value="false">精细模式（12 步：6低+6高）</option>
+          </select>
+        </label>
+        <label class="param" id="intensityParam">
+          <span>动作增强 LoRA</span>
+          <select id="intensityInput">
+            <option value="off" selected>关闭（对话/剧情推荐）</option>
+            <option value="low">低强度 (0.6x)</option>
+            <option value="mid">中强度 (1.0x)</option>
+            <option value="high">高强度 (1.3x 动作/打斗)</option>
+          </select>
+        </label>
+        <label class="param">
+          <span>随机种子 (-1 随机)</span>
+          <input type="number" id="seedInput" value="-1" />
+        </label>
+      </div>
+
+      <!-- Image Params -->
+      <div class="params-grid hidden" id="imageParams">
+        <label class="param">
+          <span>长边尺寸</span>
+          <select id="imgSizeInput">
+            <option value="1K">1K (1024)</option>
+            <option value="1.3K" selected>1.3K (1344)</option>
+            <option value="1.6K">1.6K (1664)</option>
+            <option value="2K">2K (2048 · P-H3 推荐)</option>
+            <option value="2.7K">2.7K (2720)</option>
+          </select>
+        </label>
+        <label class="param">
+          <span>画幅比例</span>
+          <select id="imgAspectInput">
+            <option value="auto" selected>自动（跟随主图 / 1:1）</option>
+            <option value="16:9">16:9</option>
+            <option value="9:16">9:16</option>
+            <option value="1:1">1:1</option>
+            <option value="4:3">4:3</option>
+            <option value="3:4">3:4</option>
+          </select>
+        </label>
+        <label class="param">
+          <span>随机种子 (-1 随机)</span>
+          <input type="number" id="imgSeedInput" value="-1" />
+        </label>
+      </div>
+
+      <div class="submit-row">
+        <button class="btn btn-primary btn-lg" id="btnGenerate">🚀 提交到 Colab GPU 生成</button>
+      </div>
+    </section>
+
+    <!-- Right: Jobs & Local Outputs -->
+    <section class="panel jobs-panel">
+      <div class="panel-header">
+        <h2>任务与本地成品</h2>
+        <span class="muted" id="jobsCount">0 条记录</span>
+      </div>
+      <div class="job-list" id="jobList"></div>
+    </section>
+  </main>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop hidden" id="settingsModal">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>⚙ H3 Colab Studio 设置</h3>
+        <button class="btn-icon" id="btnCloseSettings">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="settings-section">
+          <h4>1. 外部 LLM 提示词改写（Gemini / OpenAI 兼容）</h4>
+          <label class="field-inline">
+            <span>默认改写服务</span>
+            <select id="setProvider">
+              <option value="gemini">Google Gemini API</option>
+              <option value="openai">OpenAI 兼容接口（OpenAI / DeepSeek / OpenRouter / 本地）</option>
+            </select>
+          </label>
+
+          <div class="subcard">
+            <div class="subcard-head">
+              <strong>Gemini</strong>
+              <span class="key-pill" id="geminiKeyPill">未设置 Key</span>
+            </div>
+            <label class="field-stack">
+              <span>API Key（留空保持已存密钥；仅保存在本地 <code>data/secrets.json</code>）</span>
+              <div class="inline-row">
+                <input type="password" id="setGeminiKey" placeholder="AIza..." autocomplete="off" />
+                <button class="btn btn-sm btn-ghost" id="btnClearGeminiKey">清除</button>
+              </div>
+            </label>
+            <label class="field-stack">
+              <span>模型名称</span>
+              <div class="inline-row">
+                <input type="text" id="setGeminiModel" list="geminiModelsList" placeholder="gemini-2.5-flash" />
+                <datalist id="geminiModelsList"></datalist>
+                <button class="btn btn-sm btn-secondary" id="btnTestGemini">验证并拉取模型</button>
+              </div>
+            </label>
+            <div class="test-msg" id="geminiTestMsg"></div>
+          </div>
+
+          <div class="subcard">
+            <div class="subcard-head">
+              <strong>OpenAI 兼容端點</strong>
+              <span class="key-pill" id="openaiKeyPill">未设置 Key</span>
+            </div>
+            <label class="field-stack">
+              <span>Base URL</span>
+              <input type="text" id="setOpenaiBase" placeholder="https://api.openai.com/v1" />
+            </label>
+            <label class="field-stack">
+              <span>API Key（本地服务可留空）</span>
+              <div class="inline-row">
+                <input type="password" id="setOpenaiKey" placeholder="sk-..." autocomplete="off" />
+                <button class="btn btn-sm btn-ghost" id="btnClearOpenaiKey">清除</button>
+              </div>
+            </label>
+            <label class="field-stack">
+              <span>模型名称</span>
+              <div class="inline-row">
+                <input type="text" id="setOpenaiModel" list="openaiModelsList" placeholder="gpt-4o-mini" />
+                <datalist id="openaiModelsList"></datalist>
+                <button class="btn btn-sm btn-secondary" id="btnTestOpenai">验证并拉取模型</button>
+              </div>
+            </label>
+            <div class="test-msg" id="openaiTestMsg"></div>
+          </div>
+        </div>
+
+        <div class="settings-section">
+          <h4>2. MiniMax H3 官方提示词规范指南</h4>
+          <div class="inline-row between">
+            <span class="muted" id="guidesStatusText">检查中...</span>
+            <button class="btn btn-sm btn-secondary" id="btnSyncGuides">从 Hugging Face 同步官方指南</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" id="btnCancelSettings">取消</button>
+        <button class="btn btn-primary" id="btnSaveSettings">保存设置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Prompt viewer modal -->
+  <div class="modal-backdrop hidden" id="promptModal">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>任务提示词详情</h3>
+        <button class="btn-icon" id="btnClosePromptModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <pre class="prompt-pre" id="promptModalBody"></pre>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" id="btnCopyPromptModal">复制全文</button>
+        <button class="btn btn-primary" id="btnOkPromptModal">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toasts"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
