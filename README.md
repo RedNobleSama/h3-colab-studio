@@ -2,6 +2,8 @@
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/RedNobleSama/h3-colab-studio/blob/main/colab/H3_Colab_Worker.ipynb)
 
+**日常使用推荐[一格启动版](colab/H3_Quick_Start.ipynb)**。保存到自己的 Google Drive，选择 GPU，运行唯一的代码单元。首次准备环境和模型，之后自动检查并复用。上方徽章打开的是分步版。
+
 基于 [dseditor/minimax-h3-colab](https://github.com/dseditor/minimax-h3-colab) 重构的 **「本地 Web 控制台 + CLI + Google Colab GPU 算力后端」** 项目：
 
 - **算力在 Colab**。在 Google Colab（推荐 L4 GPU）运行一个 ComfyUI 实例。MiniMax H3 视频、P-H3-Image 生图/修图、Stable Diffusion XL 和 SD 1.5 生图及[人物 LoRA 训练](#训练专属人物-lora)共用一个 Cloudflare 地址和一条任务队列，按顺序使用 GPU。
@@ -16,7 +18,12 @@
 h3-colab-studio/
 ├── colab/
 │   ├── H3_Colab_Worker.ipynb      # 上传到 Google Colab 运行的算力端笔记本
+│   ├── H3_Quick_Start.ipynb       # 单格启动，默认启用 Drive 持久化与权重直连
 │   ├── build_notebook.py          # Notebook 生成与语法校验脚本
+│   ├── studio_runtime.py          # 环境兼容检查、安装与本地工作目录
+│   ├── runtime_cache.py           # 私人环境归档、校验和恢复
+│   ├── model_cache.py             # 模型增量下载、Drive 直连与本地复制
+│   ├── reconnect.py               # 复用已启动的实例，重启前检查队列
 │   ├── worker_auth.py             # 保护 HTTP、文件传输和 WebSocket 的 ComfyUI 节点
 │   ├── lora_inputs.py             # 逐图编码人物训练数据和说明
 │   ├── lora_export.py             # 导出、安装与 Google Drive 备份和恢复
@@ -60,6 +67,10 @@ h3-colab-studio/
 
 ### 第 1 步：在 Google Colab 拉起 GPU 算力后端
 
+**一格启动**。将 [H3_Quick_Start.ipynb](colab/H3_Quick_Start.ipynb) 上传到 [Google Colab](https://colab.research.google.com/)，保存一份私人副本。选择 L4 或 A100，按需要勾选模型并保存设置。运行唯一的代码单元，按提示授权挂载 Drive。首次要下载所选模型并建立环境缓存，等待输出算力地址，再进行第 2 步。以后重新分配 GPU 时仍运行这一格即可。
+
+**分步启动**。需要单独控制安装、缓存、启动或查看诊断日志时，按下列步骤操作。
+
 1. 将 [`colab/H3_Colab_Worker.ipynb`](colab/H3_Colab_Worker.ipynb) 上传到 [Google Colab](https://colab.research.google.com/)（或推送到你的 GitHub 仓库后从 GitHub 打开）。
 2. 点击顶部 **代码执行程序 → 更改运行时类型**，选择 **L4 GPU**（A100 也可；T4 不支持 int8 ConvRot 权重）。
 3. （建议）点击左侧栏「🔑 密钥」，添加 Hugging Face 只读令牌 `HF_TOKEN` 并开启笔记本访问权限。
@@ -67,6 +78,23 @@ h3-colab-studio/
    - **①**：校验 GPU/驱动并安装 ComfyUI + 三个增强节点（`SelfLift`、`Semantic Bridge`、`Motion Context`）。
    - **②**：下载 H3 核心模型（约 37 GB）。默认同时下载增强套件（约 13 GB）、P-H3 生图（约 10 GB）和 SDXL（约 7 GB）。可以按需取消勾选或添加 SD 1.5。只处理已有视频时，可取消勾选 `INSTALL_H3` 和 `INSTALL_SDXL`，再勾选下文所需的增强模型。
    - **③** 启动 ComfyUI，默认生成随机访问口令。先复制弹窗里的口令，再复制输出的 `https://xxxx.trycloudflare.com` 地址。忘记复制时，可在当前 Colab 运行时的新单元格执行 `show_colab_token()` 再次查看随机口令。
+
+#### 持久化选项与空间
+
+默认的 H3 核心、增强套件、P-H3 和 SDXL 权重约 **67 GB**，环境归档、额外模型和备份另占空间。只做 SDXL 生图可取消 `INSTALL_H3`，权重约 7 GB。只用 SDXL 生图接 H3 视频、用不到 P-H3 时，可取消 `INSTALL_IMAGE`，节省约 10 GB。首次缓存仍需实例磁盘临时存放下载中的单个模型。
+
+| 运行场景 | 启动时的行为 |
+| --- | --- |
+| 同一个 Python 内核，原服务正常且设置未变 | 一格版检查本机服务和隧道进程，显示原地址，沿用口令和任务队列。若公网地址失效，等任务完成并下载成品后勾选 `RESTART_WORKER` 重跑。 |
+| 新实例，基础环境兼容 | 读取 `MyDrive/H3_environment/worker.tar.gz`，校验并恢复到本地，检查 CUDA 和核心依赖。命中时跳过 Git、pip 和隧道程序下载。新实例会生成新地址，请在工作台重新连接。 |
+| 已缓存模型 | 默认一格版开启 `DRIVE_DIRECT`，通过本地文件链接读取 `MyDrive/H3_models`，已有本机副本优先。首次加载或切换大模型仍会读取 Drive。Drive 较慢或容易断连时，取消此项，先复制权重到实例磁盘。 |
+| 首次使用旧版模型缓存 | 沿用 `H3_models` 目录，首次校验可能耗时。后续按文件大小、修改时间和校验记录复用。勾选 `VERIFY_DRIVE_MODELS` 可强制复核，损坏文件会保留为 `.previous` 副本。 |
+| 更换 Python 基础环境、固定版本或环境归档损坏 | 重新准备环境，模型独立复用。若要主动更新节点，留空 `NODE_REVISIONS_JSON` 并勾选 `REBUILD_ENV` 运行一次。维护选项用完后取消勾选。 |
+| 挂载失败、Drive 写入失败 | 一格版挂载失败会先停止。写入模型失败会保留本地副本并暂停后续下载。检查挂载和剩余空间后重跑。只需要临时运行时，可用分步版关闭所有 Drive 选项。 |
+
+分步版默认关闭持久化。在 ① 勾选 `PERSIST_STUDIO` 即可同时缓存环境和模型，② 可另选 `DRIVE_DIRECT`。只需缓存模型时，在 ② 单独勾选 `USE_DRIVE_CACHE`。若旧实例仍有尚未备份的模型，先在旧实例的原工作目录运行新版 ② 并打开 `USE_DRIVE_CACHE`，确认已保存再释放实例。
+
+**隐私与边界**。根据 [Colab 官方说明](https://research.google.com/colaboratory/faq.html)，托管虚拟机会因空闲或寿命限制被回收。缓存不会保留 GPU、显存、运行中的任务、隧道或尚未下载的成品。环境包使用原安装路径，依赖匹配的 Colab 基础镜像，包含可执行代码。仅使用自己生成且未共享的私人缓存。SHA-256 可发现传输损坏，无法证明第三方提供的归档可信。应用的工作目录、人物素材和访问口令均不纳入环境包。人物 LoRA 仍需单独开启 `USE_DRIVE_LORAS` 和训练时的备份选项。
 
 ### 第 2 步：启动本地 Web 控制台
 
@@ -219,7 +247,7 @@ python3 -m pip install -e .  # 首次使用时安装依赖
 1. 点素材库上方的 **AI 视频增强**，拖入视频、选择已有素材或已下载的成片。也可直接从视频任务卡进入。导入文件只会存到本地素材库。
 2. 先试一段 4–6 秒的视频。三个功能可单独开启或组合，执行顺序为口型同步 → 高清修复 → 智能补帧。点 **提交到 Colab** 后，工作台重新检查目标节点和模型，再将这次选中的视频和配音上传到该算力端。原片帧率须在 1–120 fps 内，使用 trycloudflare.com 时单个上传文件限 95 MiB。手机拍摄的旋转视频、奇数尺寸和可识别的变帧率视频会先在本机转换。
 3. 结果作为独立的 MP4 任务保存。下载时核对尺寸、帧率、时长和音轨，失败可重试下载。点击 **增强前后对比**，用同一进度条播放或拖动，勾选 **滑动对比** 可查看局部细节。只播放增强版声音。要继续对比，请保留原始素材或来源任务。增强版也可以继续做本地后期。
-4. 如显存不足，先试 720p 或单独补帧。口型同步的独立环境和权重不会随 Drive 模型缓存恢复。关闭 Colab 后，已下载的成片仍可播放和对比。
+4. 如显存不足，先试 720p 或单独补帧。启用 Drive 模型缓存后，口型同步的独立环境和权重保存在 `MyDrive/H3_latentsync`。启动时会把它们恢复到实例磁盘，并核对权重校验值。关闭 Colab 后，已下载的成片仍可播放和对比。
 
 ```bash
 # 只读检查两种已选能力，不提交 GPU 任务
@@ -402,6 +430,8 @@ python3 colab/smoke_worker.py --require seedvr2 --require rife
 ---
 
 ## 离线测试
+
+修改算力端脚本后，运行 `python3 colab/build_notebook.py` 同时生成分步版和一格版。测试会比较两份笔记本与生成器的结果，并模拟首次启动、换机恢复、原实例重连和缓存异常。
 
 在项目根目录运行以下检查。Python 测试使用独立临时目录和模拟的远程接口，有 FFmpeg 和 FFprobe 时会实际验证续写尾帧、音画时长、分段生成管线和 150 秒拼接。SD 测试通过本地模拟 ComfyUI 验证模型发现、工作流提交、批量候选、图片下载与重试、人物档案、分段人物参考及首帧传递，使用小型测试文件核对 Colab 下载和校验逻辑。前端测试使用 Node.js 内置测试工具。
 

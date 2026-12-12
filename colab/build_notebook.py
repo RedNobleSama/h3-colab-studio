@@ -5,14 +5,22 @@ Run:
     python3 colab/build_notebook.py
 
 Output:
-    colab/H3_Colab_Worker.ipynb
+    colab/H3_Colab_Worker.ipynb and colab/H3_Quick_Start.ipynb
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import re
+import textwrap
 from pathlib import Path
 
 COLAB_DIR = Path(__file__).resolve().parent
+MODEL_CACHE_SRC = (COLAB_DIR / "model_cache.py").read_text(encoding="utf-8")
+ARCHIVE_SRC = (COLAB_DIR / "runtime_cache.py").read_text(encoding="utf-8")
+RUNTIME_SRC = (COLAB_DIR / "studio_runtime.py").read_text(encoding="utf-8")
+RECONNECT_SRC = (COLAB_DIR / "reconnect.py").read_text(encoding="utf-8")
+INSTALLER_ID = hashlib.sha256((ARCHIVE_SRC + RUNTIME_SRC).encode()).hexdigest()
 FIX_SRC = (COLAB_DIR / "userdata_slash_fix.py").read_text(encoding="utf-8")
 AUTH_SRC = (COLAB_DIR / "worker_auth.py").read_text(encoding="utf-8")
 ENHANCE_FILES = {
@@ -56,7 +64,8 @@ CELLS = [
 - 默认安装 [SDXL 1.0 Base](https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/blob/main/sd_xl_base_1.0.safetensors)（6.94 GB）。可选 [SD 1.5 镜像](https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5)（4.27 GB）。两个模型均可公开下载。
 - 在本地控制台点 **用 SD 生成人物图**。选好成品后点 **用作人物参考**，填写动作和场景，再提交 H3 视频。每段都会引用这张人物图，开场构图可自由变化。
 - **AI 视频增强** 可单独运行。在 ② 选高清修复、智能补帧或口型同步。只做后期可取消 `INSTALL_H3` 和 `INSTALL_SDXL`，然后在工作台选择本地视频。
-- 模型保存在 Colab，素材库、任务记录和下载的成品保存在本地电脑。
+- **跨实例复用**。在 ① 勾选 `PERSIST_STUDIO` 开启环境和模型缓存，② 可选 `DRIVE_DIRECT`，按需从 Drive 加载模型。请使用私人 Drive，提前预留模型与环境所需空间，保管好含可执行代码的环境归档。
+- 日常启动也可使用同目录的 `H3_Quick_Start.ipynb`。它将前三步合并为一格，默认启用持久化和模型直连。
 
 | 步骤 | 操作 |
 |---|---|
@@ -76,7 +85,14 @@ CELLS = [
     code(
         "#@title ① 环境检查 + 安装 ComfyUI 与 H3 增强节点\n"
         "FIX_SRC = " + repr(FIX_SRC) + "\n"
-        """# 可选：复现此前安装的节点版本。填入上次输出的 JSON，留空使用仓库当前版本。
+        "ARCHIVE_SRC = " + repr(ARCHIVE_SRC) + "\n"
+        "RUNTIME_SRC = " + repr(RUNTIME_SRC) + "\n"
+        "INSTALLER_ID = " + repr(INSTALLER_ID) + "\n"
+        """#@markdown **持久化环境和模型** · 首次挂载私人 Drive，保存 ComfyUI、节点、Python 增量依赖和隧道程序。② 会同时启用模型缓存。不要共享环境缓存目录。
+PERSIST_STUDIO = False  #@param {type:"boolean"}
+#@markdown **更新或重建环境** · 仅持久化时生效，重新安装并更新缓存，保留模型。完成后取消勾选。
+REBUILD_ENV = False  #@param {type:"boolean"}
+#@markdown **固定版本** · 可填上次输出的仓库版本 JSON。留空沿用缓存，重建时获取当前版本。
 NODE_REVISIONS_JSON = ""  #@param {type:"string"}
 import json, os, re, shutil, subprocess, sys, torch
 from pathlib import Path
@@ -103,86 +119,49 @@ if int(drv.split(".")[0]) < 580:
 if free_gb < 55:
     print("⚠️ 可用空间有限。② 会根据已安装文件和选中的套件估算所需的新增空间。")
 
-print("✅ 环境检查通过，开始安装...")
+print("✅ 环境检查通过。")
+import types
+_h3_runtime = {}
+exec(RUNTIME_SRC, _h3_runtime)
+pins = _h3_runtime["parse_pins"](NODE_REVISIONS_JSON)
+_H3_DRIVE_ACTIVE = False
+_h3_cache = None
+if PERSIST_STUDIO:
+    from google.colab import drive
+    try:
+        drive.mount("/content/drive")
+        _h3_cache = Path("/content/drive/MyDrive/H3_environment")
+        if _h3_cache.is_symlink():
+            raise OSError("环境缓存目录不可为软链接。")
+        _h3_cache.mkdir(parents=True, exist_ok=True)
+        _H3_DRIVE_ACTIVE = True
+    except Exception as exc:
+        raise RuntimeError("Drive 挂载或缓存目录不可用。为避免重新下载，已停止。请授权私人 Drive 后重试，或使用分步版关闭持久化。") from exc
+    _h3_archive = types.ModuleType("h3_runtime_cache")
+    exec(ARCHIVE_SRC, _h3_archive.__dict__)
+    sys.modules[_h3_archive.__name__] = _h3_archive
+    Path("/content/h3_runtime_cache.py").write_text(ARCHIVE_SRC, encoding="utf-8")
 
-try:
-    from google.colab import userdata
-    token = userdata.get("HF_TOKEN")
-    if token:
-        os.environ["HF_TOKEN"] = token.strip()
-        print("✅ 已读取 Colab Secret 中的 HF_TOKEN")
-except Exception:
-    print("ℹ️ 未配置 HF_TOKEN，将使用匿名下载（高峰期可能限速）")
-
-
-pins = json.loads(NODE_REVISIONS_JSON or "{}")
-if not isinstance(pins, dict) or any(not isinstance(v, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", v) for v in pins.values()):
-    raise ValueError("请填写由仓库名称和完整 commit SHA 组成的 JSON 对象。")
-revisions = {}
-
-def clone_or_pull(url: str, dest: Path):
-    revision = pins.get(dest.name)
-    if not dest.exists():
-        subprocess.run(["git", "clone", "--depth", "1", url, str(dest)], check=True)
-    elif not revision:
-        subprocess.run(["git", "-C", str(dest), "pull", "--ff-only"], check=False)
-    git = ["git", "-C", str(dest)]
-    if revision:
-        subprocess.run([*git, "fetch", "--depth", "1", "origin", revision], check=True)
-        subprocess.run([*git, "checkout", "--detach", revision], check=True)
-    revisions[dest.name] = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
-
-
-COMFY = Path("/content/ComfyUI")
-clone_or_pull("https://github.com/Comfy-Org/ComfyUI.git", COMFY)
-
-if not (torch.version.cuda or "").startswith("13"):
-    print("安装 CUDA 13 版 PyTorch（int8 ConvRot 必需）...")
-    subprocess.run(
-        [sys.executable, "-m", "pip", "install", "-q",
-         "torch", "torchvision", "torchaudio",
-         "--index-url", "https://download.pytorch.org/whl/cu130"],
-        check=True,
-    )
-
-subprocess.run(
-    [sys.executable, "-m", "pip", "install", "-q",
-     "-r", str(COMFY / "requirements.txt"), "huggingface_hub", "hf_xet"],
-    check=True,
+_H3_COMFY, _H3_PYTHON, _H3_TUNNEL_BIN, revisions = _h3_runtime["prepare"](
+    Path("/content"), _h3_cache, pins, torch.version.cuda, REBUILD_ENV, INSTALLER_ID,
 )
-
-# H3 增强工作流所需的三个核心自定义节点（均不覆盖 PyTorch）
-CUSTOM_NODES = {
-    "minimax-h3-audio-t8": "https://github.com/T8mars/comfyui-minimax-h3-audio-T8",
-    "comfyui-SelfLift": "https://github.com/facok/comfyui-SelfLift",
-    "ComfyUI-H3-Motion-Context": "https://github.com/NikoDemon80/ComfyUI-H3-Motion-Context",
-}
-for name, url in CUSTOM_NODES.items():
-    print(f"安装节点：{name}")
-    clone_or_pull(url, COMFY / "custom_nodes" / name)
-
-if set(pins) - set(revisions):
-    raise ValueError("节点版本 JSON 含未识别的仓库名称，请核对。")
+COMFY = _H3_COMFY
 revision_text = json.dumps(revisions)
 Path("/content/h3-node-revisions.json").write_text(revision_text, encoding="utf-8")
 print("复现版本时可将以下 JSON 填到 NODE_REVISIONS_JSON：")
 print(revision_text)
+print(f"当前工作目录：{COMFY}")
 
-# 修复 Colab 代理下 /userdata/%2F 路径被解码导致的 404
 fix_dir = COMFY / "custom_nodes" / "colab_userdata_slash_fix"
 fix_dir.mkdir(parents=True, exist_ok=True)
 (fix_dir / "__init__.py").write_text(FIX_SRC, encoding="utf-8")
-
-out = subprocess.run(
-    [sys.executable, "-c", "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())"],
-    capture_output=True, text=True
-)
-print("ComfyUI PyTorch:", out.stdout.strip(), out.stderr[-300:])
-print("✅ ① 安装完成，请继续运行 ② 下载模型")
+print("✅ ① 环境就绪，请继续运行 ② 准备模型。")
 """
     ),
     code(
         "#@title ② 下载视频生成、图片与 AI 视频增强模型\n"
+        "ARCHIVE_SRC = " + repr(ARCHIVE_SRC) + "\n"
+        "MODEL_CACHE_SRC = " + repr(MODEL_CACHE_SRC) + "\n"
         "ENHANCE_FILES = " + repr(ENHANCE_FILES) + "\n"
         """#@markdown **H3 核心模型**（约 37 GB）。关闭时同时跳过下方依赖它的增强视频套件和 P-H3-Image。取消勾选不会删除已安装的模型。
 INSTALL_H3 = True  #@param {type:"boolean"}
@@ -201,35 +180,61 @@ INSTALL_SEEDVR2 = False  #@param {type:"boolean"}
 INSTALL_RIFE = False  #@param {type:"boolean"}
 #@markdown **口型同步** · LatentSync 1.6 使用独立 Python 环境，显存 ≥18 GB，预留 18–20 GB 磁盘。含 InsightFace buffalo_l 预训练权重，仅限非商业研究，商用请另核授权。
 INSTALL_LATENTSYNC = False  #@param {type:"boolean"}
-#@markdown **Google Drive 模型缓存**默认关闭。启用后会在 `MyDrive/H3_models` 缓存所选模型（不含 LatentSync 独立环境和权重），请预留相应空间。
+#@markdown **Google Drive 模型缓存** · 勾选或在 ① 启用持久化后，将模型保存到 `MyDrive/H3_models`，口型同步缓存单独存入 `MyDrive/H3_latentsync`。请预留足够空间。
 USE_DRIVE_CACHE = False  #@param {type:"boolean"}
+#@markdown **直接从 Drive 加载模型** · 需启用缓存。新运行时通过软链接免复制，首次推理可能较慢。保留已就绪的本地副本，关闭直连后重跑 ② 可恢复本地读取。
+DRIVE_DIRECT = False  #@param {type:"boolean"}
+#@markdown **强制重新校验 Drive 模型** · 默认首次校验后按文件大小和修改时间复用结果。缓存由他人修改或出现加载错误时建议勾选。
+VERIFY_DRIVE_MODELS = False  #@param {type:"boolean"}
 #@markdown **人物 LoRA 备份与恢复**（可选）。独立于大模型缓存。挂载 Drive 后，训练时可将选中的权重备份到 `MyDrive/H3_character_loras`。请勿共享此目录。
 USE_DRIVE_LORAS = False  #@param {type:"boolean"}
 
-import hashlib, shutil, subprocess, sys, time
+import os, shutil, subprocess, sys, time
 from pathlib import Path
-from huggingface_hub import hf_hub_download
-from safetensors import SafetensorError, safe_open
 
-COMFY = Path("/content/ComfyUI")
+COMFY = Path(globals().get("_H3_COMFY", "/content/ComfyUI"))
 if not COMFY.exists():
     raise RuntimeError("请先运行单元格 ① 安装 ComfyUI。")
 
-for family in ("sdxl", "sd15"):
-    (COMFY / "models" / "loras" / family).mkdir(parents=True, exist_ok=True)
+for folder in (COMFY / "models", COMFY / "models/loras", COMFY / "models/loras/sdxl", COMFY / "models/loras/sd15"):
+    if folder.is_symlink():
+        raise RuntimeError(f"模型目录不可为软链接：{folder}")
+    folder.mkdir(exist_ok=True)
+
 CACHE = None
 LORA_DRIVE = None
-if USE_DRIVE_CACHE or USE_DRIVE_LORAS:
-    from google.colab import drive
-    drive.mount("/content/drive")
-if USE_DRIVE_CACHE:
-    CACHE = Path("/content/drive/MyDrive/H3_models")
-    CACHE.mkdir(parents=True, exist_ok=True)
-if USE_DRIVE_LORAS:
-    root = Path("/content/drive/MyDrive/H3_character_loras")
-    for family in ("sdxl", "sd15"):
-        (root / family).mkdir(parents=True, exist_ok=True)
-    LORA_DRIVE = root
+_drive_ready = bool(globals().get("_H3_DRIVE_ACTIVE", False))
+USE_DRIVE_CACHE = USE_DRIVE_CACHE or _drive_ready
+if (USE_DRIVE_CACHE or USE_DRIVE_LORAS) and not _drive_ready:
+    try:
+        from google.colab import drive
+        drive.mount("/content/drive")
+        _drive_ready = True
+    except Exception as exc:
+        print(f"⚠️ Drive 挂载失败，本次使用临时磁盘，无法备份：{exc}")
+if _drive_ready and USE_DRIVE_CACHE:
+    try:
+        root = Path("/content/drive/MyDrive/H3_models")
+        if root.is_symlink():
+            raise OSError("模型缓存目录不可为软链接。")
+        root.mkdir(parents=True, exist_ok=True)
+        CACHE = root
+    except OSError as exc:
+        if globals().get("_H3_DRIVE_ACTIVE"):
+            raise RuntimeError("Drive 模型缓存目录不可用，已暂停下载。请检查挂载和目录权限。") from exc
+        print(f"⚠️ Drive 模型缓存不可用，本次使用临时磁盘：{exc}")
+if _drive_ready and USE_DRIVE_LORAS:
+    try:
+        root = Path("/content/drive/MyDrive/H3_character_loras")
+        for folder in (root, root / "sdxl", root / "sd15"):
+            if folder.is_symlink():
+                raise OSError("LoRA 备份目录不可为软链接。")
+            folder.mkdir(parents=True, exist_ok=True)
+        LORA_DRIVE = root
+    except OSError as exc:
+        print(f"⚠️ 人物 LoRA 备份目录不可用：{exc}")
+if DRIVE_DIRECT and not CACHE:
+    print("⚠️ 直连需要启用 Drive 模型缓存，本次只使用本地磁盘。")
 
 ASSETS_REPO = "dseditor/minimax-h3-studio-assets"
 
@@ -292,83 +297,29 @@ for selected, repo, folder, name, size, digest in [
         MODEL_CHECKS[name] = size, digest
 
 
-def valid_model(path, name):
-    if not path.is_file():
-        return False
-    if name in MODEL_CHECKS:
-        expected, digest = MODEL_CHECKS[name]
-        if path.stat().st_size != expected:
-            return False
-        check = hashlib.sha256()
-        with path.open("rb") as stream:
-            while chunk := stream.read(8 * 1024 * 1024):
-                check.update(chunk)
-        return check.hexdigest() == digest
-    # H3 文件只读 safetensors 目录，检测截断，不把张量载入内存或显存。
+_hf_checked = False
+def _prepare_hf():
+    global _hf_checked
+    if _hf_checked:
+        return
+    _hf_checked = True
     try:
-        with safe_open(str(path), framework="pt", device="cpu") as weights:
-            return bool(weights.keys())
-    except (SafetensorError, OSError):
-        return False
-
-
-def copy_model(source, dest, *, verify=False):
-    partial = dest.with_name(dest.name + ".part")
-    try:
-        shutil.copyfile(source, partial)
-        if partial.stat().st_size != source.stat().st_size or (verify and not valid_model(partial, dest.name)):
-            raise ValueError(f"模型校验失败：{dest.name}")
-        partial.replace(dest)
-    finally:
-        partial.unlink(missing_ok=True)
-
+        from google.colab import userdata
+        token = userdata.get("HF_TOKEN")
+        if token:
+            os.environ["HF_TOKEN"] = token.strip()
+            print("✅ 已读取 Colab Secret 中的 HF_TOKEN")
+    except Exception:
+        print("ℹ️ 使用匿名下载或现有的 HF 配置。")
 
 t0 = time.time()
-files = [(repo, fname, COMFY / "models" / folder / Path(fname).name) for repo, fname, folder in MODEL_LIST]
-ready = {target for _, _, target in files if valid_model(target, target.name)}
-missing = {target for _, _, target in files} - ready
-required_bytes = sum(MODEL_CHECKS[p.name][0] for p in missing if p.name in MODEL_CHECKS)
-needed = required_bytes
-if any(p.name not in MODEL_CHECKS for p in missing):
-    h3_gb = 37 + (13 if INSTALL_ENHANCED else 0) + (10 if INSTALL_IMAGE else 0)
-    installed = sum(p.stat().st_size for p in ready if p.name not in MODEL_CHECKS)
-    needed += max(0, h3_gb * 10**9 - installed)
-free = shutil.disk_usage(COMFY).free
-print(f"已就绪 {len(ready)}/{len(files)} 个文件，预计新增 {needed/2**30:.1f} GiB，可用 {free/2**30:.1f} GiB。")
-if free < required_bytes:
-    raise RuntimeError("剩余空间不足以添加所选模型，请释放空间或取消勾选后重跑 ②。")
-if missing and free < needed + 3 * 2**30:
-    print("⚠️ 磁盘空间紧张，请为成品和临时文件预留空间，可取消不需要的套件。")
-
-total_bytes = 0
-for repo, fname, target in files:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    cached = CACHE / target.name if CACHE else None
-    cache_ok = cached is not None and cached.is_file()
-    if target in missing and cache_ok:
-        try:
-            print(f"[Drive] 恢复 {target.name}")
-            copy_model(cached, target, verify=True)
-            ready.add(target)
-        except (OSError, ValueError) as exc:
-            print(f"⚠️ 缓存不可用，将从 Hugging Face 下载：{exc}")
-            cache_ok = False
-    if target not in ready:
-        print(f"[HF] 下载 {repo} :: {fname}")
-        got = Path(hf_hub_download(repo_id=repo, filename=fname, local_dir="/content/hf_dl"))
-        if not valid_model(got, target.name):
-            got.unlink(missing_ok=True)
-            raise RuntimeError(f"{target.name} 校验失败，请检查下载源或重新运行 ②。")
-        got.replace(target)
-    sz = target.stat().st_size
-    if cached and (not cache_ok or cached.stat().st_size != sz):
-        try:
-            print(f"[Drive] 备份 {target.name}")
-            copy_model(target, cached)
-        except (OSError, ValueError) as exc:
-            print(f"⚠️ 本地模型可用，Drive 备份未完成：{exc}")
-    total_bytes += sz
-    print(f"  ✓ {target.parent.name:<26} {target.name[:56]:<56} {sz / 2**30:5.2f} GiB")
+_cache_tools = {}
+exec(MODEL_CACHE_SRC, _cache_tools)
+total_bytes, needed = _cache_tools["install_models"](
+    COMFY, MODEL_LIST, MODEL_CHECKS, CACHE, DRIVE_DIRECT, VERIFY_DRIVE_MODELS,
+    37 + (13 if INSTALL_ENHANCED else 0) + (10 if INSTALL_IMAGE else 0),
+    persistent=bool(globals().get("_H3_DRIVE_ACTIVE")), before_download=_prepare_hf,
+)
 
 def install_studio_node(name, filename):
     node_dir = COMFY / "custom_nodes" / name
@@ -380,9 +331,15 @@ if INSTALL_SEEDVR2 or INSTALL_RIFE:
         raise RuntimeError("AI 视频增强需要 FFmpeg，请检查运行环境。")
     install_studio_node("h3_enhance", "ai_enhance.py")
 if INSTALL_LATENTSYNC:
+    _prepare_hf()
+    Path("/content/h3_runtime_cache.py").write_text(ARCHIVE_SRC, encoding="utf-8")
     installer = Path("/content/ai_lipsync_install.py")
     installer.write_text(ENHANCE_FILES["ai_lipsync_install.py"], encoding="utf-8")
-    subprocess.run([sys.executable, str(installer)], check=True)
+    cache_dir = str(CACHE.parent / "H3_latentsync") if CACHE else ""
+    install_env = {}
+    if cache_dir or "H3_LATENTSYNC_CACHE" in os.environ:
+        install_env["env"] = dict(os.environ, H3_LATENTSYNC_CACHE=cache_dir)
+    subprocess.run([str(globals().get("_H3_PYTHON", sys.executable)), str(installer)], check=True, **install_env)
     install_studio_node("h3_latentsync", "ai_lipsync.py")
 
 print(f"\\n✅ 模型就绪！ComfyUI 模型共 {total_bytes / 2**30:.1f} GiB，耗时 {(time.time() - t0) / 60:.1f} 分钟。")
@@ -399,7 +356,7 @@ USE_CUSTOM_TOKEN = False  #@param {type:"boolean"}
 import hashlib, json, os, re, secrets, subprocess, sys, time, urllib.error, urllib.request
 from pathlib import Path
 
-COMFY = Path("/content/ComfyUI")
+COMFY = Path(globals().get("_H3_COMFY", "/content/ComfyUI"))
 if not COMFY.exists():
     raise RuntimeError("请先运行单元格 ① 和 ②。")
 
@@ -416,9 +373,9 @@ if ENABLE_TOKEN:
     else:
         _worker_token = secrets.token_urlsafe(32)
 
-def show_colab_token():
+def show_colab_token(_random_token=ENABLE_TOKEN and not USE_CUSTOM_TOKEN):
     from google.colab import output
-    if ENABLE_TOKEN and not USE_CUSTOM_TOKEN:
+    if _random_token:
         # Show it transiently, without printing it into the saved notebook or logs.
         output.eval_js('''((token) => {
             const label = "复制此次访问令牌到本地控制台";
@@ -480,7 +437,7 @@ def local_request(path):
 comfy_log = open("/content/comfyui.log", "w")
 comfy_proc = subprocess.Popen(
     [
-        sys.executable, "main.py",
+        str(globals().get("_H3_PYTHON", sys.executable)), "main.py",
         "--listen", "127.0.0.1",
         "--port", "8188",
         "--enable-cors-header",
@@ -538,7 +495,7 @@ except Exception as exc:
 print("已安装的生图、视频生成与 AI 视频增强功能共用此 ComfyUI 地址，按队列顺序使用 GPU。")
 
 # 下载并启动 cloudflared（输出写文件，避免 PIPE 缓冲区写满导致通道假死）
-cf_bin = Path("/content/cloudflared")
+cf_bin = Path(globals().get("_H3_TUNNEL_BIN", "/content/cloudflared"))
 if not cf_bin.exists():
     subprocess.run(
         ["wget", "-q", "-O", str(cf_bin),
@@ -551,6 +508,7 @@ cf_log_path = Path("/content/cloudflared.log")
 cf_log_path.write_text("", encoding="utf-8")
 tunnel_proc = subprocess.Popen(
     [str(cf_bin), "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:8188"],
+    env={k: v for k, v in os.environ.items() if k not in ("HF_TOKEN", "H3_COLAB_TOKEN", "H3_AUTH_SHA256")},
     stdout=open(cf_log_path, "a"),
     stderr=subprocess.STDOUT,
 )
@@ -572,7 +530,7 @@ print("\\n" + "=" * 68)
 print("🚀 H3 Colab 算力地址（复制到本地 H3 Colab Studio 顶部连接栏或 CLI）：")
 print(f"   {tunnel_url}")
 print("=" * 68)
-print("⚠️ 保持此 Colab 页面打开即可持续提供算力；切勿公开分享此链接。")
+print("⚠️ 请勿公开分享此链接。Colab 运行时被回收后，需重新启动并更新连接。")
 """
     ),
     code(
@@ -604,10 +562,85 @@ elif OPEN_NATIVE_COMFYUI:
 ]
 
 
-def build(output_path: Path | None = None) -> Path:
-    dest = output_path or (COLAB_DIR / "H3_Colab_Worker.ipynb")
+QUICK_INTRO = """# H3 Colab Studio · 一格启动
+选择 **L4 / A100**，保存笔记本到自己的 Drive。选择需要的模型，运行下方唯一的代码单元，按提示挂载私人 Google Drive。使用上次的设置时，只需运行这一格。
+
+- **首次**准备环境并缓存所选模型。默认 H3、增强套件、P-H3 和 SDXL 约需 **67 GB**，环境另计。只用 SDXL 可关闭 `INSTALL_H3`，只做视频后期可再关闭 `INSTALL_SDXL`。
+- **新实例**从 `MyDrive/H3_environment` 恢复与 Colab 匹配的 Python 依赖和节点。默认直接读取 `H3_models` 中的权重，首次加载模型可能较慢。Drive 较慢时可关闭 `DRIVE_DIRECT`，先把缓存复制到本机磁盘。请勿共享环境缓存或使用他人提供的归档，其中包含可执行程序。
+- **同一实例**重复运行会尝试复用原服务和地址。若地址失效，等任务完成再勾选 `RESTART_WORKER`。仅在需要更新环境时勾选 `REBUILD_ENV`。使用后取消勾选。
+- **连接**将输出的临时地址和口令填入本地工作台，点击「连接检测」。默认生成随机口令，忘记时可在新单元运行 `show_colab_token()`。若要固定口令，在 Colab 密钥设置 `H3_COLAB_TOKEN` 并启用 `USE_CUSTOM_TOKEN`。不要公开链接和密钥。
+"""
+
+
+def quick_cells():
+    """Assemble the same three stages into one form without rerunning a live worker."""
+    options, bodies = {}, []
+    for cell in CELLS[1:4]:
+        lines = []
+        for line in cell["source"].splitlines():
+            if line.startswith(("#@title", "#@markdown")):
+                continue
+            match = re.fullmatch(r'([A-Z_0-9]+) = (.*?)  #@param (.*)', line)
+            if match:
+                name, default, spec = match.groups()
+                options[name] = (default, spec)
+                continue
+            lines.append(line)
+        bodies.append("\n".join(lines))
+    # Keep token protection on in the convenience notebook. Read the old
+    # worker's settings before binding the new ones, including the token mode.
+    fixed = {"ENABLE_TOKEN": "True", "PERSIST_STUDIO": "True", "USE_DRIVE_CACHE": "False"}
+    options["DRIVE_DIRECT"] = ("True", options["DRIVE_DIRECT"][1])
+    labels = {
+        "INSTALL_H3": "H3 核心视频模型约 37 GB，下方增强套件和 P-H3 依赖它。",
+        "INSTALL_ENHANCED": "增强视频套件约 13 GB，P-H3 生图约 10 GB。",
+        "INSTALL_SDXL": "SDXL 约 7 GB，SD 1.5 约 4.3 GB。",
+        "INSTALL_SEEDVR2": "可选视频后期：高清修复、补帧、口型同步。LatentSync 需独立环境，预留 18–20 GB 磁盘，含仅限非商业研究的 InsightFace 权重。",
+        "DRIVE_DIRECT": "直接从 Drive 加载已验证模型。取消后先复制到实例磁盘。",
+        "USE_DRIVE_LORAS": "可选恢复人物 LoRA。训练时还需在工作台单独勾选备份。",
+        "USE_CUSTOM_TOKEN": "可选使用 Colab 密钥 H3_COLAB_TOKEN，默认每次新启动时生成随机访问口令。",
+        "NODE_REVISIONS_JSON": "高级设置：可选固定节点版本 JSON，默认沿用环境缓存。",
+        "VERIFY_DRIVE_MODELS": "维护选项：完整复核模型、重建环境或强制重启。完成后取消勾选。",
+    }
+    order = ["INSTALL_H3", "INSTALL_ENHANCED", "INSTALL_IMAGE", "INSTALL_SDXL", "INSTALL_SD15",
+             "INSTALL_SEEDVR2", "INSTALL_RIFE", "INSTALL_LATENTSYNC", "DRIVE_DIRECT",
+             "USE_DRIVE_LORAS", "USE_CUSTOM_TOKEN", "NODE_REVISIONS_JSON",
+             "VERIFY_DRIVE_MODELS", "REBUILD_ENV", "RESTART_WORKER"]
+    options["RESTART_WORKER"] = ("False", '{type:"boolean"}')
+    if set(options) != set(order) | fixed.keys():
+        raise ValueError("快速启动与分步启动参数未同步。")
+    source = ["#@title 连接算力并启动工作台"]
+    for name in order:
+        if name in labels:
+            source.append("#@markdown " + labels[name])
+        default, spec = options[name]
+        source.append(f"{name} = {default}  #@param {spec}")
+    version = hashlib.sha256("\n".join(bodies).encode()).hexdigest()
+    settings = ", ".join(order[:-3])
+    source += [
+        RECONNECT_SRC, "import hashlib",
+        f"_h3_signature = hashlib.sha256(repr(({version!r}, {settings})).encode()).hexdigest()",
+        "_h3_restart = RESTART_WORKER or REBUILD_ENV or VERIFY_DRIVE_MODELS",
+        "if not reuse_worker(globals(), _h3_signature, restart=_h3_restart):",
+        "    # Stop an idle previous worker before changing the environment it uses.",
+        "    for _proc in ('tunnel_proc', 'comfy_proc'):",
+        "        _old = globals().get(_proc)",
+        "        if _old is not None and _old.poll() is None:",
+        "            _old.terminate()",
+        "            _old.wait(timeout=30)",
+        *[f"    {name} = {value}" for name, value in fixed.items()],
+    ]
+    bodies[0] = bodies[0].replace("请继续运行 ② 准备模型。", "开始检查模型。")
+    bodies[1] = bodies[1].replace("请运行 ③ 重启后端，在工作台点击连接检测以查看已安装的功能。", "正在启动后端…")
+    for body in bodies:
+        source.append(textwrap.indent(body, "    "))
+    source += ["    _h3_start_signature = _h3_signature", ""]
+    return [md(QUICK_INTRO), code("\n".join(source))]
+
+
+def _write(dest: Path, cells: list[dict]) -> Path:
     notebook = {
-        "cells": CELLS,
+        "cells": cells,
         "metadata": {
             "accelerator": "GPU",
             "colab": {"provenance": [], "gpuType": "L4"},
@@ -616,15 +649,26 @@ def build(output_path: Path | None = None) -> Path:
         "nbformat": 4,
         "nbformat_minor": 0,
     }
-    for name, source in {**WORKER_FILES, **ENHANCE_FILES}.items():
+    for name, source in {**WORKER_FILES, **ENHANCE_FILES, "runtime_cache.py": ARCHIVE_SRC,
+                         "model_cache.py": MODEL_CACHE_SRC, "studio_runtime.py": RUNTIME_SRC,
+                         "reconnect.py": RECONNECT_SRC}.items():
         compile(source, name, "exec")
-    for idx, cell in enumerate(CELLS):
+    for idx, cell in enumerate(cells):
         if cell["cell_type"] == "code":
             compile(cell["source"], f"{dest.name}:cell{idx}", "exec")
     dest.write_text(json.dumps(notebook, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     return dest
 
 
+def build(output_path: Path | None = None) -> Path:
+    return _write(output_path or COLAB_DIR / "H3_Colab_Worker.ipynb", CELLS)
+
+
+def build_quick(output_path: Path | None = None) -> Path:
+    return _write(output_path or COLAB_DIR / "H3_Quick_Start.ipynb", quick_cells())
+
+
 if __name__ == "__main__":
     out = build()
     print(f"Built {out} ({len(CELLS)} cells)")
+    print(f"Built {build_quick()} (one code cell)")
