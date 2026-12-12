@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
 import json
 import mimetypes
 import os
@@ -19,13 +20,136 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from .config import load_config, normalize_url
+from . import sd
+from .config import checked_worker_token, load_config, normalize_url, worker_token
+from .workflows import (
+    N_IMG_SAMPLER, build_enhanced_video_workflow, build_lite_video_workflow,
+    build_ph3_image_workflow, build_sd_image_workflow,
+)
 
-SAMPLER_NODES = {"397", "54", "isamp"}  # SelfLiftH3Sampler, Lite KSampler, P-H3-Image Sampler
+SAMPLER_NODES = {"397", "54", N_IMG_SAMPLER}  # SelfLift, Lite and both image workflows
 
 
 class ComfyError(RuntimeError):
     """Raised when ComfyUI rejects a request or cannot be reached."""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _open_worker(base: str, req: urllib.request.Request, timeout: int, token: str | None = None):
+    """Apply the exact worker's secret to one request, never to a redirect or URL."""
+    token = worker_token(base) if token is None else checked_worker_token(base, token)
+    try:
+        if not token:
+            return urllib.request.urlopen(req, timeout=timeout)
+        req.add_unredirected_header("Authorization", f"Bearer {token}")
+        return urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            exc.close()
+            raise ComfyError("Colab 拒绝访问，请核对当前地址对应的访问令牌并重新连接。") from None
+        if token:
+            # Untrusted error pages can echo inbound credentials.
+            exc.close()
+            raise ComfyError(f"ComfyUI HTTP {exc.code}，请检查算力地址、模型与节点依赖及 Colab 日志。") from None
+        raise
+
+
+def _sd_loras(catalog: dict[str, Any]) -> list[str]:
+    names = _model_choices(catalog.get("LoraLoader") or {}, "lora_name")
+    return sorted({name for name in names if sd.valid_lora(name)}, key=str.casefold)
+
+
+def _advice(capabilities: dict[str, Any], device: dict[str, Any]) -> list[str]:
+    advice = []
+    if not capabilities["core_h3"]:
+        advice.append("H3 核心模型或节点未就绪。请重新运行 Colab ①②③，检查模型下载和自定义节点日志。")
+    elif not capabilities["motion_context"]:
+        advice.append("分段与延伸视频需要 H3 增强节点和模型。请检查 ① 的安装日志及 ② 的 INSTALL_ENHANCED。")
+    if not capabilities["sd_image"]:
+        advice.append("SD 尚未就绪。请在 ② 勾选 SDXL 或 SD 1.5，并检查 models/checkpoints。")
+    if 0 < (device.get("vram_total") or 0) < 20 * 2**30:
+        advice.append("显存较小。建议先用 SD 1.5，视频尝试 Lite、480p 和短时长，或更换大显存 GPU。")
+    elif "vram_free" in device and (device.get("vram_free") or 0) < 4 * 2**30:
+        advice.append("当前空闲显存较少。可在队列空闲时释放显存，或开启切换模型时自动释放。")
+    return advice
+
+
+def _model_choices(node: dict[str, Any], field: str) -> list[str]:
+    inputs = node.get("input") or {}
+    spec = inputs.get("required", {}).get(field) or inputs.get("optional", {}).get(field)
+    if not isinstance(spec, list) or not spec:
+        return []
+    if isinstance(spec[0], list):
+        return spec[0]
+    if len(spec) > 1 and isinstance(spec[1], dict):
+        return spec[1].get("options") or []
+    return []
+
+
+def _sd_checkpoints(catalog: dict[str, Any]) -> list[str]:
+    choices = _model_choices(catalog.get("CheckpointLoaderSimple") or {}, "ckpt_name")
+    return sorted({name for name in choices if sd.valid_checkpoint(name)}, key=str.casefold)
+
+
+def _capabilities(catalog: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+    """Compare the default workflows against ComfyUI's installed nodes and model choices."""
+    size = (960, 544)
+    lite, *_ = build_lite_video_workflow("", "Ref2VA", {}, seconds=10, size=size, seed=0)
+    enhanced, *_ = build_enhanced_video_workflow(cfg, "", "Ref2VA", {}, seconds=10, size=size, seed=0)
+    ref = {"remote_name": "frame.png"}
+    motion, *_ = build_enhanced_video_workflow(
+        cfg, "", "Ref2VA", {"image": [ref]}, seconds=10, size=size, seed=0, extend_tail_remote="tail.mp4"
+    )
+    ph3, _ = build_ph3_image_workflow(cfg, "", (1024, 1024), [ref], seed=0)
+    checkpoints = _sd_checkpoints(catalog)
+    options = sd.options({"engine": "sdxl"}, has_image=True)
+    sd_graph, _ = build_sd_image_workflow("", (1024, 1024), options, source_image="frame.png", seed=0)
+    sd_graph["empty"] = {"class_type": "EmptyLatentImage", "inputs": {}}
+
+    def missing_items(graph: dict[str, Any]) -> list[str]:
+        missing = set()
+        for node in graph.values():
+            name = node["class_type"]
+            if name not in catalog:
+                missing.add(name)
+                continue
+            if name == "CheckpointLoaderSimple":
+                if not checkpoints:
+                    missing.add("models/checkpoints/*.safetensors")
+                continue
+            if name in ("MiniMaxH3MotionContext", "MiniMaxH3MotionContextTrim"):
+                required = (catalog[name].get("input") or {}).get("required") or {}
+                for key in required.keys() - node["inputs"].keys():
+                    missing.add(f"{name}.{key}")
+                if name == "MiniMaxH3MotionContext":
+                    choices = _model_choices(catalog[name], "hold")
+                    if choices and node["inputs"]["hold"] not in choices:
+                        missing.add(f"{name}.hold=pinned")
+            for field, value in node["inputs"].items():
+                if isinstance(value, str) and value.endswith(".safetensors"):
+                    if value not in _model_choices(catalog[name], field):
+                        missing.add(value)
+        return sorted(missing)
+
+    # The core badge represents shared video weights, not Lite-only sampler nodes.
+    core = {key: node for key, node in lite.items() if node["class_type"] in {"UNETLoader", "VAELoader", "CLIPLoader"}}
+    graphs = {"core_h3": core, "lite": lite, "enhanced": enhanced, "motion_context": motion,
+              "ph3_image": ph3, "sd_image": sd_graph}
+    missing = {name: missing_items(graph) for name, graph in graphs.items()}
+    for engine, filename in sd.DEFAULT_CHECKPOINTS.items():
+        missing[engine] = [*missing["sd_image"], *([] if filename in checkpoints else [filename])]
+    node_names = {node["class_type"] for graph in graphs.values() for node in graph.values()}
+    return {
+        **{name: not entries for name, entries in missing.items()},
+        "sd_checkpoints": checkpoints,
+        "sd_loras": _sd_loras(catalog),
+        "missing": missing,
+        "nodes": {name: name in catalog for name in sorted(node_names)},
+    }
 
 
 class ComfyClient:
@@ -41,7 +165,8 @@ class ComfyClient:
             raise ComfyError("尚未配置 Colab ComfyUI 地址，请先在顶部填入 trycloudflare 链接。")
         return clean
 
-    def request_json(self, url: str, path: str, payload: dict[str, Any] | None = None, timeout: int = 60) -> Any:
+    def request_json(self, url: str, path: str, payload: dict[str, Any] | None = None, timeout: int = 60,
+                     *, token: str | None = None) -> Any:
         base = self._require_url(url)
         data = None if payload is None else json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
@@ -51,7 +176,7 @@ class ComfyClient:
             headers={"Content-Type": "application/json", "User-Agent": "H3-Colab-Studio/0.1"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _open_worker(base, req, timeout, token) as resp:
                 raw = resp.read()
                 if not raw:
                     return {}
@@ -62,83 +187,62 @@ class ComfyClient:
         except urllib.error.URLError as exc:
             raise ComfyError(f"无法连接 Colab ComfyUI（{base}）：{exc.reason}") from exc
 
-    def check_connection(self, url: str) -> dict[str, Any]:
+    def check_connection(self, url: str, *, token: str | None = None) -> dict[str, Any]:
         """Verify reachability, GPU VRAM, and installed H3 enhanced / P-H3-Image capabilities."""
         base = self._require_url(url)
         t0 = time.time()
-        stats = self.request_json(base, "/system_stats", timeout=20)
+        token = worker_token(base) if token is None else checked_worker_token(base, token)
+        stats = self.request_json(base, "/system_stats", timeout=20, token=token)
         latency_ms = int((time.time() - t0) * 1000)
-        devices = stats.get("devices") or []
-        dev = devices[0] if devices else {}
-
-        def has_node(node_name: str) -> bool:
-            try:
-                info = self.request_json(base, f"/object_info/{urllib.parse.quote(node_name)}", timeout=15)
-                return node_name in info
-            except Exception:
-                return False
-
-        def list_choices(node_name: str, field: str) -> list[str]:
-            try:
-                info = self.request_json(base, f"/object_info/{urllib.parse.quote(node_name)}", timeout=15)
-                req_inputs = info.get(node_name, {}).get("input", {}).get("required", {})
-                spec = req_inputs.get(field)
-                if isinstance(spec, list) and spec and isinstance(spec[0], list):
-                    return [str(x) for x in spec[0]]
-            except Exception:
-                pass
-            return []
-
-        has_selflift = has_node("SelfLiftH3Sampler")
-        has_bridge = has_node("MiniMaxH3SemanticBridgeApplyT8")
-        has_motion = has_node("MiniMaxH3MotionContext")
-        has_ph3_node = has_node("PH3ImageConditioning")
-
-        unets = list_choices("UNETLoader", "unet_name")
-        loras = list_choices("LoraLoaderModelOnly", "lora_name")
-        clips = list_choices("CLIPLoader", "clip_name")
-        vaes = list_choices("VAELoader", "vae_name")
-
-        has_core_unet = any("Minimax-h3_Singularity" in x for x in unets)
-        has_enhanced_loras = any("pika_h3_flex_ref2va" in x for x in loras)
-        has_ph3_models = (
-            any("p-h3-image_lora" in x for x in loras)
-            and any("p-h3-image_text_encoder" in x for x in clips)
-            and any("p-h3-image_vae" in x for x in vaes)
-        )
+        if not isinstance(stats, dict) or not stats.get("devices"):
+            raise ComfyError("未收到 ComfyUI 设备信息，请检查算力地址。")
+        dev = stats["devices"][0]
+        # A single inventory avoids sequential network round-trips per loader.
+        catalog = self.request_json(base, "/object_info", timeout=30, token=token)
+        if not isinstance(catalog, dict) or not catalog:
+            raise ComfyError("无法读取 ComfyUI 节点清单，请检查算力地址。")
+        capabilities = _capabilities(catalog, load_config())
 
         queue_info = {}
         try:
-            q = self.request_json(base, "/queue", timeout=10)
-            queue_info = {
-                "running": len(q.get("queue_running") or []),
-                "pending": len(q.get("queue_pending") or []),
-            }
+            q = self.request_json(base, "/queue", timeout=10, token=token)
+            if isinstance(q.get("queue_running"), list) and isinstance(q.get("queue_pending"), list):
+                queue_info = {"running": len(q["queue_running"]), "pending": len(q["queue_pending"])}
         except Exception:
-            queue_info = {"running": 0, "pending": 0}
+            pass
+        advice = _advice(capabilities, dev)
+        if not queue_info:
+            advice.append("未能读取当前队列，请确认 ComfyUI 允许访问 /queue。")
 
         return {
             "ok": True,
             "url": base,
+            "has_colab_token": bool(token),
+            "advice": advice,
             "latency_ms": latency_ms,
             "gpu": dev.get("name", "Unknown GPU"),
             "vram_total_gb": round((dev.get("vram_total") or 0) / 2**30, 1),
             "vram_free_gb": round((dev.get("vram_free") or 0) / 2**30, 1),
             "comfyui_version": (stats.get("system") or {}).get("comfyui_version", ""),
             "queue": queue_info,
-            "capabilities": {
-                "core_h3": has_core_unet,
-                "enhanced": bool(has_selflift and has_bridge and has_enhanced_loras),
-                "motion_context": has_motion,
-                "ph3_image": bool(has_ph3_node and has_ph3_models),
-                "nodes": {
-                    "SelfLiftH3Sampler": has_selflift,
-                    "MiniMaxH3SemanticBridgeApplyT8": has_bridge,
-                    "MiniMaxH3MotionContext": has_motion,
-                    "PH3ImageConditioning": has_ph3_node,
-                },
-            },
+            "capabilities": capabilities,
         }
+
+    def ensure_sd_checkpoint(self, url: str, checkpoint: str) -> None:
+        """Check the selected worker before transmitting an img2img source."""
+        catalog = self.request_json(url, "/object_info/CheckpointLoaderSimple", timeout=20)
+        if not isinstance(catalog, dict) or "CheckpointLoaderSimple" not in catalog:
+            raise ComfyError("当前算力端缺少 CheckpointLoaderSimple，请检查 ComfyUI 安装。")
+        if checkpoint not in _sd_checkpoints(catalog):
+            raise ComfyError(
+                f"当前 Colab 未找到 {checkpoint}。请在笔记本第 ② 步勾选对应的 SD 模型，"
+                "或将完整模型放入 ComfyUI/models/checkpoints 后重新检测。"
+            )
+
+    def ensure_sd_lora(self, url: str, name: str) -> None:
+        catalog = self.request_json(url, "/object_info/LoraLoader", timeout=20)
+        if not isinstance(catalog, dict) or name not in _sd_loras(catalog):
+            raise ComfyError("当前 Colab 缺少该 SD LoRA 或 LoraLoader 节点。请检查 models/loras 后重新连接。")
 
     def upload_file(self, url: str, local_path: Path, remote_name: str | None = None, force: bool = False) -> str:
         """Upload an image, video, or audio file to ComfyUI's input directory via /upload/image."""
@@ -180,7 +284,7 @@ class ComfyClient:
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=300) as resp:
+            with _open_worker(base, req, 300) as resp:
                 up = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")[:1000]
@@ -209,8 +313,16 @@ class ComfyClient:
         res = self.request_json(url, f"/history/{urllib.parse.quote(prompt_id)}", timeout=30)
         return res.get(prompt_id)
 
-    def interrupt(self, url: str) -> None:
-        self.request_json(url, "/interrupt", {}, timeout=15)
+    def delete_queued(self, url: str, prompt_id: str) -> None:
+        if not prompt_id:
+            raise ValueError("取消任务需要指定任务 ID。")
+        self.request_json(url, "/queue", {"delete": [prompt_id]}, timeout=15)
+
+    def interrupt(self, url: str, prompt_id: str) -> None:
+        # ComfyUI treats an absent or empty prompt_id as a global interrupt.
+        if not prompt_id:
+            raise ValueError("中止任务需要指定任务 ID。")
+        self.request_json(url, "/interrupt", {"prompt_id": prompt_id}, timeout=15)
 
     def free_memory(self, url: str) -> None:
         self.request_json(url, "/free", {"unload_models": True, "free_memory": True}, timeout=20)
@@ -227,11 +339,40 @@ class ComfyClient:
         )
         req = urllib.request.Request(base + "/view?" + q, headers={"User-Agent": "H3-Colab-Studio/0.1"})
         try:
-            with urllib.request.urlopen(req, timeout=600) as resp, open(dest_path, "wb") as fh:
+            with _open_worker(base, req, 600) as resp, open(dest_path, "wb") as fh:
                 shutil.copyfileobj(resp, fh)
+                received = fh.tell()
+                expected = resp.headers.get("Content-Length")
+                if not received:
+                    raise ValueError("远端返回空文件。")
+                if expected is not None and int(expected) != received:
+                    raise ValueError(f"文件大小不符，收到 {received} 字节，预期 {expected} 字节。")
         except Exception as exc:
             raise ComfyError(f"从 Colab 下载结果失败：{exc}") from exc
         return dest_path
+
+
+def _verify_ws_handshake(head: bytes, key: str) -> None:
+    """Validate the RFC 6455 opening handshake against this request's nonce."""
+    status, *lines = head.split(b"\r\n")
+    if status.split(maxsplit=2)[:2] != [b"HTTP/1.1", b"101"]:
+        raise ConnectionError("WebSocket refused，请检查访问令牌和隧道。")
+    headers: dict[bytes, list[bytes]] = {}
+    for line in lines:
+        name, separator, value = line.partition(b":")
+        if not separator or not name or name.strip() != name:
+            raise ConnectionError("WebSocket 握手响应头格式无效。")
+        headers.setdefault(name.lower(), []).append(value.strip(b" \t"))
+
+    def tokens(field: bytes) -> set[bytes]:
+        return {t.strip().lower() for value in headers.get(field, []) for t in value.split(b",")}
+
+    challenge = key.encode("ascii") + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    expected = base64.b64encode(hashlib.sha1(challenge, usedforsecurity=False).digest())
+    if (b"websocket" not in tokens(b"upgrade") or b"upgrade" not in tokens(b"connection")
+            or headers.get(b"sec-websocket-accept") != [expected]
+            or b"sec-websocket-extensions" in headers or b"sec-websocket-protocol" in headers):
+        raise ConnectionError("WebSocket 握手校验失败，请检查反向代理和算力地址。")
 
 
 class WebSocketMonitor(threading.Thread):
@@ -244,35 +385,46 @@ class WebSocketMonitor(threading.Thread):
         self.connected = False
         self.connected_url = ""
         self._mutex = threading.Lock()
-        self._stop = threading.Event()
+        self._url_changed = threading.Event()
+        self._job_url: str | None = None
         self._sock: socket.socket | None = None
+
+    def start_for_job(self, url: str) -> None:
+        """Keep a standalone CLI process on the same worker as the submitted job."""
+        self._job_url = url
+        self.start()
+
+    def _target_url(self) -> str:
+        return self._job_url or load_config().get("colab_url", "")
 
     def notify_url_changed(self) -> None:
         """Close active socket so monitor immediately reconnects to the new Colab URL."""
+        self._url_changed.set()
         s = self._sock
         if s is not None:
             try:
-                s.close()
-            except Exception:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
                 pass
 
     def run(self) -> None:
-        while not self._stop.is_set():
-            url = load_config().get("colab_url", "")
-            if not url:
-                self.connected = False
-                self.connected_url = ""
-                time.sleep(2)
-                continue
+        while True:
+            self._url_changed.clear()
             try:
-                self._listen(url)
+                url = self._target_url()
+                if url:
+                    self._listen(url)
             except Exception:
                 pass
             self.connected = False
             self.connected_url = ""
-            time.sleep(3)
+            self._url_changed.wait(3)
 
-    def _listen(self, comfy_url: str) -> None:
+    def probe(self, url: str, *, token: str | None = None) -> None:
+        """Perform one authenticated upgrade and close it without starting a monitor thread."""
+        self._listen(normalize_url(url), probe=True, token=token)
+
+    def _listen(self, comfy_url: str, *, probe: bool = False, token: str | None = None) -> None:
         u = urllib.parse.urlparse(comfy_url)
         host = u.hostname
         if not host:
@@ -285,10 +437,21 @@ class WebSocketMonitor(threading.Thread):
         sock: socket.socket = raw_sock
         if is_tls:
             sock = ssl.create_default_context().wrap_socket(raw_sock, server_hostname=host)
-        self._sock = sock
+        with sock:
+            self._sock = sock
+            try:
+                if not self._url_changed.is_set():
+                    self._receive(sock, comfy_url, host_header, probe=probe, token=token)
+            finally:
+                self._sock = None
 
+    def _receive(self, sock: socket.socket, comfy_url: str, host_header: str, *,
+                 probe: bool = False, token: str | None = None) -> None:
+        path = urllib.parse.urlparse(comfy_url).path.rstrip("/")
         key = base64.b64encode(os.urandom(16)).decode("ascii")
-        ws_path = f"{u.path.rstrip('/')}/ws?clientId={self.client_id}"
+        ws_path = f"{path}/ws?clientId={self.client_id}"
+        token = worker_token(comfy_url) if token is None else checked_worker_token(comfy_url, token)
+        authorization = f"Authorization: Bearer {token}\r\n" if token else ""
         handshake = (
             f"GET {ws_path} HTTP/1.1\r\n"
             f"Host: {host_header}\r\n"
@@ -296,6 +459,7 @@ class WebSocketMonitor(threading.Thread):
             f"Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\n"
             f"Sec-WebSocket-Version: 13\r\n"
+            f"{authorization}"
             f"User-Agent: H3-Colab-Studio/0.1\r\n\r\n"
         )
         sock.sendall(handshake.encode("ascii"))
@@ -306,11 +470,13 @@ class WebSocketMonitor(threading.Thread):
             if not chunk:
                 raise ConnectionError("WebSocket handshake closed")
             head += chunk
-        status_line = head.split(b"\r\n", 1)[0]
-        if b" 101 " not in status_line:
-            raise ConnectionError(f"WebSocket refused: {status_line!r}")
+            if len(head) > 65536:
+                raise ConnectionError("WebSocket 握手响应头过长。")
+        headers, buf = head.split(b"\r\n\r\n", 1)
+        _verify_ws_handshake(headers, key)
+        if probe:
+            return
 
-        buf = head.split(b"\r\n\r\n", 1)[1]
         sock.settimeout(60)
         self.connected = True
         self.connected_url = comfy_url
@@ -324,7 +490,7 @@ class WebSocketMonitor(threading.Thread):
                     # Send client ping to keep tunnel alive
                     mask_key = os.urandom(4)
                     sock.sendall(b"\x89\x80" + mask_key)
-                    if load_config().get("colab_url", "") != comfy_url:
+                    if self._target_url() != comfy_url:
                         raise ConnectionError("URL changed")
                     continue
                 if not chunk:
@@ -333,38 +499,30 @@ class WebSocketMonitor(threading.Thread):
             out, buf = buf[:n], buf[n:]
             return out
 
-        try:
-            while not self._stop.is_set():
-                b1, b2 = read_exact(2)
-                opcode = b1 & 0x0F
-                length = b2 & 0x7F
-                if length == 126:
-                    length = struct.unpack(">H", read_exact(2))[0]
-                elif length == 127:
-                    length = struct.unpack(">Q", read_exact(8))[0]
-                mask = read_exact(4) if (b2 & 0x80) else None
-                payload = read_exact(length)
-                if mask:
-                    payload = bytes(c ^ mask[i % 4] for i, c in enumerate(payload))
-                if opcode == 8:
-                    raise ConnectionError("WebSocket closed by remote")
-                if opcode == 9:  # ping -> masked pong
-                    m = os.urandom(4)
-                    hdr = bytes([0x8A, 0x80 | len(payload)]) if len(payload) < 126 else b"\x8A\x80"
-                    if len(payload) < 126:
-                        sock.sendall(hdr + m + bytes(c ^ m[i % 4] for i, c in enumerate(payload)))
-                elif opcode == 1:
-                    try:
-                        self._handle(json.loads(payload.decode("utf-8")))
-                    except Exception:
-                        pass
-        finally:
-            try:
-                sock.close()
-            except Exception:
-                pass
-            if self._sock is sock:
-                self._sock = None
+        while not self._url_changed.is_set():
+            b1, b2 = read_exact(2)
+            opcode = b1 & 0x0F
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack(">H", read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack(">Q", read_exact(8))[0]
+            mask = read_exact(4) if (b2 & 0x80) else None
+            payload = read_exact(length)
+            if mask:
+                payload = bytes(c ^ mask[i % 4] for i, c in enumerate(payload))
+            if opcode == 8:
+                raise ConnectionError("WebSocket closed by remote")
+            if opcode == 9:  # ping -> masked pong
+                m = os.urandom(4)
+                hdr = bytes([0x8A, 0x80 | len(payload)]) if len(payload) < 126 else b"\x8A\x80"
+                if len(payload) < 126:
+                    sock.sendall(hdr + m + bytes(c ^ m[i % 4] for i, c in enumerate(payload)))
+            elif opcode == 1:
+                try:
+                    self._handle(json.loads(payload.decode("utf-8")))
+                except Exception:
+                    pass
 
     def _handle(self, msg: dict[str, Any]) -> None:
         kind = msg.get("type")
@@ -390,6 +548,8 @@ class WebSocketMonitor(threading.Thread):
                 st["started"] = now
             elif kind == "executing":
                 node = data.get("node")
+                if node is not None and st["started"] is None:
+                    st["started"] = now
                 if st["node"] is not None and st["node_since"]:
                     st["nodes_seen"][st["node"]] = now - st["node_since"]
                 st["node"] = node
@@ -398,6 +558,9 @@ class WebSocketMonitor(threading.Thread):
                     st["done"] = True
             elif kind == "progress":
                 if str(data.get("node")) in SAMPLER_NODES:
+                    if st["started"] is None:
+                        # A reconnect or a fast worker can hide execution_start.
+                        st["started"] = now
                     st["max"] = int(data.get("max") or 0)
                     val = int(data.get("value") or 0)
                     if not st["steps"] or st["steps"][-1][1] != val:

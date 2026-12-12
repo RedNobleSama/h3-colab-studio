@@ -1,0 +1,73 @@
+.colab-bar { max-width: 870px; }
+.colab-bar input, .panel, .param, .character-info { min-width: 0; }
+.colab-bar #workerToken { flex: 0 1 126px; }
+.worker-advice {
+  padding: 7px 20px;
+  color: #f5ca8c;
+  font-size: 12px;
+  background: #211c18;
+}
+.worker-advice summary, .batch-video summary, #runSummary summary { cursor: pointer; }
+#workerAdviceBody { margin-top: 6px; overflow-wrap: anywhere; }
+.project-bar {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+  padding: 10px 20px;
+  font-size: 13px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+.project-bar strong { margin-right: 4px; }
+.project-bar select, #projectName {
+  padding: 6px 9px;
+  flex: 0 1 180px;
+  min-width: 0;
+  height: 32px;
+  text-overflow: ellipsis;
+}
+.project-scope { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; }
+#projectStatus { overflow-wrap: anywhere; }
+#removeProject { color: #eda6ad; }
+.project-bar .btn-link:hover, .asset-card > .btn-link:hover { text-decoration: underline; }
+.asset-card > .btn-link { display: block; width: 100%; padding: 5px; }
+.filter-row { gap: 4px; }
+.filter-row .chip { white-space: nowrap; }
+.profile-refs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.profile-refs select, .cast-controls select { font-size: 13px; color: var(--text); }
+.cast-controls, .cast-row { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+.cast-controls select { min-width: 0; width: auto; flex: 1; padding: 6px; }
+.cast-row { font-size: 12px; flex-wrap: wrap; color: #cbd6e9; }
+.cast-row img { width: 28px; height: 32px; object-fit: cover; border-radius: 5px; }
+.cast-row span { overflow-wrap: anywhere; }
+.cast-row a { color: var(--primary); }
+#castSummary:not(:empty) { padding-bottom: 8px; }
+.batch-video, #runSummary {
+  border: 1px solid var(--border);
+  background: #101520;
+  border-radius: 9px;
+  padding: 10px 12px;
+  color: #b5c7e7;
+  font-size: 13px;
+}
+.batch-video[open] summary, #runSummary[open] summary { margin-bottom: 10px; }
+#videoTakes { color: var(--text); margin-bottom: 8px; }
+#videoBatchStatus:not(:empty), #usageNotes { margin-top: 8px; overflow-wrap: anywhere; }
+@media (max-width: 1030px) {
+  .colab-bar { flex-basis: 100%; max-width: none; }
+  .project-scope { margin: 0; }
+}
+@media (max-width: 680px) {
+  .topbar, .project-bar, .cap-strip, .worker-advice { padding: 10px 12px; }
+  .studio-grid { padding: 10px; grid-template-columns: minmax(0, 1fr); }
+  .colab-bar { flex-wrap: wrap; min-width: 0; }
+  #colabUrlInput { flex: 1 0 calc(100% - 24px); }
+  .colab-bar #workerToken { flex: 1 0 100px; }
+  #projectSelect, #projectName { flex: 1 1 115px; }
+  .filter-row { flex-wrap: wrap; }
+  .profile-refs { grid-template-columns: minmax(0, 1fr); }
+  .character-ref { grid-template-columns: 58px minmax(0, 1fr); }
+  .character-actions { grid-column: 1 / -1; grid-template-columns: repeat(2, 1fr); }
+  .asset-list { max-height: 305px; }
+}

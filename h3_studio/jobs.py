@@ -1,15 +1,17 @@
 """Local asset library, job submission, remote upload sync, progress estimation, and auto-download."""
 from __future__ import annotations
 
-import copy
+import logging
 import re
-import shutil
 import threading
 import time
 import uuid
 from pathlib import Path
 from typing import Any
 
+from PIL import Image
+
+from . import cast, projects, sd, sequence, storyboard
 from .comfy_client import COMFY, MONITOR
 from .config import (
     ASSETS_PATH,
@@ -17,22 +19,31 @@ from .config import (
     FPS,
     JOBS_PATH,
     LIBRARY_DIR,
+    MAX_VIDEO_SECONDS,
+    MIN_VIDEO_SECONDS,
     OUTPUTS_DIR,
     STATS_PATH,
     STORAGE_LOCK,
     THUMBS_DIR,
     TMP_DIR,
     ensure_dirs,
+    file_lock,
     load_config,
     load_json,
+    normalize_url,
     save_json,
+    storage_transaction,
 )
 from .media import conform_video, detect_kind, extract_last_frame, join_clips, make_thumbnail, probe_media
-from .rewriter import raw_video_prompt, replace_mentions, rewrite_image_prompt, rewrite_video_prompt
+from .rewriter import (
+    raw_video_prompt, replace_mentions, rewrite_image_prompt, rewrite_sd_prompt, rewrite_video_prompt,
+    strip_sd_references, with_character_reference,
+)
 from .workflows import (
     build_enhanced_video_workflow,
     build_lite_video_workflow,
     build_ph3_image_workflow,
+    build_sd_image_workflow,
     check_image_wiring,
     execution_error,
     find_saved_image,
@@ -41,7 +52,13 @@ from .workflows import (
     video_dims,
 )
 
-REFRESH_LOCK = threading.Lock()
+logger = logging.getLogger(__name__)
+REMOTE_STATES = ("queued", "running")
+TRANSFER_STATES = ("downloading", "joining")
+LOCAL_STATES = TRANSFER_STATES + ("preparing", "submitting")
+ACTIVE_STATES = REMOTE_STATES + LOCAL_STATES + ("review",)
+_SYNCING: set[str] = set()
+_TRANSFERRING: set[str] = set()
 REF_WORK = 1280 * 720 * 240  # baseline reference work unit
 
 
@@ -68,7 +85,85 @@ def get_asset(asset_id: str) -> dict[str, Any]:
     raise ValueError(f"素材不存在：{asset_id}")
 
 
-def add_asset_bytes(filename: str, data: bytes) -> dict[str, Any]:
+def _library_image_path(asset: dict[str, Any]) -> Path | None:
+    filename = asset.get("file")
+    if asset.get("kind") != "image" or not isinstance(filename, str) or Path(filename).name != filename:
+        return None
+    path = LIBRARY_DIR / filename
+    return path if not path.is_symlink() and path.is_file() else None
+
+
+def _update_character_profile(asset_id: str, profile: dict[str, Any] | None, *, views=None, voice_id=None) -> dict[str, Any]:
+    # Decode outside the global write lock, then verify the same image is still present.
+    path = _library_image_path(get_asset(asset_id))
+    if path is None:
+        raise ValueError("人物档案仅适用于素材库中存在的图片。")
+    try:
+        probe_media(path, "image")
+    except Exception as exc:
+        raise ValueError("无法读取人物图片，请重新导入。") from exc
+
+    with storage_transaction():
+        assets = load_json(ASSETS_PATH, [])
+        asset = next((item for item in assets if item["id"] == asset_id), None)
+        if asset is None or _library_image_path(asset) != path:
+            raise ValueError("人物图片已发生变化，请刷新素材库后重试。")
+        if profile is None:
+            if "character_profile" not in asset:
+                return asset
+            del asset["character_profile"]
+        else:
+            if views is None:
+                previous = asset.get("character_profile", {})
+                views = previous.get("views", {})
+                if voice_id is None:
+                    voice_id = previous.get("voice_id")
+            profile.update(cast.links({a["id"]: a for a in assets}, asset_id, views, voice_id))
+            asset["character_profile"] = profile
+        save_json(ASSETS_PATH, assets)
+        return asset
+
+
+_PROFILE_REFERENCE = re.compile(
+    r"[@＠<＜]\s*(?:图片|圖片|影片|视频|視頻|音频|音頻|音訊|主体|主體|Picture|Image|Video|Audio|Subject)\s*\d+",
+    re.IGNORECASE,
+)
+
+
+def set_character_profile(asset_id: str, name: str, description: str = "", *, views=None, voice_id=None) -> dict[str, Any]:
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 40:
+        raise ValueError("人物名称应为 1–40 个字符。")
+    if not isinstance(description, str) or len(description.strip()) > 300:
+        raise ValueError("外观要点应为不超过 300 个字符的文本。")
+    profile = {"name": name.strip(), "description": description.strip()}
+    for text in profile.values():
+        if re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", text) or _PROFILE_REFERENCE.search(text):
+            raise ValueError("人物名称和外观要点不能包含换行、控制字符或媒体引用。")
+    return _update_character_profile(asset_id, profile, views=views, voice_id=voice_id)
+
+
+def remove_character_profile(asset_id: str) -> dict[str, Any]:
+    return _update_character_profile(asset_id, None)
+
+
+def set_scene(asset_id: str, name: str) -> dict[str, Any]:
+    if not isinstance(name, str) or len(name.strip()) > 40 or not name.strip().isprintable():
+        raise ValueError("场景名称最多 40 个字符。")
+    with storage_transaction():
+        assets = load_json(ASSETS_PATH, [])
+        asset = next((a for a in assets if a["id"] == asset_id), None)
+        if not asset or not _library_image_path(asset):
+            raise ValueError("请使用素材库中的图片作为场景。")
+        if name.strip():
+            asset["scene_name"] = name.strip()
+        else:
+            asset.pop("scene_name", None)
+        save_json(ASSETS_PATH, assets)
+        return asset
+
+
+def add_asset_bytes(filename: str, data: bytes, *, source_job_id: str | None = None,
+                    sd_recipe: dict[str, Any] | None = None) -> dict[str, Any]:
     ensure_dirs()
     kind = detect_kind(filename)
     aid = uuid.uuid4().hex[:10]
@@ -77,9 +172,15 @@ def add_asset_bytes(filename: str, data: bytes) -> dict[str, Any]:
     dest = LIBRARY_DIR / stored_name
     dest.write_bytes(data)
 
-    meta = probe_media(dest, kind)
     thumb_name = f"{aid}.jpg"
-    has_thumb = make_thumbnail(dest, kind, THUMBS_DIR / thumb_name)
+    thumb = THUMBS_DIR / thumb_name
+    try:
+        meta = probe_media(dest, kind)
+        has_thumb = make_thumbnail(dest, kind, thumb)
+    except Exception:
+        dest.unlink(missing_ok=True)
+        thumb.unlink(missing_ok=True)
+        raise
 
     item = {
         "id": aid,
@@ -95,7 +196,11 @@ def add_asset_bytes(filename: str, data: bytes) -> dict[str, Any]:
         "size_bytes": len(data),
         "created": time.time(),
     }
-    with STORAGE_LOCK:
+    if source_job_id is not None:
+        item["source_job_id"] = source_job_id
+    if kind == "image" and sd_recipe:
+        item["sd_recipe"] = sd_recipe
+    with storage_transaction():
         assets = load_json(ASSETS_PATH, [])
         assets.insert(0, item)
         save_json(ASSETS_PATH, assets)
@@ -107,11 +212,27 @@ def add_asset_file(path: Path) -> dict[str, Any]:
 
 
 def delete_asset(asset_id: str) -> None:
-    with STORAGE_LOCK:
+    with storage_transaction():
         assets = load_json(ASSETS_PATH, [])
         target = next((a for a in assets if a["id"] == asset_id), None)
         if not target:
             return
+        for owner in assets:
+            profile = owner.get("character_profile") or {}
+            if asset_id in profile.get("views", {}).values() or profile.get("voice_id") == asset_id:
+                raise ValueError(f"素材仍绑定在「{profile['name']}」的人物档案中，请先解除绑定。")
+        records = load_json(JOBS_PATH, [])
+        if any(j["status"] in ACTIVE_STATES and any(r["id"] == asset_id for r in j.get("references", []))
+               for j in records):
+            raise ValueError("该素材正用于分段生成，请等待完成或先中止任务。")
+        if target["kind"] == "video":
+            if any(j["status"] in ACTIVE_STATES and (j.get("extend") or {}).get("source_id") == asset_id
+                   for j in records):
+                raise ValueError("该视频正用于延伸任务，请等待拼接完成或先中止任务。")
+            with file_lock(TMP_DIR / f".source-{asset_id}.lock", blocking=False) as acquired:
+                if not acquired:
+                    raise ValueError("该视频正在提交延伸任务，请稍后再试。")
+            (TMP_DIR / f"lastframe_{asset_id}.png").unlink(missing_ok=True)
         assets = [a for a in assets if a["id"] != asset_id]
         save_json(ASSETS_PATH, assets)
     (LIBRARY_DIR / target["file"]).unlink(missing_ok=True)
@@ -130,13 +251,19 @@ def asset_with_path(item: dict[str, Any], extra: dict[str, Any] | None = None) -
 # ------------------------------------------------------------------ Input resolution
 
 
-def resolve_video_inputs(req: dict[str, Any]) -> tuple[str, dict[str, list[dict[str, Any]]], str, dict[str, Any] | None]:
+def resolve_video_inputs(req: dict[str, Any], *, include_tail: bool = True) -> tuple[str, dict[str, list[dict[str, Any]]], str, dict[str, Any] | None]:
     mode = req.get("mode", "ref")
     prompt = str(req.get("prompt") or "")
     index = {a["id"]: a for a in list_assets()}
+    character_id = req.get("character_id")
+    if (character_id is not None or req.get("co_star_ids")) and mode != "ref":
+        raise ValueError("人物参考仅支持参考生视频模式。")
 
     if mode == "ref":
         tray_by_kind: dict[str, list[dict[str, Any]]] = {"image": [], "video": [], "audio": []}
+        people = cast.portraits(req, index)
+        portrait_ids = {item["id"] for item in people}
+        tray_by_kind["image"].extend(asset_with_path(item) for item in people)
         extend_src: dict[str, Any] | None = None
         for entry in req.get("tray") or []:
             aid = entry["id"] if isinstance(entry, dict) else str(entry)
@@ -151,10 +278,11 @@ def resolve_video_inputs(req: dict[str, Any]) -> tuple[str, dict[str, list[dict[
                 if extend_src is not None:
                     raise ValueError("每次只能延伸一支原视频。")
                 extend_src = asset_with_path(item)
-            else:
+            elif aid not in portrait_ids:
                 tray_by_kind[item["kind"]].append(asset_with_path(item, {"use_audio": use_audio}))
 
-        tagged, chosen = replace_mentions(prompt, tray_by_kind)
+        tagged, chosen = replace_mentions(prompt, tray_by_kind, pinned_images=len(people))
+        cast.attach(chosen, index)
         if len(chosen["image"]) > (8 if extend_src else 9):
             raise ValueError("参考图片最多 9 张（延伸视频时最多 8 张）。")
         if len(chosen["video"]) > 3:
@@ -162,7 +290,7 @@ def resolve_video_inputs(req: dict[str, Any]) -> tuple[str, dict[str, list[dict[
         if len(chosen["audio"]) > 3:
             raise ValueError("参考音频最多 3 段。")
 
-        if extend_src:
+        if extend_src and include_tail:
             # Extract last frame of source video as an extra reference picture for continuity
             lf_path = TMP_DIR / f"lastframe_{extend_src['id']}.png"
             extract_last_frame(Path(extend_src["local_path"]), lf_path)
@@ -198,15 +326,26 @@ def resolve_video_inputs(req: dict[str, Any]) -> tuple[str, dict[str, list[dict[
 
 
 def resolve_image_inputs(req: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+    if req.get("character_id") is not None or req.get("co_star_ids"):
+        raise ValueError("人物参考仅支持参考生视频模式。")
     prompt = str(req.get("prompt") or "")
+    engine = req.get("engine", "ph3")
+    if engine not in ("ph3", *sd.SD_ENGINES):
+        raise ValueError("未知的生图引擎，请选择 P-H3、SDXL 或 SD 1.5。")
     index = {a["id"]: a for a in list_assets()}
     img_tray: list[dict[str, Any]] = []
     for entry in req.get("tray") or []:
         aid = entry["id"] if isinstance(entry, dict) else str(entry)
         item = index.get(aid)
-        if item and item["kind"] == "image":
+        if not item:
+            raise ValueError(f"素材库中找不到素材：{aid}")
+        if item["kind"] == "image":
             img_tray.append(asset_with_path(item))
-    tagged, chosen = replace_mentions(prompt, {"image": img_tray, "video": [], "audio": []})
+        elif engine in sd.SD_ENGINES:
+            raise ValueError("Stable Diffusion 图生图只接受图片素材。")
+    if engine in sd.SD_ENGINES and len(img_tray) > 1:
+        raise ValueError("Stable Diffusion 图生图仅支持一张输入图，多图编辑请使用 P-H3。")
+    tagged, chosen = replace_mentions(prompt, {"image": img_tray}, pin_first_image=True)
     refs = chosen["image"]
     if len(refs) > 8:
         raise ValueError("P-H3-Image 最多支持 8 张参考图（第 1 张为待编辑主图）。")
@@ -216,18 +355,46 @@ def resolve_image_inputs(req: dict[str, Any]) -> tuple[str, list[dict[str, Any]]
 # ------------------------------------------------------------------ Rewrite API wrapper
 
 
+def clamp_video_seconds(raw: Any, default: float = 10.0) -> float:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        val = default
+    if val != val:  # NaN guard
+        val = default
+    return max(MIN_VIDEO_SECONDS, min(MAX_VIDEO_SECONDS, val))
+
+
+def _segmented(req: dict[str, Any]) -> bool:
+    value = req.get("segmented", False)
+    if not isinstance(value, bool):
+        raise ValueError("segmented 必须是布尔值 true 或 false。")
+    review = req.get("review", False)
+    if not isinstance(review, bool) or (review and not value):
+        raise ValueError("逐段审核须为布尔值，且仅支持分段生成。")
+    return value
+
+
 def run_rewrite(req: dict[str, Any]) -> dict[str, Any]:
     cfg = load_config()
     mode = req.get("mode", "ref")
+    if _segmented(req):
+        seconds = sequence.duration(req)
+        tagged, chosen, task, extend_src = resolve_video_inputs(req)
+        return storyboard.rewrite_storyboard(cfg, tagged, chosen, task, seconds, extend_src)
     if mode == "image":
         tagged, refs = resolve_image_inputs(req)
+        if req.get("engine") in sd.SD_ENGINES:
+            if not strip_sd_references(tagged):
+                raise ValueError("请先输入图片描述。")
+            return rewrite_sd_prompt(cfg, tagged, refs, req["engine"])
         if not tagged.strip():
             raise ValueError("请先输入图片描述。")
         return rewrite_image_prompt(cfg, tagged, refs)
     tagged, chosen, task, extend_src = resolve_video_inputs(req)
     if not tagged.strip():
         raise ValueError("请先输入视频描述。")
-    duration = float(req.get("seconds", 10))
+    duration = clamp_video_seconds(req.get("seconds", 10))
     return rewrite_video_prompt(cfg, tagged, chosen, task, duration, extend_src)
 
 
@@ -242,53 +409,119 @@ def _upload_chosen_to_colab(colab_url: str, chosen: dict[str, list[dict[str, Any
             item["remote_name"] = remote_ref
 
 
-def submit_video_job(req: dict[str, Any]) -> dict[str, Any]:
-    cfg = load_config()
-    colab_url = cfg.get("colab_url", "")
-    if not colab_url:
+def _target_url(req: dict[str, Any], cfg: dict[str, Any]) -> str:
+    # An explicitly empty address must never send media to a stale default.
+    url = req.get("colab_url", cfg.get("colab_url"))
+    if not isinstance(url, str) or not normalize_url(url):
         raise ValueError("尚未配置 Colab 算力地址，请先在顶部输入 trycloudflare 链接并连接。")
+    return normalize_url(url)
+
+
+def _record_job(job: dict[str, Any]) -> None:
+    with storage_transaction():
+        if job.get("segmented"):
+            available = {a["id"] for a in load_json(ASSETS_PATH, [])}
+            if any(r["id"] not in available for r in job["references"]):
+                raise ValueError("参考素材已删除，请重新选择。")
+        jobs = load_json(JOBS_PATH, [])
+        jobs.insert(0, job)
+        save_json(JOBS_PATH, jobs)
+
+
+def _prepare_gpu(cfg: dict[str, Any], url: str, engine: str, checkpoint: str | None = None) -> None:
+    """Free only on a known model switch, with a fresh, unambiguously idle queue."""
+    if not cfg.get("auto_free_on_switch"):
+        return
+    previous = next((j for j in _read_jobs() if j.get("colab_url") == url and
+                     (not j.get("segmented") or any(s.get("prompt_id") for s in j.get("segments", [])))), None)
+    if not previous or not previous.get("engine"):
+        return
+    if (previous["engine"], previous.get("checkpoint")) == (engine, checkpoint):
+        return
+    try:
+        queue = COMFY.get_queue(url)
+        if queue.get("queue_running") == [] and queue.get("queue_pending") == []:
+            COMFY.free_memory(url)
+    except Exception:
+        logger.warning("未能确认队列空闲或释放显存，继续按正常流程提交。")
+
+
+def submit_video_job(req: dict[str, Any], *, batch: tuple[str, int, int] | None = None) -> dict[str, Any]:
+    if req.get("mode", "ref") == "ref":
+        for entry in req.get("tray") or []:
+            if isinstance(entry, dict) and entry.get("extend"):
+                # Protect the source until the persisted job takes over the reference.
+                source = get_asset(entry["id"])
+                with file_lock(TMP_DIR / f".source-{source['id']}.lock"):
+                    return _submit_video(req, batch=batch)
+    return _submit_video(req, batch=batch)
+
+
+def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = None) -> dict[str, Any]:
+    cfg = load_config()
+    colab_url = _target_url(req, cfg)
+    project = projects.job_fields(req)
 
     mode = req.get("mode", "ref")
-    seconds = max(4.0, min(15.0, float(req.get("seconds", 10))))
+    segmented = _segmented(req)
+    if not segmented and "segment_prompts" in req:
+        raise ValueError("提供分镜时请启用分段生成。")
+    seconds = sequence.duration(req) if segmented else clamp_video_seconds(req.get("seconds", 10))
     engine = req.get("engine", "enhanced")  # "enhanced" | "lite"
-    tagged, chosen, task, extend_src = resolve_video_inputs(req)
+    tagged, chosen, task, extend_src = resolve_video_inputs(req, include_tail=not segmented)
 
     if extend_src and engine == "lite":
         raise ValueError("视频延伸需要 Enhanced 引擎（Motion Context 节点），请切换为 SelfLift 增强引擎。")
 
     final_prompt = str(req.get("final_prompt") or "").strip()
-    if not final_prompt:
+    if not segmented and not final_prompt:
         if not tagged.strip():
             raise ValueError("请输入提示词。")
         final_prompt = raw_video_prompt(tagged, task, seconds, chosen, extend_src)
+    if not segmented:
+        final_prompt = with_character_reference(final_prompt, chosen)
 
     auto_size = None
-    if extend_src and extend_src.get("width") and extend_src.get("height"):
-        auto_size = (int(extend_src["width"]), int(extend_src["height"]))
-    elif task in ("I2VA", "FL2VA", "L2VA") and chosen["image"]:
-        first = chosen["image"][0]
-        if first.get("width") and first.get("height"):
-            auto_size = (int(first["width"]), int(first["height"]))
+    for source in (extend_src, *chosen["image"], *chosen["video"]):
+        if source and source.get("width") and source.get("height"):
+            auto_size = (int(source["width"]), int(source["height"]))
+            break
     size = video_dims(str(req.get("aspect", "16:9")), str(req.get("resolution", "540p")), auto_size)
+
+    if segmented:
+        job = sequence.create_job(req, cfg, colab_url, tagged, chosen, task, extend_src, seconds, size)
+        job.update(cast.job_metadata(chosen))
+        job.update(project)
+        with file_lock(TMP_DIR / f".transfer-{job['id']}.lock"):
+            _record_job(job)
+            _run_sequence(job)
+            submitted = _get_job(job["id"])
+            if submitted["status"] == "cancelled":
+                raise ValueError("分段任务已在准备期间取消，未提交到算力端。")
+            if submitted["status"] == "error":
+                hint = "无法确认是否已提交，请先核对远端队列。" if submitted.get("submission_uncertain") else ""
+                raise ValueError(f"分段任务 {job['id']} 已保留。{hint}{submitted['error']}")
+            return submitted
 
     # Upload referenced media files to Colab ComfyUI
     _upload_chosen_to_colab(colab_url, chosen)
 
-    job_tmp_id = uuid.uuid4().hex[:10]
     extend_tail_remote = None
-    tail_local: Path | None = None
     if extend_src:
-        tail_name = f"h3s_tail_{job_tmp_id}.mp4"
+        tail_name = f"h3s_tail_{uuid.uuid4().hex[:10]}.mp4"
         tail_local = TMP_DIR / tail_name
-        conform_video(
-            Path(extend_src["local_path"]),
-            tail_local,
-            size[0],
-            size[1],
-            bool(extend_src.get("has_audio")),
-            tail=float(cfg["extend"]["tail_seconds"]),
-        )
-        extend_tail_remote = COMFY.upload_file(colab_url, tail_local, remote_name=tail_name, force=True)
+        try:
+            conform_video(
+                Path(extend_src["local_path"]),
+                tail_local,
+                size[0],
+                size[1],
+                bool(extend_src.get("has_audio")),
+                tail=float(cfg["extend"]["tail_seconds"]),
+            )
+            extend_tail_remote = COMFY.upload_file(colab_url, tail_local, remote_name=tail_name, force=True)
+        finally:
+            tail_local.unlink(missing_ok=True)
 
     fast = bool(req.get("fast", True))
     intensity = str(req.get("intensity", "off"))
@@ -316,9 +549,8 @@ def submit_video_job(req: dict[str, Any]) -> dict[str, Any]:
             extend_tail_remote=extend_tail_remote,
         )
 
+    _prepare_gpu(cfg, colab_url, engine)
     prompt_id = COMFY.queue_prompt(colab_url, wf, MONITOR.client_id)
-    if tail_local:
-        tail_local.unlink(missing_ok=True)
 
     job: dict[str, Any] = {
         "id": prompt_id,
@@ -341,9 +573,13 @@ def submit_video_job(req: dict[str, Any]) -> dict[str, Any]:
         "steps": total_steps,
         "transition_step": transition_step,
         "tray": req.get("tray", []),
-        "first_id": req.get("first_id"),
-        "last_id": req.get("last_id"),
+        "first_id": req.get("first_id") if mode == "frames" else None,
+        "last_id": req.get("last_id") if mode == "frames" else None,
     }
+    job.update(cast.job_metadata(chosen))
+    job.update(project)
+    if batch:
+        job["video_batch_id"], job["video_index"], job["video_count"] = batch
     if extend_src:
         job["extend"] = {
             "source_id": extend_src["id"],
@@ -351,33 +587,54 @@ def submit_video_job(req: dict[str, Any]) -> dict[str, Any]:
             "has_audio": bool(extend_src.get("has_audio")),
         }
 
-    with STORAGE_LOCK:
-        jobs = load_json(JOBS_PATH, [])
-        jobs.insert(0, job)
-        save_json(JOBS_PATH, jobs)
+    _record_job(job)
     return job
 
 
-def submit_image_job(req: dict[str, Any]) -> dict[str, Any]:
+def submit_image_job(req: dict[str, Any], *, batch: tuple[str, int, int] | None = None) -> dict[str, Any]:
+    if _segmented(req) or "segment_prompts" in req:
+        raise ValueError("图片任务不支持分段生成。")
     cfg = load_config()
-    colab_url = cfg.get("colab_url", "")
-    if not colab_url:
-        raise ValueError("尚未配置 Colab 算力地址，请先在顶部输入 trycloudflare 链接并连接。")
+    colab_url = _target_url(req, cfg)
+    project = projects.job_fields(req)
 
     tagged, refs = resolve_image_inputs(req)
+    engine = req.get("engine", "ph3")
+    is_sd = engine in sd.SD_ENGINES
     final_prompt = str(req.get("final_prompt") or "").strip() or tagged.strip()
+    if is_sd:
+        final_prompt = strip_sd_references(final_prompt)
     if not final_prompt:
         raise ValueError("请输入图片描述。")
 
     first_size = None
     if refs and refs[0].get("width") and refs[0].get("height"):
         first_size = (int(refs[0]["width"]), int(refs[0]["height"]))
-    size = image_dims(str(req.get("aspect", "auto")), str(req.get("image_size", "1.3K")), first_size)
+    aspect = str(req.get("aspect", "auto"))
+    if is_sd:
+        params = sd.options(req, has_image=bool(refs))
+        size = sd.image_dims(engine, aspect, first_size)
+        COMFY.ensure_sd_checkpoint(colab_url, params["checkpoint"])
+        if params.get("lora_name"):
+            COMFY.ensure_sd_lora(colab_url, params["lora_name"])
+    else:
+        if req.get("lora_name") or "lora_strength" in req:
+            raise ValueError("可选 LoRA 仅支持 SDXL 或 SD 1.5。")
+        size = image_dims(aspect, str(req.get("image_size", "1.3K")), first_size)
 
     for item in refs:
         item["remote_name"] = COMFY.upload_file(colab_url, Path(item["local_path"]), remote_name=item["remote_name"])
 
-    wf, seed = build_ph3_image_workflow(cfg, final_prompt, size, refs, seed=req.get("seed", -1))
+    if is_sd:
+        source_image = refs[0]["remote_name"] if refs else None
+        wf, seed = build_sd_image_workflow(final_prompt, size, params, source_image=source_image, seed=req.get("seed", -1))
+        task = "I2I" if refs else "T2I"
+        details = {**params, "sampler": sd.SAMPLER, "scheduler": sd.SCHEDULER}
+    else:
+        wf, seed = build_ph3_image_workflow(cfg, final_prompt, size, refs, seed=req.get("seed", -1))
+        task = "Edit" if refs else "T2I"
+        details = {"image_size": req.get("image_size", "1.3K"), "steps": 8}
+    _prepare_gpu(cfg, colab_url, engine, details.get("checkpoint"))
     prompt_id = COMFY.queue_prompt(colab_url, wf, MONITOR.client_id)
 
     job: dict[str, Any] = {
@@ -386,23 +643,22 @@ def submit_image_job(req: dict[str, Any]) -> dict[str, Any]:
         "created": time.time(),
         "status": "queued",
         "mode": "image",
-        "task": "Edit" if refs else "T2I",
-        "engine": "ph3",
+        "task": task,
+        "engine": engine,
         "prompt": req.get("prompt", ""),
         "final_prompt": final_prompt,
         "seed": seed,
-        "aspect": req.get("aspect", "auto"),
-        "image_size": req.get("image_size", "1.3K"),
+        "aspect": aspect,
         "width": size[0],
         "height": size[1],
-        "steps": 8,
+        **details,
         "tray": req.get("tray", []),
         "refs": [r["remote_name"] for r in refs],
     }
-    with STORAGE_LOCK:
-        jobs = load_json(JOBS_PATH, [])
-        jobs.insert(0, job)
-        save_json(JOBS_PATH, jobs)
+    job.update(project)
+    if batch:
+        job["batch_id"], job["batch_index"], job["batch_count"] = batch
+    _record_job(job)
     return job
 
 
@@ -419,7 +675,12 @@ def _estimate_job(job: dict[str, Any], st: dict[str, Any] | None, stats: dict[st
     low_steps = int(job.get("transition_step") or 0)
     is_img = job.get("mode") == "image"
 
+    if job.get("cancel_requested"):
+        return {"stage": "cancelling", "label": "等待中止确认", "percent": 0, "eta": None, "live": False}
     if not st or not st.get("started"):
+        if job["status"] == "running":
+            return {"stage": "running", "label": "正在生成，等待实时进度", "percent": 3,
+                    "eta": None, "step": 0, "max": total_steps, "live": False}
         eta = (stats.get("img_pre", 18) + total_steps * stats.get("img_step", 2.2)) if is_img else 180
         return {"stage": "queued", "label": "排队中", "percent": 2, "eta": round(eta), "step": 0, "max": total_steps, "live": MONITOR.connected}
 
@@ -432,7 +693,8 @@ def _estimate_job(job: dict[str, Any], st: dict[str, Any] | None, stats: dict[st
         sp = float(stats.get("img_step", 2.2))
         if not steps:
             pct = max(3, min(28, int(100 * elapsed / (elapsed + pre + total_steps * sp))))
-            return {"stage": "prepare", "label": "加载 P-H3 模型", "percent": pct, "eta": round(max(3.0, pre - elapsed) + total_steps * sp), "step": 0, "max": total_steps, "live": MONITOR.connected}
+            model = sd.LABELS.get(job.get("engine"), "P-H3")
+            return {"stage": "prepare", "label": f"加载 {model} 模型", "percent": pct, "eta": round(max(3.0, pre - elapsed) + total_steps * sp), "step": 0, "max": total_steps, "live": MONITOR.connected}
         durs = [steps[i][0] - steps[i - 1][0] for i in range(1, len(steps))]
         if durs:
             sp = sorted(durs)[len(durs) // 2]
@@ -477,178 +739,634 @@ def _estimate_job(job: dict[str, Any], st: dict[str, Any] | None, stats: dict[st
 # ------------------------------------------------------------------ Job Refresh & Auto-download
 
 
-def _update_job_fields(job_id: str, **fields: Any) -> None:
+def _read_jobs() -> list[dict[str, Any]]:
     with STORAGE_LOCK:
+        return load_json(JOBS_PATH, [])
+
+
+def _get_job(job_id: str) -> dict[str, Any]:
+    for job in _read_jobs():
+        if job["id"] == job_id:
+            return job
+    raise ValueError("找不到这条任务记录。")
+
+
+def _remote_id(job: dict[str, Any]) -> str:
+    if job.get("segmented"):
+        return job["segments"][job["segment_index"]]["prompt_id"]
+    return job["id"]
+
+
+def _transition(job: dict[str, Any], *, after_cancel: bool = False, **changes: Any) -> dict[str, Any] | None:
+    """Reject stale writes. An acknowledged cancellation may supersede a poll, never a result."""
+    with storage_transaction():
         jobs = load_json(JOBS_PATH, [])
-        for j in jobs:
-            if j["id"] == job_id:
-                j.update(fields)
-                break
-        save_json(JOBS_PATH, jobs)
+        current = next((j for j in jobs if j["id"] == job["id"]), None)
+        if current is None or current.get("colab_url") != job.get("colab_url"):
+            return None
+        if after_cancel:
+            if current["status"] not in REMOTE_STATES or _remote_id(current) != _remote_id(job):
+                return None
+        elif current != job:
+            return None
+        if changes.get("status") == "review" and current["status"] == "cancelled":
+            # Reacquire the reference protection in the same transaction as validation.
+            sequence.validate_inputs(current, {a["id"]: a for a in load_json(ASSETS_PATH, [])})
+        if current.get("segmented") and changes.get("status") in ("error", "cancelled"):
+            stage = {"downloading": "download", "joining": "join"}.get(current["status"], "generate")
+            changes.setdefault("retry_stage", stage)
+            if current["status"] == "submitting":
+                changes["submission_uncertain"] = True
+        previous = current.copy()
+        for key, value in changes.items():
+            if value is None:
+                current.pop(key, None)
+            else:
+                current[key] = value
+        if current != previous:
+            save_json(JOBS_PATH, jobs)
+        return current
 
 
-def _download_worker(job: dict[str, Any], remote_file: dict[str, Any]) -> None:
-    job_id = job["id"]
-    colab_url = job.get("colab_url") or load_config().get("colab_url", "")
-    is_img = job.get("mode") == "image"
+def _progress(job: dict[str, Any], stats: dict[str, Any]) -> dict[str, Any]:
+    status = job["status"]
+    snapshot = MONITOR.snapshot(_remote_id(job)) if status in REMOTE_STATES else None
+    if not job.get("segmented"):
+        return _estimate_job(job, snapshot, stats)
+    idx, parts = job["segment_index"], job["segments"]
+    if status == "joining":
+        return {"stage": status, "label": "本地拼接全部片段", "percent": 98, "eta": None, "live": False}
+    if status == "review":
+        return {"stage": status, "label": f"第 {idx+1}/{len(parts)} 段 · 等待审核",
+                "percent": round(97 * (idx + 1) / len(parts)), "eta": None, "live": False}
+    if status in ("preparing", "submitting"):
+        label = "准备素材" if status == "preparing" else "提交工作流"
+        progress = {"stage": status, "label": label, "percent": 0, "eta": None, "live": False}
+    else:
+        progress = _estimate_job(dict(job, seconds=parts[idx]["seconds"]), snapshot, stats)
+    progress["label"] = f"第 {idx+1}/{len(parts)} 段 · {progress['label']}"
+    progress["percent"] = round(97 * (idx + progress["percent"] / 100) / len(parts))
+    if idx + 1 < len(parts):
+        progress["eta"] = None  # A current-clip ETA would understate total remaining time.
+    return progress
+
+
+def list_jobs() -> list[dict[str, Any]]:
+    """Read a local snapshot. A slow remote endpoint must never block the jobs UI."""
+    jobs = _read_jobs()
+    stats = load_json(STATS_PATH, DEFAULT_STATS)
+    for job in jobs:
+        if job["status"] in ACTIVE_STATES:
+            progress = _progress(job, stats)
+            if job.get("sync_error"):
+                progress.update(live=False, eta=None)
+            job["progress"] = progress
+    return jobs
+
+
+def _validate_image_output(path: Path) -> None:
+    # PNG checksums and actual pixel decoding catch different transport failures.
     try:
-        OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
-        if is_img:
-            ext = Path(remote_file.get("filename", "out.png")).suffix or ".png"
-            local_name = f"{job_id}{ext}"
-            COMFY.download_view(colab_url, remote_file, OUTPUTS_DIR / local_name)
-            _update_job_fields(job_id, status="done", local_file=local_name, finished=time.time())
+        with Image.open(path) as image:
+            image.verify()
+        with Image.open(path) as image:
+            image.load()
+    except Exception as exc:
+        raise ValueError("图片成品损坏或无法解码，请重试下载。") from exc
+
+
+def _download_file(job: dict[str, Any], dest: Path) -> None:
+    is_image = job.get("mode") == "image"
+    # A restart may have happened after replacing the file, before recording "done".
+    if dest.is_file() and dest.stat().st_size:
+        if job.get("atomic_output") and not is_image:
+            return
+        try:
+            if is_image:
+                _validate_image_output(dest)
+                return
+            if probe_media(dest, "video").get("width"):
+                return
+        except Exception:
+            logger.warning("任务 %s 的成品不完整，将重新下载", job["id"])
+    if not job.get("remote_output") or not job.get("colab_url"):
+        raise ValueError("缺少原任务的远程成品信息，无法恢复下载。")
+    partial = dest.with_suffix(dest.suffix + ".part")
+    try:
+        COMFY.download_view(job["colab_url"], job["remote_output"], partial)
+        if not partial.stat().st_size:
+            raise ValueError("下载的成品为空。")
+        if is_image:
+            _validate_image_output(partial)
+        elif job.get("segmented") and not probe_media(partial, "video").get("width"):
+            raise ValueError("下载的分段缺少视频轨道，请重试下载。")
+        partial.replace(dest)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+def _finish_transfer(job: dict[str, Any]) -> None:
+    job_id = job["id"]
+    OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+    if not job.get("extend"):
+        ext = ".mp4"
+        if job.get("mode") == "image":
+            ext = Path((job.get("remote_output") or {}).get("filename", "")).suffix or ".png"
+        output = OUTPUTS_DIR / f"{job_id}{ext}"
+        _download_file(job, output)
+        _transition(job, status="done", local_file=output.name, finished=time.time())
+        return
+
+    # Retain the raw clip even if ffmpeg fails or the Colab runtime goes away.
+    clip = OUTPUTS_DIR / f"{job_id}_clip.mp4"
+    full = OUTPUTS_DIR / f"{job_id}_full.mp4"
+    if job.get("atomic_output") and all(p.is_file() and p.stat().st_size for p in (clip, full)):
+        _transition(job, status="done", local_file=full.name, clip_file=clip.name, finished=time.time())
+        return
+    legacy = TMP_DIR / f"{job_id}_part.mp4"
+    if job["status"] == "joining" and legacy.is_file() and not clip.exists():
+        legacy.replace(clip)
+    _download_file(job, clip)
+    joining = _transition(job, status="joining", clip_file=clip.name)
+    if not joining:
+        return
+    src = get_asset(job["extend"]["source_id"])
+    full_src = TMP_DIR / f"{job_id}_src.mp4"
+    partial = TMP_DIR / f"{job_id}_joining.mp4"
+    try:
+        conform_video(LIBRARY_DIR / src["file"], full_src, int(job["width"]), int(job["height"]),
+                      bool(src.get("has_audio")))
+        join_clips(full_src, clip, partial)
+        partial.replace(full)
+        _transition(joining, status="done", local_file=full.name, finished=time.time())
+    finally:
+        full_src.unlink(missing_ok=True)
+        partial.unlink(missing_ok=True)
+
+
+def _run_sequence(job: dict[str, Any]) -> None:
+    """Advance one locked series to its next remote wait, or to completion."""
+    idx = job["segment_index"]
+    parts = [dict(s) for s in job["segments"]]
+    try:
+        if job["status"] == "submitting":
+            # The transfer lock was released without a prompt ID. Even if no
+            # history is visible, the worker may already be charging for this clip.
+            raise RuntimeError("上次提交中断，无法确认远端是否已接收，请先核对队列，重试可能重复生成。")
+
+        if job["status"] == "downloading":
+            suffix = f"_{parts[idx]['take_id']}" if parts[idx].get("take_id") else ""
+            output = OUTPUTS_DIR / f"{job['id']}_{idx + 1:02d}{suffix}.mp4"
+            _download_file(job, output)
+            parts[idx]["file"] = output.name
+            updates = {"segments": parts, "remote_output": None, "stop_after_segment": None}
+            if job.get("review"):
+                updates.update(status="review")
+                if job.get("stop_after_segment"):
+                    updates.update(status="cancelled", retry_stage="review", finished=time.time())
+            elif idx + 1 == len(parts):
+                updates.update(status="joining")
+            elif job.get("stop_after_segment"):
+                updates.update(status="cancelled", segment_index=idx + 1, retry_stage="generate", finished=time.time())
+            else:
+                updates.update(status="preparing", segment_index=idx + 1)
+            advanced = _transition(job, **updates)
+            if not advanced or advanced["status"] in ("cancelled", "review"):
+                return
+            job = advanced
+            idx = job["segment_index"]
+
+        assets = {a["id"]: a for a in list_assets()}
+        if job["status"] == "joining":
+            full = sequence.assemble(job, assets)
+            _transition(job, status="done", local_file=full.name, finished=time.time())
             return
 
-        if job.get("extend"):
-            part_path = TMP_DIR / f"{job_id}_part.mp4"
-            COMFY.download_view(colab_url, remote_file, part_path)
-            _update_job_fields(job_id, status="joining")
-            src = get_asset(job["extend"]["source_id"])
-            full_src = TMP_DIR / f"{job_id}_src.mp4"
-            conform_video(
-                LIBRARY_DIR / src["file"],
-                full_src,
-                int(job["width"]),
-                int(job["height"]),
-                bool(src.get("has_audio")),
-            )
-            full_name = f"{job_id}_full.mp4"
-            join_clips(full_src, part_path, OUTPUTS_DIR / full_name)
-            # Also save the raw generated clip
-            clip_name = f"{job_id}_clip.mp4"
-            shutil.move(str(part_path), str(OUTPUTS_DIR / clip_name))
-            full_src.unlink(missing_ok=True)
-            _update_job_fields(
-                job_id,
-                status="done",
-                local_file=full_name,
-                clip_file=clip_name,
-                finished=time.time(),
-            )
-        else:
-            local_name = f"{job_id}.mp4"
-            COMFY.download_view(colab_url, remote_file, OUTPUTS_DIR / local_name)
-            _update_job_fields(job_id, status="done", local_file=local_name, finished=time.time())
+        workflow, _, steps, low = sequence.build_workflow(job, assets, COMFY)
+        if idx == 0:
+            _prepare_gpu(load_config(), job["colab_url"], "enhanced")
+        submitting = _transition(job, status="submitting", steps=steps, transition_step=low, force_reupload=None)
+        if not submitting:
+            return  # Cancelled during reference preparation.
+        job = submitting
+        prompt_id = COMFY.queue_prompt(job["colab_url"], workflow, MONITOR.client_id)
+        # Never mutate the snapshot used for the compare-and-swap.
+        parts = [dict(s) for s in job["segments"]]
+        parts[idx]["prompt_id"] = prompt_id
+        _transition(job, status="queued", segments=parts)
     except Exception as exc:
-        _update_job_fields(job_id, status="error", error=f"拉取/合成成品失败：{exc}", finished=time.time())
+        logger.warning("分段任务 %s 第 %s 段 %s 失败：%s", job["id"], idx + 1, job["status"], exc)
+        _transition(job, status="error", error=f"第 {idx + 1} 段处理失败：{exc}", finished=time.time())
 
 
-def refresh_jobs() -> list[dict[str, Any]]:
-    with REFRESH_LOCK:
+def _download_worker(job_id: str) -> None:
+    try:
+        with file_lock(TMP_DIR / f".transfer-{job_id}.lock", blocking=False) as acquired:
+            if not acquired:
+                return  # Another process owns this transfer.
+            job = _get_job(job_id)
+            if job["status"] not in LOCAL_STATES:
+                return
+            if job.get("segmented"):
+                _run_sequence(job)
+                return
+            try:
+                _finish_transfer(job)
+            except Exception as exc:
+                logger.warning("任务 %s 拉取/合成失败：%s", job_id, exc)
+                # The worker may have advanced from downloading to joining.
+                latest = _get_job(job_id)
+                if latest["status"] in TRANSFER_STATES:
+                    _transition(latest, status="error", error=f"拉取/合成成品失败：{exc}", finished=time.time())
+    finally:
         with STORAGE_LOCK:
-            jobs = load_json(JOBS_PATH, [])
-        pending = [j for j in jobs if j["status"] in ("queued", "running")]
-        if pending:
-            # Group pending jobs by colab_url
-            urls = {j.get("colab_url") or load_config().get("colab_url", "") for j in pending}
-            running_ids: set[str] = set()
-            for u in urls:
-                if not u:
-                    continue
-                try:
-                    q = COMFY.get_queue(u)
-                    running_ids.update(item[1] for item in (q.get("queue_running") or []) if len(item) > 1)
-                except Exception:
-                    pass
+            _TRANSFERRING.discard(job_id)
 
-            changed = False
-            for job in pending:
-                u = job.get("colab_url") or load_config().get("colab_url", "")
-                if not u:
-                    continue
-                try:
-                    entry = COMFY.get_history(u, job["id"])
-                except Exception:
-                    continue
 
-                if entry:
-                    changed = True
-                    if (entry.get("status") or {}).get("status_str") == "error":
-                        job["status"] = "error"
-                        job["error"] = execution_error(entry)
-                        job["finished"] = time.time()
-                        continue
+def _start_transfer(job: dict[str, Any]) -> None:
+    job_id = job["id"]
+    if not re.fullmatch(r"[a-zA-Z0-9_-]+", job_id):
+        _transition(job, status="error", error="无法识别远程任务编号。", finished=time.time())
+        return
+    with STORAGE_LOCK:
+        if job_id in _TRANSFERRING:
+            return
+        _TRANSFERRING.add(job_id)
+        try:
+            threading.Thread(target=_download_worker, args=(job_id,), daemon=True).start()
+        except Exception:
+            _TRANSFERRING.discard(job_id)
+            raise
 
-                    if job.get("mode") == "image":
-                        miswired = check_image_wiring(entry, job.get("refs") or [])
-                        if miswired:
-                            job["status"] = "error"
-                            job["error"] = miswired
-                            job["finished"] = time.time()
-                            continue
-                        img_info = find_saved_image(entry)
-                        if not img_info:
-                            job["status"] = "error"
-                            job["error"] = "ComfyUI 完成但未找到输出图片。"
-                            job["finished"] = time.time()
-                            continue
-                        job["remote_output"] = img_info
-                        job["status"] = "downloading"
-                        threading.Thread(target=_download_worker, args=(copy.deepcopy(job), img_info), daemon=True).start()
-                    else:
-                        vid_info = find_saved_video(entry)
-                        if not vid_info:
-                            job["status"] = "error"
-                            job["error"] = "ComfyUI 完成但未找到输出视频。"
-                            job["finished"] = time.time()
-                            continue
-                        job["remote_output"] = vid_info
-                        job["status"] = "downloading"
-                        threading.Thread(target=_download_worker, args=(copy.deepcopy(job), vid_info), daemon=True).start()
-                elif job["id"] in running_ids and job["status"] != "running":
-                    job["status"] = "running"
-                    changed = True
 
-            if changed:
-                with STORAGE_LOCK:
-                    stored = {j["id"]: j for j in load_json(JOBS_PATH, [])}
-                    for j in pending:
-                        stored[j["id"]] = j
-                    jobs = sorted(stored.values(), key=lambda x: -float(x.get("created", 0)))
-                    save_json(JOBS_PATH, jobs)
+def recover_jobs() -> None:
+    """Resume local stages. Never replay a workflow that may already have been submitted."""
+    for job in _read_jobs():
+        if job["status"] in LOCAL_STATES:
+            _start_transfer(job)
 
-        stats = load_json(STATS_PATH, DEFAULT_STATS)
-        out = []
+
+def review_segment(job_id: str, req: dict[str, Any]) -> dict[str, Any]:
+    """Commit the decision before starting any transfer or remote submission."""
+    if not isinstance(req, dict) or req.get("action") not in ("approve", "retake", "restore"):
+        raise ValueError("未知的分段审核操作。")
+    action, index, revision = req["action"], req.get("segment_index"), req.get("revision")
+    with storage_transaction():
+        records = load_json(JOBS_PATH, [])
+        job = next((j for j in records if j["id"] == job_id), None)
+        if not job or not job.get("segmented"):
+            raise ValueError("找不到该分段任务。")
+        if type(index) is not int or not 0 <= index < len(job["segments"]):
+            raise ValueError("请选择有效的分段。")
+        if type(revision) is not int or revision != job.get("review_revision", 0):
+            raise ValueError("任务已更新，请刷新后重新审核。")
+        fork = action == "retake" and job["status"] == "done"
+        restore = action == "restore" and job["status"] in ("error", "cancelled")
+        if not fork and (index != job["segment_index"] or (job["status"] != "review" and not restore)):
+            raise ValueError("只能审核当前等待确认的分段，或从已完成的任务重拍。")
+        assets = {a["id"]: a for a in load_json(ASSETS_PATH, [])}
+        current = job["segments"][index]
+        final = index == len(job["segments"]) - 1
+        if action == "retake":
+            updated = sequence.retake(job, index, req, assets)
+        else:
+            if action == "restore" and (not restore or current.get("file") or not current.get("versions")):
+                raise ValueError("当前分段没有可恢复的旧版。")
+            selected = sequence.select_take(current, req.get("file", current.get("file")))
+            job["segments"][index] = selected
+            if index == 0:
+                job["seed"] = selected["seed"]
+            if restore:
+                sequence.validate_inputs(job, assets)
+                for key in ("error", "finished", "retry_stage", "remote_output", "stop_after_segment",
+                            "submission_uncertain"):
+                    job.pop(key, None)
+                job["status"] = "review"
+            elif final:
+                job["status"] = "joining"
+            else:
+                job.update(segment_index=index + 1, status="preparing")
+                sequence.validate_inputs(job, assets)
+            updated = job
+        if "colab_url" in req and updated["status"] == "preparing":
+            url = _target_url(req, {})
+            if url != updated["colab_url"]:
+                updated.update(colab_url=url, force_reupload=True)
+        if fork:
+            # Invalidate duplicate clicks from the same snapshot, even across processes.
+            job["review_revision"] = revision + 1
+            records.insert(0, updated)
+        else:
+            updated["review_revision"] = revision + 1
+            records[records.index(job)] = updated
+        save_json(JOBS_PATH, records)
+    if updated["status"] != "review":
+        _start_transfer(updated)
+    return updated
+
+
+def retry_job(job_id: str, *, colab_url: str | None = None) -> None:
+    job = _get_job(job_id)
+    if job.get("segmented"):
+        migrating = job["status"] in REMOTE_STATES and job.get("sync_error")
+        if not migrating and job["status"] not in ("error", "cancelled"):
+            raise ValueError("只能继续已失败、中止或无法同步的分段任务。")
+        replace_download = job.get("retry_stage") == "download" and colab_url is not None
+        stage = "generate" if migrating or replace_download else job.get("retry_stage")
+        changes = {"error": None, "finished": None, "retry_stage": None, "submission_uncertain": None}
+        if stage == "generate":
+            url = _target_url({"colab_url": colab_url}, {}) if colab_url is not None else job["colab_url"]
+            if (migrating or replace_download) and url == job["colab_url"]:
+                raise ValueError("原任务可能仍在执行，请明确填写不同的 Colab 算力地址。")
+            sequence.validate_inputs(job, {a["id"]: a for a in list_assets()})
+            parts = [dict(s) for s in job["segments"]]
+            parts[job["segment_index"]].pop("prompt_id", None)
+            changes.update(status="preparing", segments=parts, colab_url=url, remote_output=None,
+                           sync_error=None, sync_failures=None, retry_after=None, cancel_requested=None,
+                           cancel_until=None, stop_after_segment=None, force_reupload=True,
+                           attempt=job.get("attempt", 0) + 1)
+        elif colab_url is not None:
+            raise ValueError("仅重新生成分段时可以更换算力地址。")
+        elif stage == "download" and job.get("remote_output"):
+            changes.update(status="downloading")
+        elif stage == "join":
+            changes.update(status="joining")
+        elif stage == "review":
+            changes.update(status="review")
+        else:
+            raise ValueError("缺少恢复此分段任务所需的信息。")
+        updated = _transition(job, **changes)
+    else:
+        if colab_url is not None:
+            raise ValueError("单次生成任务不支持更换算力地址。")
+        if job["status"] != "error" or not job.get("remote_output"):
+            raise ValueError("只有已生成但下载或拼接失败的任务才能重试。")
+        updated = _transition(job, status="downloading", error=None, finished=None)
+    if not updated:
+        raise ValueError("任务已更新，请刷新后重试。")
+    if updated["status"] != "review":
+        _start_transfer(updated)
+
+
+# ------------------------------------------------------------------ Remote reconciliation
+
+
+def _queue_ids(queue: dict[str, Any], key: str) -> set[str]:
+    return {str(row[1]) for row in queue.get(key) or [] if len(row) > 1}
+
+
+def _queue_snapshot(url: str) -> tuple[set[str], set[str]]:
+    if not url:
+        raise ValueError("任务缺少原 Colab 地址，无法同步。")
+    queue = COMFY.get_queue(url)
+    if not isinstance(queue, dict) or not any(k in queue for k in ("queue_running", "queue_pending")):
+        raise ValueError("无法识别远端队列状态。")
+    return _queue_ids(queue, "queue_running"), _queue_ids(queue, "queue_pending")
+
+
+def _sync_failed(job: dict[str, Any], reason: str) -> None:
+    failures = min(5, job.get("sync_failures", 0) + 1)
+    _transition(job, sync_error=reason[:300] or "连接超时，请检查 Colab 算力地址。", sync_failures=failures,
+                retry_after=time.time() + min(60, 4 * 2 ** (failures - 1)))
+
+
+def _reconcile(job: dict[str, Any], running: set[str], pending: set[str]) -> None:
+    """History wins if the job finished while the user was cancelling it."""
+    job_id = _remote_id(job)
+    clear = {"sync_error": None, "sync_failures": None, "retry_after": None}
+    if job_id in running or job_id in pending:
+        status = "running" if job_id in running else "queued"
+        if job.get("cancel_requested") and (job["status"] != status or time.time() >= job.get("cancel_until", 0)):
+            # A pending job can start before the server processes its removal.
+            # Re-enable cancellation if the server still shows it after 30 s.
+            clear.update(cancel_requested=None, cancel_until=None)
+        if status != job["status"] or any(k in job for k in clear):
+            _transition(job, status=status, **clear)
+        return
+
+    entry = COMFY.get_history(job["colab_url"], job_id)
+    if not entry and not job.get("cancel_requested"):
+        _sync_failed(job, "远端队列和历史记录均未找到此任务，请确认原 Colab 运行时仍在线。")
+        return
+    status = (entry or {}).get("status") or {}
+    clear.update(cancel_requested=None, cancel_until=None)
+    clear.update(projects.usage(job, status))
+    finished = dict(clear, finished=time.time())
+    if not entry or any(msg[0] == "execution_interrupted" for msg in status.get("messages") or [] if msg):
+        _transition(job, status="cancelled", **finished)
+        return
+    if status.get("status_str") == "error":
+        _transition(job, status="error", error=execution_error(entry), **finished)
+        return
+
+    is_image = job.get("mode") == "image"
+    error = check_image_wiring(entry, job.get("refs") or [], job.get("engine", "ph3")) if is_image else None
+    output = find_saved_image(entry) if is_image else find_saved_video(entry)
+    if error or not output:
+        error = error or ("ComfyUI 完成但未找到输出图片。" if is_image else "ComfyUI 完成但未找到输出视频。")
+        _transition(job, status="error", error=error, **finished)
+        return
+
+    if job.get("segmented") and job.get("cancel_requested"):
+        clear["stop_after_segment"] = True
+    transfer = _transition(job, status="downloading", remote_output=output,
+                           atomic_output=True, **clear)
+    if transfer:
+        _start_transfer(transfer)
+
+
+def _sync_endpoint(url: str, jobs: list[dict[str, Any]]) -> None:
+    try:
+        try:
+            running, pending = _queue_snapshot(url)
+        except Exception as exc:
+            for job in jobs:
+                _sync_failed(job, str(exc))
+            return
         for job in jobs:
-            item = copy.deepcopy(job)
-            if item["status"] in ("queued", "running", "downloading", "joining"):
-                item["progress"] = _estimate_job(item, MONITOR.snapshot(item["id"]), stats)
-            out.append(item)
-        return out
+            try:
+                _reconcile(job, running, pending)
+            except Exception as exc:
+                _sync_failed(job, str(exc))
+    finally:
+        with STORAGE_LOCK:
+            _SYNCING.discard(url)
+
+
+def refresh_jobs(job_id: str | None = None, *, background: bool = False) -> list[dict[str, Any]]:
+    """One poll per endpoint. The server polls independently, the CLI waits for its job only."""
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for job in _read_jobs():
+        if job_id is not None and job["id"] != job_id:
+            continue
+        if job["status"] in LOCAL_STATES:
+            _start_transfer(job)
+        elif job["status"] in REMOTE_STATES and job.get("retry_after", 0) <= time.time():
+            groups.setdefault(job.get("colab_url", ""), []).append(job)
+
+    for url, group in groups.items():
+        with STORAGE_LOCK:
+            if url in _SYNCING:
+                continue
+            _SYNCING.add(url)
+        if background:
+            try:
+                threading.Thread(target=_sync_endpoint, args=(url, group), daemon=True).start()
+            except Exception:
+                with STORAGE_LOCK:
+                    _SYNCING.discard(url)
+                raise
+        else:
+            _sync_endpoint(url, group)
+    return [] if background else list_jobs()
 
 
 def cancel_job(job_id: str) -> None:
-    cfg = load_config()
-    if cfg.get("colab_url"):
-        try:
-            COMFY.interrupt(cfg["colab_url"])
-        except Exception:
-            pass
-    _update_job_fields(job_id, status="error", error="用户已中止任务", finished=time.time())
+    job = _get_job(job_id)
+    if job["status"] == "review":
+        if not _transition(job, status="cancelled", finished=time.time(), retry_stage="review",
+                           review_revision=job.get("review_revision", 0) + 1):
+            raise ValueError("任务已进入下一阶段，请刷新后再试。")
+        return
+    if job["status"] == "preparing" and job.get("segmented"):
+        if not _transition(job, status="cancelled", finished=time.time()):
+            raise ValueError("任务已进入下一阶段，请刷新后再试。")
+        return
+    if job["status"] not in REMOTE_STATES or not job.get("colab_url"):
+        raise ValueError("只能中止原 Colab 队列中正在等待或执行的任务。")
+    if job.get("cancel_requested"):
+        return
+
+    if job.get("segmented"):
+        # Persist the stop before a concurrent poll can see a completed segment
+        # and launch the next GPU workflow during the cancellation request.
+        stopping = _transition(job, after_cancel=True, stop_after_segment=True)
+        if not stopping:
+            raise ValueError("任务已进入下一阶段，请刷新后再试。")
+        job = stopping
+    url = job["colab_url"]
+    job_id = _remote_id(job)
+    running, pending = _queue_snapshot(url)
+    if job_id in pending:
+        action = "queued"
+        COMFY.delete_queued(url, job_id)
+    elif job_id in running:
+        action = "running"
+        COMFY.interrupt(url, job_id)
+    else:
+        raise ValueError("原队列中未找到此任务，可能已经完成。请刷新后查看。")
+
+    # HTTP success only acknowledges the request. Confirm against queue and history.
+    requested = _transition(job, after_cancel=True, status=action, cancel_requested=True, cancel_until=time.time() + 30,
+                            sync_error=None, sync_failures=None, retry_after=None)
+    if not requested:
+        return
+    try:
+        running, pending = _queue_snapshot(url)
+        _reconcile(requested, running, pending)
+    except Exception as exc:
+        _sync_failed(requested, f"中止请求已发送，等待远端确认：{exc}")
+        return
+    if action == "queued" and job_id in running:
+        raise ValueError("任务已经开始执行，请重新确认是否中止。")
 
 
-def delete_job(job_id: str) -> None:
-    with STORAGE_LOCK:
+def delete_job(job_id: str, *, forget: bool = False) -> None:
+    with storage_transaction():
         jobs = load_json(JOBS_PATH, [])
         target = next((j for j in jobs if j["id"] == job_id), None)
         if not target:
             return
-        jobs = [j for j in jobs if j["id"] != job_id]
-        save_json(JOBS_PATH, jobs)
-    for key in ("local_file", "clip_file"):
-        if target.get(key):
-            (OUTPUTS_DIR / target[key]).unlink(missing_ok=True)
+        if forget:
+            if target["status"] not in REMOTE_STATES or not target.get("sync_error"):
+                raise ValueError("仅无法同步的远端任务可以移除本地记录。")
+        elif target["status"] in ACTIVE_STATES:
+            raise ValueError("任务仍在进行中，请先中止任务或等待完成。")
+        remaining = [j for j in jobs if j["id"] != job_id]
+        # A later cut can still use the original's approved prefix.
+        files = sequence.segment_files(target)
+        for other in remaining:
+            files.difference_update(sequence.segment_files(other))
+        save_json(JOBS_PATH, remaining)
+    if not forget:
+        for filename in files:
+            (OUTPUTS_DIR / filename).unlink(missing_ok=True)
+        for key in ("local_file", "clip_file"):
+            if target.get(key):
+                (OUTPUTS_DIR / target[key]).unlink(missing_ok=True)
 
 
-def save_output_to_library(job_id: str) -> dict[str, Any]:
-    with STORAGE_LOCK:
-        jobs = load_json(JOBS_PATH, [])
-        target = next((j for j in jobs if j["id"] == job_id), None)
-    if not target or not target.get("local_file"):
+def _existing_image_asset(job_id: str, label: str, src: Path) -> dict[str, Any] | None:
+    with storage_transaction():
+        assets = load_json(ASSETS_PATH, [])
+        legacy = []
+        for asset in assets:
+            source = asset.get("source_job_id")
+            if source != job_id and (source is not None or asset.get("name") != label):
+                continue
+            path = _library_image_path(asset)
+            if path is None:
+                continue
+            if source == job_id:
+                return asset
+            legacy.append((asset, path))
+
+        # Old names contain only six characters of the ID. Prefer an explicit
+        # source match above, then verify the bytes before linking a legacy copy.
+        for asset, path in legacy:
+            if path.stat().st_size == src.stat().st_size and path.read_bytes() == src.read_bytes():
+                asset["source_job_id"] = job_id
+                save_json(ASSETS_PATH, assets)
+                return asset
+    return None
+
+
+def save_output_to_library(job_id: str, *, character: bool = False) -> dict[str, Any]:
+    target = _get_job(job_id)
+    is_image = target.get("mode") == "image"
+    if character and (not is_image or target.get("status") != "done"):
+        raise ValueError("仅已完成的图片任务可用作人物参考。")
+    if not target.get("local_file"):
         raise ValueError("该任务还没有已下载的本地成品。")
     src = OUTPUTS_DIR / target["local_file"]
-    if not src.is_file():
+    if src.name != target["local_file"] or src.is_symlink() or not src.is_file():
         raise ValueError("本地成品文件不存在。")
-    label = f"h3_{target.get('task', 'out').lower()}_{job_id[:6]}{src.suffix}"
-    return add_asset_bytes(label, src.read_bytes())
+    short_id = re.sub(r"[^A-Za-z0-9_-]", "_", job_id.removeprefix("series_")[:6])
+    family = target["engine"] if target.get("engine") in sd.SD_ENGINES else "h3"
+    label = f"{family}_{target.get('task', 'out').lower()}_{short_id}{src.suffix}"
+    if not is_image:
+        return add_asset_bytes(label, src.read_bytes())
+    if detect_kind(src.name) != "image":
+        raise ValueError("该任务的本地成品不是图片。")
+
+    recipe = None
+    checkpoint = target.get("checkpoint")
+    if family in sd.SD_ENGINES and isinstance(checkpoint, str) and checkpoint.strip():
+        # Persist only reproducible settings. Tray entries can contain arbitrary client metadata.
+        fields = ("engine", "checkpoint", "lora_name", "lora_strength", "sampler", "scheduler", "steps",
+                  "cfg", "denoise", "task", "aspect", "seed", "negative_prompt", "final_prompt", "prompt",
+                  "width", "height")
+        recipe = {key: target[key] for key in fields if isinstance(target.get(key), (str, int, float))}
+        if isinstance(target.get("tray"), list):
+            recipe["tray"] = [
+                {"id": ref["id"]} if isinstance(ref, dict) else ref for ref in target["tray"]
+                if isinstance(ref, str) or (isinstance(ref, dict) and isinstance(ref.get("id"), str))
+            ]
+
+    # Serialize Web and CLI imports of one job without holding the global storage
+    # transaction during thumbnail creation. Never use a remote ID as a path.
+    lock_id = uuid.uuid5(uuid.NAMESPACE_URL, job_id).hex
+    with file_lock(TMP_DIR / f".import-{lock_id}.lock"):
+        existing = _existing_image_asset(job_id, label, src)
+        if existing and recipe and "sd_recipe" not in existing:
+            # A previous import may predate recipes. Keep concurrent profile edits intact.
+            existing_id = existing["id"]
+            with storage_transaction():
+                assets = load_json(ASSETS_PATH, [])
+                existing = next((a for a in assets if a["id"] == existing_id), None)
+                if existing:
+                    existing["sd_recipe"] = recipe
+                    save_json(ASSETS_PATH, assets)
+        if existing:
+            return existing
+        return add_asset_bytes(label, src.read_bytes(), source_job_id=job_id, sd_recipe=recipe)

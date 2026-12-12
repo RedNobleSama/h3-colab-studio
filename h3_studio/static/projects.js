@@ -1,0 +1,237 @@
+/* Store creative inputs only. A tab draft survives reloads; named files require Save. */
+globalThis.studioProjects = (() => {
+  const cacheKey = "h3.workspace.v1";
+  const fields = [
+    "engineInput", "fastInput", "intensityInput", "secondsNumberInput", "aspectInput", "resInput", "seedInput",
+    "imgEngineInput", "imgAspectInput", "imgSizeInput", "imgSeedInput", "sdStepsInput", "sdCfgInput",
+    "sdDenoiseInput", "sdNegativeInput", "sdCheckpointInput", "sdLora", "sdLoraWeight", "videoTakes",
+  ];
+  let revision, blank, baseline, lastCache, busy = false;
+  const note = msg => { $("projectStatus").textContent = msg; };
+  const mediaKind = () => state.mode === "image" ? "image" : "video";
+
+  function snapshot() {
+    const media = Object.fromEntries(mediaDrafts);
+    media[mediaKind()] = {prompt: $("promptInput").value, tray: state.tray};
+    const prompts = Object.fromEntries(promptDrafts);
+    prompts[promptContext] = {text: $("finalPromptInput").value, source: state.rewriteSource};
+    return {
+      version: 1, mode: state.mode, media, prompts,
+      values: Object.fromEntries(fields.map(key => [key, $(key).value])),
+      characterId: state.characterId, coStarIds: state.coStarIds,
+      firstId: state.firstId, lastId: state.lastId, videoAspectSelected: state.videoAspectSelected,
+      segmented: state.segmented, review: $("reviewInput").checked, storyboard: state.storyboard,
+    };
+  }
+
+  function current() {
+    return JSON.stringify({name: $("projectName").value.trim(), draft: snapshot()});
+  }
+
+  function remember() {
+    const serialized = current();
+    const dirty = serialized !== baseline;
+    const data = JSON.stringify({id: state.projectId, revision, dirty, serialized});
+    if (data === lastCache) return;
+    lastCache = data;
+    if (!busy && dirty) note("有未保存的修改");
+    else if (!busy) note(state.projectId ? "已保存 · v" + revision : "草稿仅在当前标签页保留");
+    try { sessionStorage.setItem(cacheKey, data); }
+    catch { note("浏览器无法保留草稿，请保存项目"); }
+  }
+
+  function bind(id, rev) {
+    state.projectId = id || null;
+    revision = rev || null;
+    for (const key of ["copyProject", "removeProject", "projectScope"]) $(key).classList.toggle("hidden", !id);
+    if (!id) $("projectOnly").checked = false;
+    renderJobs();
+  }
+
+  function restore({id, name, revision: rev, draft}, dirty = false) {
+    if (draft?.version !== 1 || !["ref", "text", "frames", "image"].includes(draft.mode)) {
+      throw new Error("无法识别该草稿版本。");
+    }
+    const data = JSON.parse(JSON.stringify(draft));
+    const values = {...blank.values, ...data.values};
+    const media = new Map(Object.entries(data.media || {}));
+    const prompts = new Map(Object.entries(data.prompts || {}));
+    const exists = id => state.assets.some(a => a.id === id);
+    const missing = [data.firstId, data.lastId, data.characterId, ...(data.coStarIds || [])];
+    for (const item of media.values()) {
+      missing.push(...item.tray.map(t => t.id));
+      item.tray = item.tray.filter(t => exists(t.id));
+    }
+    const lost = new Set(missing.filter(id => id && !exists(id)));
+    if (lost.size && !confirm(`有 ${lost.size} 个关联素材已移除。是否忽略它们并继续打开？请核对分镜和素材编号。`)) return;
+    for (const key of fields) $(key).value = values[key];
+    // Clear both menus before applying a saved model, even when the family hasn't changed.
+    $("sdCheckpointInput").dataset.engine = "";
+    $("sdLora").dataset.engine = "";
+    $("sdCountInput").value = "1";
+    $("sdBatchNotice").textContent = "";
+    $("videoBatchStatus").textContent = "";
+    $("videoBatch").open = !!values.videoTakes;
+    $("projectName").value = name || "";
+    state.mode = data.mode;
+    state.characterId = exists(data.characterId) ? data.characterId : null;
+    state.coStarIds = state.characterId ? (data.coStarIds || []).filter(exists) : [];
+    state.firstId = exists(data.firstId) ? data.firstId : null;
+    state.lastId = exists(data.lastId) ? data.lastId : null;
+    state.videoAspectSelected = !!data.videoAspectSelected;
+    mediaDrafts.clear();
+    promptDrafts.clear();
+    for (const [key, item] of media) mediaDrafts.set(key, item);
+    for (const [key, item] of prompts) promptDrafts.set(key, item);
+    const active = media.get(mediaKind());
+    promptContext = data.mode === "image" ? imageEngine() : "video";
+    const final = prompts.get(promptContext);
+    state.tray = active?.tray || [];
+    $("promptInput").value = active?.prompt || "";
+    $("finalPromptInput").value = final?.text || "";
+    $("finalPromptDetails").open = !!final?.text;
+    state.rewriteSource = final?.source || null;
+    state.storyboard = null;
+    $("reviewInput").checked = !!data.review;
+    $("segmentedInput").checked = !!data.segmented;
+    syncSecondsUI(values.secondsNumberInput);
+    updateEngineUI();
+    setMode(data.mode);
+    for (const key of ["sdCheckpointInput", "sdLora"]) {
+      $(key).dataset.engine = imageEngine();
+      globalThis.studioCast.modelOption($(key), values[key]);
+    }
+    $("sdLoraWeightParam").classList.toggle("hidden", !usingSD() || !$("sdLora").value);
+    setStoryboard(data.storyboard?.segments || null, data.storyboard?.source);
+    updateWordCount();
+    bind(id, rev);
+    baseline = dirty || lost.size ? null : current();
+    lastCache = null;
+    remember();
+  }
+
+  async function refreshList() {
+    const data = await api("/api/projects");
+    const menu = $("projectSelect");
+    menu.replaceChildren(new Option("打开项目…", ""));
+    for (const item of data.projects) menu.add(new Option(item.name + " · v" + item.revision, item.id));
+  }
+
+  async function operate(action) {
+    if (busy) return;
+    const buttons = ["saveProject", "copyProject", "newProject", "removeProject", "projectSelect"];
+    busy = true;
+    buttons.forEach(key => { $(key).disabled = true; });
+    try { await action(); }
+    catch (e) { note(e.message); toast(e.message, "err"); }
+    finally {
+      busy = false;
+      buttons.forEach(key => { $(key).disabled = false; });
+    }
+  }
+
+  async function save(copy) {
+    const record = JSON.parse(current());
+    if (copy) {
+      const name = prompt("新项目名称", record.name + " 副本");
+      if (name == null) return;
+      record.name = name.trim();
+    }
+    if (!record.name) {
+      $("projectName").focus();
+      throw new Error("请填写项目名称。");
+    }
+    const request = copy || !state.projectId ? record : {...record, id: state.projectId, revision};
+    const {project} = await api("/api/projects", {method: "POST", body: JSON.stringify(request)});
+    if (copy) $("projectName").value = project.name;
+    bind(project.id, project.revision);
+    baseline = JSON.stringify(record);
+    remember();
+    note(current() === baseline ? "已保存 · v" + revision : "有未保存的修改");
+    await refreshList();
+  }
+
+  const allowSwitch = () => current() === baseline || confirm("当前修改还未保存，切换项目将放弃这些修改。确定继续吗？");
+  async function open() {
+    const id = $("projectSelect").value;
+    $("projectSelect").value = "";
+    if (!id) return;
+    const {project} = await api("/api/projects/" + encodeURIComponent(id));
+    if (allowSwitch()) {
+      restore(project);
+      note(current() === baseline ? "已打开 · v" + revision : "有未保存的修改");
+    }
+  }
+
+  async function remove() {
+    if (!state.projectId || !confirm("删除当前项目文件并清空编辑区？已生成的任务和库中素材会保留。")) return;
+    await api("/api/projects/" + encodeURIComponent(state.projectId) + "?revision=" + revision, {method: "DELETE"});
+    restore({draft: blank});
+    note("已删除项目文件");
+    await refreshList();
+  }
+
+  function visibleJobs() {
+    const rows = state.projectId && $("projectOnly").checked
+      ? state.jobs.filter(job => job.project_id === state.projectId) : state.jobs;
+    const timed = rows.filter(job => Number.isFinite(job.worker_seconds));
+    const total = timed.reduce((sum, job) => sum + job.worker_seconds, 0);
+    const rate = $("hourRate").value;
+    const price = rate && Number.isFinite(Number(rate)) && Number(rate) >= 0
+      ? " · 约 ¥" + (total * Number(rate) / 3600).toFixed(2) : "";
+    $("usageLabel").textContent = timed.length ? "执行用时 " + fmtTime(total) + price : "执行用时与费用估算";
+    $("usageNotes").textContent = `当前列表 ${timed.length}/${rows.length} 个任务有计时。只累计算力端返回的执行时段，不含排队、传输、人工审核和空闲。费用仅供估算。`;
+    return rows;
+  }
+
+  async function queue() {
+    if ($("queueVideos").disabled) return;
+    const payload = collectRequestPayload();
+    const prompts = $("videoTakes").value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    const url = $("colabUrlInput").value.trim();
+    if (!url || $("workerToken").value) return toast("请先填写算力地址并完成连接检测。", "err");
+    if (payload.segmented || payload.mode === "image") return toast("请先切换到非分段的视频模式。", "err");
+    if (prompts.length < 2 || prompts.length > 8) return toast("每行一条，最多 8 条，至少 2 条。", "err");
+    if (!confirm(`确定提交 ${prompts.length} 条独立视频？每条 ${payload.seconds} 秒，将分别占用 Colab GPU。`)) return;
+    if (state.projectId) payload.project_id = state.projectId;
+    const body = JSON.stringify({...payload, prompt: "", final_prompt: "", colab_url: url, prompts});
+    $("queueVideos").disabled = true;
+    const status = msg => { $("videoBatchStatus").textContent = msg; };
+    status("正在逐条提交，请勿重复操作…");
+    try {
+      const result = await api("/api/generate/videos", {method: "POST", body});
+      status(result.batch_error || `已提交 ${result.jobs.length} 条独立视频，请在任务区查看。`);
+    } catch (e) {
+      status(e.message + " 请核对任务和远端队列后再试。");
+    } finally {
+      $("queueVideos").disabled = false;
+      await loadJobs();
+    }
+  }
+
+  async function init() {
+    blank = JSON.parse(JSON.stringify(snapshot()));
+    baseline = current();
+    try {
+      const cached = JSON.parse(sessionStorage.getItem(cacheKey));
+      if (cached) {
+        restore({...JSON.parse(cached.serialized), id: cached.id, revision: cached.revision}, cached.dirty);
+        if (current() !== baseline) note("已恢复本页草稿 · 有未保存的修改");
+      }
+    } catch { note("未能恢复上次草稿，请从项目列表打开。"); }
+    $("projectSelect").onchange = () => operate(open);
+    $("saveProject").onclick = () => operate(() => save(false));
+    $("copyProject").onclick = () => operate(() => save(true));
+    $("newProject").onclick = () => { if (allowSwitch()) restore({draft: blank}); };
+    $("removeProject").onclick = () => operate(remove);
+    $("projectOnly").onchange = renderJobs;
+    $("hourRate").oninput = visibleJobs;
+    $("queueVideos").onclick = queue;
+    window.addEventListener("pagehide", remember);
+    setInterval(remember, 1500);
+    remember();
+    await refreshList();
+  }
+
+  return {init, visibleJobs};
+})();

@@ -1,0 +1,87 @@
+"""Submit SD candidates or independent videos to one worker, preserving partial success."""
+from __future__ import annotations
+
+import random
+import uuid
+from typing import Any
+
+from . import jobs, sd
+
+
+def _seeds(seed: int, count: int) -> list[int]:
+    # Every seed in the response must round-trip through a JavaScript Number.
+    if type(seed) is not int or not -1 <= seed < 2**53:
+        raise ValueError("批量生成的种子须为 -1 或不超过 9007199254740991 的非负整数。")
+    if seed != -1:
+        return [(seed + i) % 2**53 for i in range(count)]
+    seeds = []
+    while len(seeds) < count:
+        value = random.getrandbits(48)
+        if value not in seeds:
+            seeds.append(value)
+    return seeds
+
+
+def submit_images(req: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(req, dict):
+        raise ValueError("生图请求必须是 JSON 对象。")
+    count = req.get("count", 1)
+    if type(count) is not int or not 1 <= count <= 4:
+        raise ValueError("生图数量须为 1 到 4 之间的整数。")
+    if count == 1:
+        return {"job": jobs.submit_image_job(req)}
+    if req.get("engine") not in sd.SD_ENGINES:
+        raise ValueError("批量生图仅支持 SDXL 和 SD 1.5。")
+
+    batch_id = uuid.uuid4().hex
+    submitted = []
+    params = req.copy()
+    params.pop("count")
+    for i, seed in enumerate(_seeds(req.get("seed", -1), count), 1):
+        try:
+            job = jobs.submit_image_job(dict(params, seed=seed), batch=(batch_id, i, count))
+        except Exception:
+            if not submitted:
+                raise
+            # A lost reply or failed local write can follow a successful remote
+            # enqueue. Never replay it or echo worker diagnostics to the page.
+            pending = f"后续 {count - i} 张未提交。" if i < count else ""
+            error = (f"已确认提交 {len(submitted)}/{count} 张。第 {i} 张提交结果待确认，"
+                     f"请先核对 ComfyUI 队列和历史记录。{pending}未自动重试。")
+            return {"job": submitted[0], "jobs": submitted, "batch_error": error}
+        submitted.append(job)
+        # The default address can change while the first request is in flight.
+        params["colab_url"] = submitted[0]["colab_url"]
+    return {"job": submitted[0], "jobs": submitted}
+
+
+def submit_videos(req: dict[str, Any]) -> dict[str, Any]:
+    """Queue independent takes with one cast and one worker, in the order supplied."""
+    if not isinstance(req, dict):
+        raise ValueError("批量视频请求必须是 JSON 对象。")
+    prompts = req.get("prompts")
+    if not isinstance(prompts, list) or not 2 <= len(prompts) <= 8 or any(
+        not isinstance(text, str) or not text.strip() for text in prompts
+    ):
+        raise ValueError("请提供 2–8 条独立视频描述。")
+    if req.get("mode") not in ("ref", "text", "frames") or req.get("segmented") or req.get("review") or "segment_prompts" in req:
+        raise ValueError("独立视频批量模式不支持自动分段和逐段审核。")
+    if not isinstance(req.get("colab_url"), str) or not req["colab_url"].strip():
+        raise ValueError("请先指定本批视频的算力地址。")
+    if req.get("final_prompt"):
+        raise ValueError("请直接使用每条视频的独立描述。")
+    params = {k: v for k, v in req.items() if k != "prompts"}
+    group = uuid.uuid4().hex
+    requests = [dict(params, prompt=p.strip(), seed=seed) for p, seed in zip(prompts, _seeds(req.get("seed", -1), len(prompts)))]
+    for item in requests:
+        jobs.resolve_video_inputs(item, include_tail=False)
+    submitted = []
+    for i, item in enumerate(requests, 1):
+        try:
+            submitted.append(jobs.submit_video_job(item, batch=(group, i, len(requests))))
+        except Exception:
+            if not submitted:
+                raise
+            return {"job": submitted[0], "jobs": submitted,
+                    "batch_error": f"已确认提交 {i-1} 条视频。第 {i} 条结果待确认，后续停止提交。请核对队列后再试。"}
+    return {"job": submitted[0], "jobs": submitted}

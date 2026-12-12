@@ -3,10 +3,8 @@ from __future__ import annotations
 
 import io
 import json
-import os
 import subprocess
 import sys
-import tempfile
 import threading
 import unittest
 import urllib.request
@@ -18,23 +16,15 @@ from PIL import Image
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
+from tests.studio_test_case import StudioTestCase
 
-class TestStudio(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls._tmp = tempfile.TemporaryDirectory(prefix="h3_studio_test_")
-        os.environ["H3_STUDIO_DATA"] = cls._tmp.name
-        os.environ["H3_STUDIO_SECRETS"] = str(Path(cls._tmp.name) / "secrets.json")
 
-    @classmethod
-    def tearDownClass(cls) -> None:
-        cls._tmp.cleanup()
-
+class TestStudio(StudioTestCase):
     def test_notebook_builds_and_compiles(self) -> None:
         sys.path.insert(0, str(PROJECT_ROOT / "colab"))
         import build_notebook  # type: ignore
 
-        out = build_notebook.build(Path(self._tmp.name) / "test_worker.ipynb")
+        out = build_notebook.build(self.data_dir / "test_worker.ipynb")
         self.assertTrue(out.is_file())
         nb = json.loads(out.read_text(encoding="utf-8"))
         self.assertEqual(nb["metadata"]["colab"]["gpuType"], "L4")
@@ -110,6 +100,9 @@ class TestStudio(unittest.TestCase):
         self.assertEqual(wf[N_COND]["inputs"]["ref_videos.ref_video_0"], ["rc0", 0])
         self.assertEqual(wf[N_COND]["inputs"]["ref_audios.ref_audio_0"], ["ra0", 0])
         self.assertEqual(wf[N_SAMPLER]["inputs"]["positive"], ["mc", 0])
+        self.assertEqual(wf["mc"]["inputs"]["hold"], "pinned")
+        self.assertFalse(wf["mc"]["inputs"]["geiru_drop"])
+        self.assertEqual(wf["mc"]["inputs"]["sound_release"], 12)
         self.assertIn("mt", wf)
         # Action LoRAs bypassed when intensity == "off"
         for aid in cfg["loras"]["action"]:
@@ -140,6 +133,30 @@ class TestStudio(unittest.TestCase):
         self.assertEqual(l_steps, 6)
         self.assertEqual(wf_lite["54"]["class_type"], "KSampler")
         self.assertEqual(wf_lite["59"]["class_type"], "BlockSparseAttention")
+
+        # Duration clamping & frame-grid upper bound (ComfyUI max 3600 frames, 17k + 5)
+        from h3_studio.config import MAX_VIDEO_FRAMES, MAX_VIDEO_SECONDS, MIN_VIDEO_SECONDS
+        from h3_studio.jobs import clamp_video_seconds
+        from h3_studio.workflows import N_LEN, N_SECONDS
+
+        self.assertEqual(clamp_video_seconds(1), MIN_VIDEO_SECONDS)
+        self.assertEqual(clamp_video_seconds(60), 60.0)
+        self.assertEqual(clamp_video_seconds(150), MAX_VIDEO_SECONDS)
+        self.assertEqual(clamp_video_seconds(300), MAX_VIDEO_SECONDS)
+        self.assertEqual(clamp_video_seconds("invalid"), 10.0)
+
+        wf_long, _, _, _ = build_enhanced_video_workflow(
+            cfg, "Long scene", "Ref2VA", chosen, seconds=150, size=(832, 480), seed=1
+        )
+        self.assertEqual(wf_long[N_SECONDS]["inputs"]["value"], 150.0)
+        expr_enh = wf_long[N_LEN]["inputs"]["expression"]
+        expr_lite = wf_lite["58"]["inputs"]["expression"]
+        for expr in (expr_enh, expr_lite):
+            for sec in (4, 10, 15, 30, 60, 120, 149, 150):
+                frames = eval(expr, {"__builtins__": {"min": min, "max": max, "round": round}}, {"a": float(sec)})
+                self.assertLessEqual(frames, 3600)
+                self.assertLessEqual(frames, MAX_VIDEO_FRAMES)
+                self.assertEqual(frames % 17, 5)
 
         # P-H3-Image editing workflow & wiring check
         refs = [{"remote_name": "img1.png"}, {"remote_name": "img2.png"}]
@@ -187,6 +204,8 @@ class TestStudio(unittest.TestCase):
             with urllib.request.urlopen(base + "/") as r:
                 html = r.read().decode("utf-8")
                 self.assertIn("H3 Colab Studio", html)
+                self.assertIn('id="secondsNumberInput"', html)
+                self.assertIn('max="150"', html)
 
             # Config endpoint
             with urllib.request.urlopen(base + "/api/config") as r:

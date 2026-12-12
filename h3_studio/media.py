@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+import math
 import shutil
 import subprocess
 import tempfile
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +40,18 @@ def detect_kind(filename: str) -> str:
     raise ValueError(f"不支持的文件格式：{ext or filename}")
 
 
+def _duration(info: dict[str, Any]) -> float | None:
+    """Preserve stream timing until the caller rounds to the target frame rate."""
+    try:
+        seconds = float(int(info["duration_ts"]) * Fraction(info["time_base"]))
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        try:
+            seconds = float(info["duration"])
+        except (KeyError, TypeError, ValueError):
+            return None
+    return seconds if math.isfinite(seconds) and seconds > 0 else None
+
+
 def probe_media(path: Path, kind: str) -> dict[str, Any]:
     info: dict[str, Any] = {"width": None, "height": None, "duration": None, "has_audio": False}
     if kind == "image":
@@ -56,17 +70,15 @@ def probe_media(path: Path, kind: str) -> dict[str, Any]:
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, check=True)
     data = json.loads(res.stdout or "{}")
-    fmt = data.get("format") or {}
-    if fmt.get("duration"):
-        try:
-            info["duration"] = round(float(fmt["duration"]), 2)
-        except ValueError:
-            pass
+    info["duration"] = _duration(data.get("format") or {})
     for stream in data.get("streams") or []:
         ctype = stream.get("codec_type")
         if ctype == "video" and info["width"] is None:
             info["width"] = stream.get("width")
             info["height"] = stream.get("height")
+            if kind == "video":
+                # A longer audio track should not turn into frozen frames at the cut.
+                info["duration"] = _duration(stream) or info["duration"]
         elif ctype == "audio":
             info["has_audio"] = True
     return info
@@ -107,25 +119,22 @@ def make_thumbnail(src_path: Path, kind: str, dest_path: Path, max_side: int = 3
 def extract_last_frame(video_path: Path, dest_path: Path) -> Path:
     """Extract the last frame of a video clip as a PNG/JPEG image."""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        ffmpeg_exe(), "-y", "-loglevel", "error",
-        "-sseof", "-0.2",
-        "-i", str(video_path),
-        "-update", "1",
-        "-q:v", "2",
-        str(dest_path),
-    ]
-    res = subprocess.run(cmd, capture_output=True)
-    if res.returncode != 0 or not dest_path.is_file():
-        cmd_fb = [
-            ffmpeg_exe(), "-y", "-loglevel", "error",
-            "-i", str(video_path),
-            "-frames:v", "1",
-            "-q:v", "2",
-            str(dest_path),
-        ]
-        subprocess.run(cmd_fb, check=True, capture_output=True)
-    return dest_path
+    with tempfile.TemporaryDirectory(dir=dest_path.parent, prefix=".h3-frame-") as td:
+        frame = Path(td) / dest_path.name
+        # An audio tail or a long last frame can make an end-relative seek
+        # return no video. Decode through EOF on retry, keeping only the last image.
+        for seek in (["-sseof", "-0.2"], []):
+            frame.unlink(missing_ok=True)
+            cmd = [
+                ffmpeg_exe(), "-nostdin", "-y", "-loglevel", "error", *seek,
+                "-i", str(video_path), "-map", "0:v:0", "-fps_mode", "passthrough",
+                "-update", "1", "-q:v", "2", str(frame),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode == 0 and frame.is_file() and frame.stat().st_size:
+                frame.replace(dest_path)
+                return dest_path
+        raise RuntimeError(f"无法提取视频尾帧：{res.stderr.strip()[-500:] or '视频没有可用画面'}")
 
 
 def extract_sparse_frames(video_path: Path, count: int = 8) -> tuple[float, list[tuple[float, Image.Image]]]:
@@ -173,12 +182,19 @@ def conform_video(
 ) -> Path:
     """Re-encode (or extract tail of) video to 24fps, exact widthxheight, stereo 48kHz audio."""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [ffmpeg_exe(), "-y", "-loglevel", "error"]
+    cmd = [ffmpeg_exe(), "-nostdin", "-y", "-loglevel", "error"]
     if tail:
-        cmd += ["-sseof", f"-{tail}"]
+        duration = probe_media(src_path, "video")["duration"]
+        if duration:
+            cmd += ["-ss", str(max(0, duration - tail))]
+        else:
+            cmd += ["-sseof", f"-{tail}"]
     cmd += ["-i", str(src_path)]
     if not has_audio:
         cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
+    else:
+        # Keep the entire picture when the source audio ends before the video.
+        cmd += ["-af", "aresample=48000:first_pts=0,apad"]
     cmd += [
         "-vf",
         f"fps={FPS},scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1",
@@ -210,4 +226,98 @@ def join_clips(first_path: Path, second_path: Path, dest_path: Path) -> Path:
         str(dest_path),
     ]
     subprocess.run(cmd, check=True, capture_output=True)
+    return dest_path
+
+
+def join_segments(paths: list[Path], frames: list[int], dest_path: Path, width: int, height: int) -> Path:
+    """Conform, trim or pad each segment and encode the entire timeline once."""
+    return _encode_segments(paths, frames, dest_path, width, height)
+
+
+def make_segment_tail(
+    src_path: Path, dest_path: Path, frames: int, width: int, height: int, tail_seconds: float
+) -> Path:
+    """Extract the motion context ending at the same frame used in the final cut."""
+    if not math.isfinite(tail_seconds) or tail_seconds <= 0:
+        raise ValueError("运动上下文时长必须大于 0。")
+    return _encode_segments(
+        [src_path], [frames], dest_path, width, height, tail_frames=max(1, round(tail_seconds * FPS))
+    )
+
+
+def _encode_segments(
+    paths: list[Path], frames: list[int], dest_path: Path, width: int, height: int, *, tail_frames: int | None = None
+) -> Path:
+    if not paths or len(paths) != len(frames):
+        raise ValueError("请为每段视频指定对应的目标帧数。")
+    if any(type(n) is not int or n < 1 for n in frames):
+        raise ValueError("每段视频的目标帧数必须是正整数。")
+    if any(type(n) is not int or n < 2 or n % 2 for n in (width, height)):
+        raise ValueError("输出宽度和高度必须是正偶数。")
+
+    cmd = [ffmpeg_exe(), "-nostdin", "-y", "-loglevel", "error", "-xerror", "-filter_complex_threads", "2"]
+    filters: list[str] = []
+    total_frames = 0
+    for i, (path, count) in enumerate(zip(paths, frames)):
+        if not path.is_file():
+            raise ValueError(f"第 {i + 1} 段视频不存在：{path.name}")
+        try:
+            info = probe_media(path, "video")
+        except subprocess.CalledProcessError as exc:
+            raise ValueError(f"无法读取第 {i + 1} 段视频 {path.name}：{exc.stderr.strip()[-500:]}") from exc
+        if not info["width"]:
+            raise ValueError(f"第 {i + 1} 段素材没有视频轨道：{path.name}")
+
+        # Limit decoder threads per input so a long timeline does not create
+        # a separate CPU-sized thread pool for every clip.
+        cmd += ["-threads", "1", "-i", str(path)]
+        start = max(0, count - tail_frames) if tail_frames else 0
+        total_frames += count - start
+        filters.append(
+            f"[{i}:v:0]setpts=PTS-STARTPTS,fps={FPS}:eof_action=pass,"
+            f"tpad=stop_mode=clone:stop={count},trim=start_frame={start}:end_frame={count},setpts=PTS-STARTPTS,"
+            f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height},setsar=1,format=yuv420p[v{i}]"
+        )
+        start_sample = start * 48000 // FPS
+        samples = count * 48000 // FPS
+        if info["has_audio"]:
+            audio = f"[{i}:a:0]aresample=48000:first_pts=0,apad=whole_len={samples}"
+        else:
+            audio = "anullsrc=r=48000:cl=stereo"
+        filters.append(
+            f"{audio},aformat=sample_fmts=fltp:channel_layouts=stereo,"
+            f"atrim=start_sample={start_sample}:end_sample={samples},asetpts=N/SR/TB[a{i}]"
+        )
+
+    # Reset timestamps after concat to avoid rounding drift at segment boundaries.
+    videos = "".join(f"[v{i}]" for i in range(len(paths)))
+    audios = "".join(f"[a{i}]" for i in range(len(paths)))
+    filters += [
+        f"{videos}concat=n={len(paths)}:v=1:a=0,settb=1/{FPS},setpts=N[v]",
+        f"{audios}concat=n={len(paths)}:v=0:a=1,asettb=1/48000,asetpts=N[a]",
+    ]
+    cmd += [
+        "-filter_complex", ";".join(filters), "-map", "[v]", "-map", "[a]",
+        "-r", str(FPS), "-c:v", "libx264", "-crf", "12" if tail_frames else "17",
+        "-preset", "veryfast", "-threads:v", "4",
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+        "-movie_timescale", "48000", "-movflags", "+faststart",
+    ]
+
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest_path.parent, prefix=".h3-join-") as td:
+        output = Path(td) / "joined.mp4"
+        try:
+            subprocess.run([*cmd, str(output)], check=True, capture_output=True, text=True)
+            result = subprocess.run([
+                ffprobe_exe(), "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=nb_frames",
+                "-of", "default=nw=1:nk=1", str(output),
+            ], check=True, capture_output=True, text=True)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(f"视频分段拼接失败：{exc.stderr.strip()[-800:] or '请检查媒体文件'}") from exc
+        actual = result.stdout.strip()
+        if actual != str(total_frames):
+            raise RuntimeError(f"处理后帧数不符，预期 {total_frames} 帧，实际 {actual or '未知'} 帧。")
+        output.replace(dest_path)
     return dest_path

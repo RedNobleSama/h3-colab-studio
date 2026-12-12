@@ -1,0 +1,145 @@
+"""Run the Colab download and startup cells offline using tiny model fixtures."""
+import hashlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+from contextlib import nullcontext, redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from colab import build_notebook
+
+
+XL = "sd_xl_base_1.0.safetensors"
+V15 = "v1-5-pruned-emaonly.safetensors"
+CHECKPOINTS = {
+    XL: (6938078334, "31e35c80fc4829d14f90153f4c74cd59c90b779f6afe05a74cd6120b893f7e5b"),
+    V15: (4265146304, "6ce0161689b3853acaa03779ec93eafe75a02f4ced659bee03f50797806fa2fa"),
+}
+
+
+class TestSDNotebook(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.comfy = self.root / "ComfyUI"
+        self.comfy.mkdir()
+        self.checkpoints = self.comfy / "models" / "checkpoints"
+        self.cache = self.root / "drive" / "MyDrive" / "H3_models"
+        self.downloads = []
+        self.corrupt = set()
+
+    def download(self, *, repo_id, filename, local_dir):
+        self.downloads.append((repo_id, filename))
+        path = Path(local_dir) / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"?" * len(path.name) if path.name in self.corrupt else path.name.encode())
+        return str(path)
+
+    def install(self, **flags):
+        source = build_notebook.CELLS[2]["source"].replace("/content", self.root.as_posix())
+        for flag, enabled in flags.items():
+            source = source.replace(f"{flag} = {not enabled} ", f"{flag} = {enabled} ")
+        for name, (size, digest) in CHECKPOINTS.items():
+            # Exercise the actual size and checksum logic without fetching model weights.
+            self.assertIn(f'{size}, "{digest}"', source)
+            source = source.replace(f'{size}, "{digest}"', f'{len(name)}, "{hashlib.sha256(name.encode()).hexdigest()}"')
+        modules = {
+            "huggingface_hub": SimpleNamespace(hf_hub_download=self.download),
+            "safetensors": SimpleNamespace(SafetensorError=ValueError, safe_open=Mock(
+                side_effect=lambda *a, **kw: nullcontext({"tensor": 1}))),
+            "google.colab": SimpleNamespace(drive=Mock()),
+        }
+        namespace = {}
+        with patch.dict(sys.modules, modules), redirect_stdout(io.StringIO()):
+            exec(source, namespace)
+        return namespace
+
+    def test_checked_in_notebook_matches_generator(self):
+        fresh = build_notebook.build(self.root / "worker.ipynb")
+        notebook = build_notebook.COLAB_DIR / "H3_Colab_Worker.ipynb"
+        self.assertEqual(fresh.read_bytes(), notebook.read_bytes())
+
+    def test_default_and_incremental_download(self):
+        state = self.install()
+        self.assertTrue(state["INSTALL_IMAGE"] and state["INSTALL_ENHANCED"])
+        self.assertFalse(state["USE_DRIVE_CACHE"])
+        self.assertEqual(set(self.checkpoints.iterdir()), {self.checkpoints / XL})
+        self.assertIn(("stabilityai/stable-diffusion-xl-base-1.0", XL), self.downloads)
+        self.downloads.clear()
+        self.install(INSTALL_SD15=True)
+        self.assertEqual(self.downloads, [("stable-diffusion-v1-5/stable-diffusion-v1-5", V15)])
+        self.assertEqual((self.checkpoints / V15).read_bytes(), V15.encode())
+        with patch("shutil.disk_usage", return_value=SimpleNamespace(free=0)):
+            self.assertEqual(self.install(INSTALL_SD15=True)["needed"], 0)
+        self.assertEqual(len(self.downloads), 1)
+
+    def test_sd_optional_and_disk_preflight(self):
+        with patch("shutil.disk_usage", return_value=SimpleNamespace(free=0)):
+            with self.assertRaisesRegex(RuntimeError, "空间不足"):
+                self.install()
+        self.assertFalse(self.downloads)
+        self.install(INSTALL_ENHANCED=False, INSTALL_IMAGE=False, INSTALL_SDXL=False)
+        self.assertEqual(len(self.downloads), 4)
+        self.assertFalse(self.checkpoints.exists())
+
+    def test_reject_incomplete_target_and_invalid_download(self):
+        self.checkpoints.mkdir(parents=True)
+        dest = self.checkpoints / XL
+        dest.write_bytes(b"partial")
+        self.corrupt.add(XL)
+        with self.assertRaisesRegex(RuntimeError, "校验失败"):
+            self.install()
+        self.assertEqual(dest.read_bytes(), b"partial")
+        self.corrupt.clear()
+        self.install()
+        self.assertEqual(dest.read_bytes(), XL.encode())
+
+    def test_drive_restore_and_corrupt_cache_repair(self):
+        self.install(USE_DRIVE_CACHE=True)
+        self.downloads.clear()
+        dest = self.checkpoints / XL
+        dest.unlink()
+        self.install(USE_DRIVE_CACHE=True)
+        self.assertFalse(self.downloads)
+        self.assertEqual(dest.read_bytes(), XL.encode())
+        dest.unlink()
+        (self.cache / XL).write_bytes(b"?" * len(XL))
+        self.install(USE_DRIVE_CACHE=True)
+        self.assertEqual(self.downloads, [("stabilityai/stable-diffusion-xl-base-1.0", XL)])
+        self.assertEqual((self.cache / XL).read_bytes(), XL.encode())
+        self.assertFalse(list(self.root.rglob("*.part")))
+
+    def test_same_worker_reports_checkpoints_before_starting_tunnel(self):
+        source = build_notebook.CELLS[3]["source"].replace("/content", self.root.as_posix())
+        source = source.replace("ENABLE_TOKEN = True ", "ENABLE_TOKEN = False ")
+        (self.root / "cloudflared").touch()
+
+        def start(cmd, *, stdout, **kwargs):
+            if "tunnel" in cmd:
+                stdout.write("https://test.trycloudflare.com")
+                stdout.close()
+            return Mock()
+
+        for choices in ([[XL]], ["COMBO", {"options": [XL]}]):
+            stats = {"devices": [{"name": "Test", "vram_total": 1}]}
+            catalog = {"CheckpointLoaderSimple": {"input": {"required": {"ckpt_name": choices}}}}
+            responses = [io.BytesIO(json.dumps(data).encode()) for data in (stats, catalog)]
+            output = io.StringIO()
+            state = {"SD_CHECKS": {XL: None, V15: None}}
+            with (patch("subprocess.Popen", side_effect=start) as launch,
+                  patch("subprocess.run", side_effect=AssertionError("unexpected external command")),
+                  patch("urllib.request.urlopen", side_effect=responses) as request,
+                  patch("time.sleep"), redirect_stdout(output)):
+                try:
+                    exec(source, state)
+                finally:
+                    state["comfy_log"].close()
+            self.assertEqual(launch.call_count, 2)
+            self.assertEqual(request.call_args.args[0], "http://127.0.0.1:8188/object_info/CheckpointLoaderSimple")
+            self.assertEqual(state["checkpoints"], [XL])
+            self.assertIn("未识别到 " + V15, output.getvalue())

@@ -1,0 +1,125 @@
+"""CLI contract checks. All generated files are stubs in the isolated test directory."""
+from __future__ import annotations
+
+import io
+import json
+from contextlib import redirect_stderr, redirect_stdout
+from unittest.mock import patch
+
+from h3_studio import cli, config, jobs
+from tests.studio_test_case import StudioTestCase
+
+
+class TestSegmentCLI(StudioTestCase):
+    def setUp(self):
+        super().setUp()
+        self.prompts = ["Dawn. <d>[Chinese] 早安</d>", "The road curves.", "The bridge."]
+        self.job = {
+            "id": "local", "status": "running", "task": "T2VA", "mode": "text", "seed": 42,
+            "width": 960, "height": 544, "seconds": 30, "colab_url": "https://old.invalid",
+            "segments": [{"prompt": p, "seconds": 10} for p in self.prompts],
+        }
+        self.done = dict(self.job, status="done", local_file="result.mp4")
+        (config.OUTPUTS_DIR / self.done["local_file"]).write_bytes(b"video")
+        self.file = self.data_dir / "prompts.json"
+        self.out = self.data_dir / "exports" / "video.mp4"
+        for name in ("run_rewrite", "submit_video_job", "_wait_job", "_monitor", "add_asset_file"):
+            mock = patch.object(cli, name)
+            setattr(self, name, mock.start())
+            self.addCleanup(mock.stop)
+        self.submit_video_job.return_value = self.job
+        self._wait_job.return_value = self.done
+        self.run_rewrite.return_value = {"segments": self.job["segments"], "seconds_used": 1, "provider": "gemini"}
+        self.add_asset_file.side_effect = lambda path: {"id": path.name}
+
+    def invoke(self, *args, expected=0):
+        output, errors = io.StringIO(), io.StringIO()
+        with redirect_stderr(errors), redirect_stdout(output):
+            status = cli.main(list(args))
+        self.assertEqual(status, expected, errors.getvalue())
+        return output.getvalue() if status == 0 else errors.getvalue()
+
+    def test_without_rewrite_uses_local_segments_and_time_budget(self):
+        self.invoke("video", "--mode", "text", "--seconds", "30", "--segmented", "--prompt", "daybreak")
+        req = self.submit_video_job.call_args.args[0]
+        self.assertTrue(req["segmented"])
+        self.assertNotIn("segment_prompts", req)
+        self.assertEqual(req["prompt"], "daybreak")
+        self.run_rewrite.assert_not_called()
+        self._wait_job.assert_called_once_with("local", timeout_min=120)
+
+    def test_video_rewrites_once_and_honors_explicit_timeout(self):
+        self.invoke("video", "--seconds", "30", "--segmented", "--rewrite", "--prompt", "daybreak",
+                    "--timeout-min", "45", "--out", str(self.out))
+        self.run_rewrite.assert_called_once()
+        req = self.submit_video_job.call_args.args[0]
+        self.assertEqual(req["segment_prompts"], self.prompts)
+        self.assertNotIn("final_prompt", req)
+        self._wait_job.assert_called_once_with("local", timeout_min=45)
+        self.assertEqual(self.out.read_bytes(), b"video")
+
+    def test_rewrite_output_is_editable_and_round_trips_with_the_same_references(self):
+        common = ("--seconds", "30", "--mode", "ref", "--extend", "original.mp4",
+                  "--image", "ref.png", "--prompt", "@图片1 骑自行车")
+        text = self.invoke("rewrite", "--segmented", *common)
+        self.assertEqual(json.loads(text), self.prompts)
+        self.file.write_text(text, encoding="utf-8")
+        self.invoke("video", "--segment-prompts", str(self.file), *common)
+        self.run_rewrite.assert_called_once()
+        req = self.submit_video_job.call_args.args[0]
+        self.assertTrue(req["segmented"])
+        self.assertEqual(req["segment_prompts"], self.prompts)
+        self.assertEqual(req["tray"], self.run_rewrite.call_args.args[0]["tray"])
+        self.assertEqual(req["tray"][-1], {"id": "original.mp4", "extend": True})
+
+    def test_segment_prompts_can_replace_the_original_text(self):
+        self.file.write_text(json.dumps(self.prompts), encoding="utf-8")
+        self.invoke("video", "--mode", "text", "--seconds", "30", "--segment-prompts", str(self.file))
+        req = self.submit_video_job.call_args.args[0]
+        self.assertEqual(req["prompt"], "")
+        self.assertEqual(req["segment_prompts"], self.prompts)
+        self.run_rewrite.assert_not_called()
+
+    def test_invalid_settings_and_files_fail_before_import_or_submission(self):
+        for options in (("--seconds", "15"), ("--seconds", "151"), ("--lite",), ("--mode", "frames"),
+                        ("--mode", "text"), ("--rewrite", "--segment-prompts", str(self.file))):
+            with self.subTest(options=options):
+                self.invoke("video", "--seconds", "30", "--segmented", "--image", "unused.png", *options, expected=1)
+        for data in ("bad json", '["one"]', '["one","two",false]', '["one","two"," "]'):
+            self.file.write_text(data, encoding="utf-8")
+            self.invoke("video", "--seconds", "30", "--segment-prompts", str(self.file), expected=1)
+        self.add_asset_file.assert_not_called()
+        self.run_rewrite.assert_not_called()
+        self.submit_video_job.assert_not_called()
+
+    def test_resume_does_not_resubmit_or_switch_the_worker(self):
+        config.save_json(config.JOBS_PATH, [self.job])
+        with patch.object(jobs, "retry_job") as retry:
+            self.invoke("resume", "local")
+            self._monitor.assert_called_once_with(self.job)
+            self._wait_job.assert_called_once_with("local", timeout_min=120)
+            self.invoke("resume", "local", "--url", "https://new.invalid", expected=1)
+            self.invoke("resume", "local", "--retry", "--url", " ", expected=1)
+            config.save_json(config.JOBS_PATH, [dict(self.job, status="error", error="offline")])
+            self.assertIn("--retry", self.invoke("resume", "local", expected=1))
+            retry.assert_not_called()
+        self.submit_video_job.assert_not_called()
+
+    def test_retry_is_explicit_and_follows_the_updated_worker(self):
+        new = "https://new.invalid"
+        resumed = dict(self.job, colab_url=new)
+        config.save_json(config.JOBS_PATH, [dict(self.job, status="error", retry_stage="generate")])
+        with patch.object(jobs, "retry_job", side_effect=lambda *a, **k: config.save_json(config.JOBS_PATH, [resumed])) as retry:
+            text = self.invoke("resume", "local", "--retry", "--url", new, "--out", str(self.out), "--timeout-min", "77")
+            self.assertIn("GPU", text)
+            retry.assert_called_once_with("local", colab_url=new)
+            self._monitor.assert_called_once_with(resumed)
+            self._wait_job.assert_called_once_with("local", timeout_min=77)
+            self.assertEqual(self.out.read_bytes(), b"video")
+
+    def test_completed_job_exports_without_polling(self):
+        config.save_json(config.JOBS_PATH, [self.done])
+        self.invoke("resume", "local", "--out", str(self.out))
+        self._wait_job.assert_not_called()
+        self._monitor.assert_not_called()
+        self.assertEqual(self.out.read_bytes(), b"video")

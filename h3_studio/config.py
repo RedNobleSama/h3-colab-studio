@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
+import tempfile
 import threading
+import urllib.parse
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -28,12 +33,16 @@ ASSETS_PATH = LIBRARY_DIR / "assets.json"
 STATS_PATH = DATA_DIR / "stats.json"
 
 FPS = 24
+MIN_VIDEO_SECONDS = 4.0
+MAX_VIDEO_SECONDS = 150.0
+MAX_VIDEO_FRAMES = 3592  # Largest 17k + 5 frame count <= ComfyUI node max 3600 (~149.7s @ 24fps)
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 VIDEO_EXT = {".mp4", ".mov", ".webm", ".mkv", ".avi"}
 AUDIO_EXT = {".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac"}
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "colab_url": "",
+    "auto_free_on_switch": False,
     "rewriter": {
         "provider": "gemini",  # "gemini" | "openai"
         "temperature": 0.7,
@@ -94,6 +103,40 @@ _SECRET_PATHS = (("rewriter", "gemini"), ("rewriter", "openai"))
 STORAGE_LOCK = threading.RLock()
 
 
+@contextmanager
+def file_lock(path: Path, *, blocking: bool = True) -> Iterator[bool]:
+    """An advisory lock shared by the CLI and Web process, released on exit or crash."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as stream:
+        if os.name == "nt":
+            import msvcrt
+
+            stream.seek(0)
+            try:
+                msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK, 1)
+            except OSError:
+                if blocking:
+                    raise
+                yield False
+                return
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            except BlockingIOError:
+                yield False
+                return
+        yield True
+
+
+@contextmanager
+def storage_transaction() -> Iterator[None]:
+    """Keep the read/modify/replace sequence atomic across processes. Never hold during I/O to Colab."""
+    with STORAGE_LOCK, file_lock(DATA_DIR / ".storage.lock"):
+        yield
+
+
 def ensure_dirs() -> None:
     for d in (DATA_DIR, LIBRARY_DIR, THUMBS_DIR, OUTPUTS_DIR, GUIDES_CACHE_DIR, TMP_DIR):
         d.mkdir(parents=True, exist_ok=True)
@@ -107,9 +150,14 @@ def load_json(path: Path, default: Any) -> Any:
 
 def save_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    stream = tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False)
+    tmp = Path(stream.name)
+    try:
+        with stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def deep_merge(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
@@ -122,27 +170,102 @@ def deep_merge(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
 
 
 def normalize_url(url: str) -> str:
-    url = (url or "").strip().rstrip("/")
+    if not isinstance(url, str):
+        raise ValueError("算力地址应为文本。")
+    url = url.strip()
     if url and not url.startswith(("http://", "https://")):
+        if "://" in url:
+            raise ValueError("算力地址须使用 HTTP 或 HTTPS。")
         url = "https://" + url
-    return url
+    if url:
+        try:
+            parsed = urllib.parse.urlsplit(url)
+            valid = parsed.hostname and parsed.port != 0 and parsed.username is None and not parsed.netloc.endswith(":")
+        except ValueError:
+            valid = False
+        if not valid or any(c in url for c in "?#\\") or not url.isprintable() or " " in url:
+            raise ValueError("请使用完整的 Colab 地址，访问令牌请单独填写，不要放在链接中。")
+    return url.rstrip("/")
+
+
+def _worker_key(url: str) -> str:
+    # Include the scheme, port and base path. Never fall back to another tunnel's token.
+    return hashlib.sha256(normalize_url(url).encode()).hexdigest()
+
+
+def checked_worker_token(url: str, token: str) -> str:
+    if not isinstance(token, str):
+        raise ValueError("Colab 访问令牌应为文本。")
+    token = token.strip()
+    if token:
+        parsed = urllib.parse.urlsplit(normalize_url(url))
+        if parsed.scheme != "https" and parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+            raise ValueError("使用访问令牌时请填写 HTTPS 地址或本机回环地址。")
+        if len(token) > 512 or not token.isascii() or any(not 33 <= ord(c) <= 126 for c in token):
+            raise ValueError("Colab 访问令牌包含无效字符。")
+    return token
+
+
+_session_tokens: dict[str, str] = {}
+
+
+@contextmanager
+def temporary_worker_token(url: str, token: str | None) -> Iterator[None]:
+    """Let a standalone smoke check and its download thread share a non-persistent token."""
+    if not token:
+        yield
+        return
+    key = _worker_key(url)
+    with STORAGE_LOCK:
+        if key in _session_tokens:
+            raise RuntimeError("此算力地址已有临时凭据。")
+        _session_tokens[key] = checked_worker_token(url, token)
+    try:
+        yield
+    finally:
+        with STORAGE_LOCK:
+            _session_tokens.pop(key, None)
+
+
+def worker_token(url: str) -> str:
+    if not url:
+        return ""
+    key = _worker_key(url)
+    with STORAGE_LOCK:
+        if key in _session_tokens:
+            return _session_tokens[key]
+    tokens = load_json(SECRETS_PATH, {}).get("colab_tokens", {})
+    return checked_worker_token(url, tokens.get(key, ""))
+
+
+def _read_config() -> dict[str, Any]:
+    ensure_dirs()
+    saved = load_json(CONFIG_PATH, {})
+    cfg = deep_merge(copy.deepcopy(DEFAULT_CONFIG), saved)
+    try:
+        cfg["colab_url"] = normalize_url(cfg.get("colab_url", ""))
+    except ValueError:
+        # A persisted legacy URL can contain credentials. Do not display or use it,
+        # but allow the user to replace it and keep the rest of their settings.
+        cfg["colab_url"] = ""
+    secrets = load_json(SECRETS_PATH, {})
+    cfg["has_colab_token"] = bool(secrets.get("colab_tokens", {}).get(_worker_key(cfg["colab_url"])))
+    for sec_a, sec_b in _SECRET_PATHS:
+        if secrets.get(sec_b):
+            cfg[sec_a][sec_b]["api_key"] = secrets[sec_b]
+    return cfg
 
 
 def load_config() -> dict[str, Any]:
-    with STORAGE_LOCK:
-        ensure_dirs()
-        saved = load_json(CONFIG_PATH, {})
-        cfg = deep_merge(copy.deepcopy(DEFAULT_CONFIG), saved)
-        cfg["colab_url"] = normalize_url(cfg.get("colab_url", ""))
-        secrets = load_json(SECRETS_PATH, {})
-        for sec_a, sec_b in _SECRET_PATHS:
-            if secrets.get(sec_b):
-                cfg[sec_a][sec_b]["api_key"] = secrets[sec_b]
-        return cfg
+    # Config and secrets are separate files but must describe the same revision.
+    with storage_transaction():
+        return _read_config()
 
 
 def public_config(cfg: dict[str, Any]) -> dict[str, Any]:
     out = copy.deepcopy(cfg)
+    out.pop("colab_token", None)
+    out.pop("colab_tokens", None)
     for sec_a, sec_b in _SECRET_PATHS:
         sect = out[sec_a][sec_b]
         sect["has_key"] = bool(sect.get("api_key"))
@@ -152,14 +275,25 @@ def public_config(cfg: dict[str, Any]) -> dict[str, Any]:
 
 def save_config(patch: dict[str, Any]) -> dict[str, Any]:
     """Update config; empty api_key preserves stored key, '__CLEAR__' deletes it."""
-    with STORAGE_LOCK:
+    with storage_transaction():
         ensure_dirs()
-        old = load_config()
+        old = _read_config()
         filtered = {k: copy.deepcopy(patch[k]) for k in DEFAULT_CONFIG if k in patch}
+        if "auto_free_on_switch" in filtered and not isinstance(filtered["auto_free_on_switch"], bool):
+            raise ValueError("自动释放显存选项必须为布尔值。")
         if "colab_url" in filtered:
-            filtered["colab_url"] = normalize_url(str(filtered["colab_url"]))
+            filtered["colab_url"] = normalize_url(filtered["colab_url"])
 
         secrets = load_json(SECRETS_PATH, {})
+        if "colab_token" in patch and patch["colab_token"] != "":
+            url = filtered.get("colab_url", old["colab_url"])
+            if not url:
+                raise ValueError("保存访问令牌时请同时指定 Colab 地址。")
+            tokens = secrets.setdefault("colab_tokens", {})
+            if patch["colab_token"] == "__CLEAR__":
+                tokens.pop(_worker_key(url), None)
+            elif incoming := checked_worker_token(url, patch["colab_token"]):
+                tokens[_worker_key(url)] = incoming
         for sec_a, sec_b in _SECRET_PATHS:
             sect = filtered.get(sec_a, {}).get(sec_b)
             if isinstance(sect, dict):
@@ -179,4 +313,4 @@ def save_config(patch: dict[str, Any]) -> dict[str, Any]:
 
         if secrets or SECRETS_PATH.exists():
             save_json(SECRETS_PATH, secrets)
-        return load_config()
+        return _read_config()

@@ -1,0 +1,160 @@
+/* Additional portraits, voices, wardrobe, scene library and SD settings. */
+globalThis.studioCast = (() => {
+  const labels = {left: "左侧脸", right: "右侧脸", full: "全身", outfit: "服装", voice: "声音"};
+  const find = (id) => state.assets.find(a => a.id === id);
+  function choices(select, placeholder, items, selected = "") {
+    select.replaceChildren(new Option(placeholder, ""));
+    for (const item of items) select.add(new Option(item.label, item.id));
+    select.value = selected;
+  }
+  function modelOption(select, name) {
+    if (!name) return;
+    if (![...select.options].some(o => o.value === name)) select.add(new Option(name + "（待检测）", name));
+    select.value = name;
+  }
+  function loras(caps) {
+    const input = $("sdLora"), prior = input.value;
+    const other = imageEngine() === "sdxl" ? "sd15/" : "sdxl/";
+    const items = (caps?.sd_loras || []).filter(n => !n.toLowerCase().startsWith(other));
+    choices(input, items.length ? "不加载" : "未发现可用 LoRA", items.map(id => ({id, label:id})));
+    if (input.dataset.engine === imageEngine() && prior) modelOption(input, prior);
+    input.dataset.engine = imageEngine();
+    $("sdLoraWeightParam").classList.toggle("hidden", !input.value);
+  }
+  function recipe(job) {
+    if (!confirm("将这张图的模型、提示词、种子与底图载入生图编辑区？会替换该编辑区当前草稿，不会提交。")) return;
+    if (job.tray?.some(t => !find(t.id || t))) return toast("找不到原始底图，请先恢复素材。", "err");
+    $("profileDialog").close();
+    $("imgEngineInput").value = job.engine;
+    setMode("image");
+    state.tray = (job.tray || []).map(t => ({id:t.id || t}));
+    for (const [key, value] of Object.entries({
+      imgAspectInput:job.aspect, imgSeedInput:job.seed, sdCfgInput:job.cfg, sdStepsInput:job.steps,
+      sdNegativeInput:job.negative_prompt || "", promptInput:job.prompt || "", finalPromptInput:job.final_prompt || "",
+      sdCountInput:1, sdDenoiseInput:job.task === "I2I" ? job.denoise : 0.7, sdLoraWeight:job.lora_strength ?? 1,
+    })) $(key).value = value;
+    modelOption($("sdCheckpointInput"), job.checkpoint);
+    $("sdLora").value = "";
+    modelOption($("sdLora"), job.lora_name);
+    $("sdLoraWeightParam").classList.toggle("hidden", !job.lora_name);
+    $("finalPromptDetails").open = !!job.final_prompt;
+    state.rewriteSource = job.final_prompt && job.final_prompt !== job.prompt ? rewriteSource(collectRequestPayload()) : null;
+    updateWordCount();
+    updateImageCount();
+    renderTray();
+  }
+  function edit(asset) {
+    const profile = asset.character_profile || {};
+    const grid = $("profileRefs");
+    grid.replaceChildren();
+    for (const [key, label] of Object.entries(labels)) {
+      const audio = key === "voice";
+      const field = document.createElement("label"), select = document.createElement("select");
+      field.textContent = label;
+      field.className = "param";
+      select.id = "link-" + key;
+      const candidates = state.assets.filter(a => a.kind === (audio ? "audio" : "image") && a.id !== asset.id);
+      choices(select, "不关联", candidates.map(a => ({id:a.id, label:a.name})),
+              (audio ? profile.voice_id : profile.views?.[key]) || "");
+      field.append(select);
+      grid.append(field);
+    }
+    const job = asset.sd_recipe || state.jobs.find(j => j.id === asset.source_job_id);
+    $("reuseRecipe").classList.toggle("hidden", !IMAGE_ENGINES[job?.engine]?.checkpoint);
+    $("reuseRecipe").onclick = () => recipe(job);
+  }
+  function links() {
+    const views = {};
+    for (const key of Object.keys(labels)) {
+      const id = $("link-" + key).value;
+      if (id && key !== "voice") views[key] = id;
+    }
+    return {views, voice_id:$("link-voice").value || null};
+  }
+  function render() {
+    $("castPanel").classList.toggle("hidden", !usingCharacter());
+    if (!usingCharacter()) return;
+    const roles = castIds(), container = $("castExtras");
+    container.replaceChildren();
+    const available = state.assets.filter(a => a.character_profile && !roles.includes(a.id));
+    choices($("costarSelect"), available.length ? "从人物档案添加配角" : "可先保存其他人物档案",
+      available.map(a => ({id:a.id, label:a.character_profile.name})));
+    $("addCostar").disabled = !$("costarSelect").value || roles.length >= 3;
+    $("costarSelect").disabled = roles.length >= 3 || !available.length;
+    let images = 0, voices = 0;
+    roles.forEach((id, i) => {
+      const asset = find(id), profile = asset?.character_profile || {};
+      const keys = Object.keys(profile.views || {});
+      images += keys.length;
+      if (profile.voice_id) { voices++; keys.push("voice"); }
+      if (!keys.length && i === 0 && asset) return;
+      const row = document.createElement("div");
+      row.className = "cast-row";
+      if (i === 0) row.append("主角");
+      else {
+        const tag = document.createElement("button");
+        tag.className = "tag-btn";
+        tag.textContent = "@图片" + (i + 1);
+        tag.onclick = () => insertAtCursor(tag.textContent);
+        row.append(tag);
+      }
+      const text = document.createElement("span");
+      text.textContent = !asset ? "图片缺失，请重新选择" : [i ? profile.name : "", ...keys.map(k => labels[k])].filter(Boolean).join(" · ");
+      row.append(text);
+      for (const key of keys) {
+        const linked = find(key === "voice" ? profile.voice_id : profile.views[key]);
+        if (!linked) continue;
+        if (key === "voice") {
+          const voice = document.createElement("a");
+          voice.textContent = "试听";
+          voice.target = "_blank";
+          voice.rel = "noopener";
+          voice.href = "/media/library/" + encodeURIComponent(linked.file);
+          row.append(voice);
+        } else if (linked.thumb) {
+          const thumb = document.createElement("img");
+          thumb.src = "/media/thumbs/" + encodeURIComponent(linked.thumb);
+          thumb.alt = thumb.title = labels[key] + " · " + linked.name;
+          row.append(thumb);
+        }
+      }
+      if (i) {
+        const remove = document.createElement("button");
+        remove.className = "btn-link";
+        remove.textContent = "移除配角";
+        remove.onclick = () => setMode("ref", state.characterId, state.coStarIds.filter(a => a !== id));
+        row.append(remove);
+      }
+      container.append(row);
+    });
+    $("castSummary").textContent = images || voices || roles.length > 1
+      ? `每段引用 ${roles.length} 位人物、${images} 张附图、${voices} 段声音。附图和绑定声音排在普通引用后。` : "";
+  }
+  function sceneButton(card, asset) {
+    const action = document.createElement("button");
+    action.textContent = asset.scene_name ? "编辑场景" : "存为场景";
+    action.className = "btn-link";
+    action.onclick = async ev => {
+      ev.stopPropagation();
+      const name = prompt("场景名称（留空取消场景标记，保留图片）", asset.scene_name || "");
+      if (name === null) return;
+      try {
+        const result = await api(`/api/assets/${encodeURIComponent(asset.id)}/scene`, {method:"POST",body:JSON.stringify({name})});
+        state.assets = state.assets.map(a => a.id === asset.id ? result.asset : a);
+        renderAssets();
+        renderTray();
+        toast(name.trim() ? "已加入场景库。" : "已取消场景标记。", "ok");
+      } catch (e) { toast(e.message, "err"); }
+    };
+    card.appendChild(action);
+  }
+  function init() {
+    $("addCostar").onclick = () => {
+      const id = $("costarSelect").value;
+      if (id && state.coStarIds.length < 2 && !castIds().includes(id)) setMode("ref", state.characterId, [...state.coStarIds, id]);
+    };
+    $("costarSelect").onchange = () => { $("addCostar").disabled = !$("costarSelect").value; };
+    $("sdLora").onchange = () => $("sdLoraWeightParam").classList.toggle("hidden", !$("sdLora").value);
+  }
+  return {init, render, edit, links, sceneButton, loras, modelOption};
+})();

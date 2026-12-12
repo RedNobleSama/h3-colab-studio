@@ -14,6 +14,7 @@ from pathlib import Path
 
 COLAB_DIR = Path(__file__).resolve().parent
 FIX_SRC = (COLAB_DIR / "userdata_slash_fix.py").read_text(encoding="utf-8")
+AUTH_SRC = (COLAB_DIR / "worker_auth.py").read_text(encoding="utf-8")
 
 
 def md(text: str) -> dict:
@@ -32,27 +33,33 @@ def code(text: str) -> dict:
 
 CELLS = [
     md(
-        """# H3 Colab Studio · GPU 算力后端（Google Colab Worker）
+        """# H3 Colab Studio · MiniMax H3 与 Stable Diffusion 共用的 Colab GPU
 
-本笔记本专门为本地 **H3 Colab Studio** 提供云端 GPU 算力后端（ComfyUI API + Cloudflare Tunnel）：
-- 算力、显存与模型全在 Colab；素材库、提示词改写（Gemini / OpenAI API）、任务历史与生成成品全部保存在你的本地电脑。
-- **执行阶段请选择 L4 GPU**（A100 也可运行但更消耗计算单元；**T4 不支持**，int8 模型需要 Compute Capability ≥ 8.0 且驱动 ≥ 580）。
+本地 **H3 Colab Studio** 通过一个 Cloudflare 地址访问同一台 ComfyUI。SD 绘图、P-H3 修图和 H3 视频共用任务队列，轮流使用显存。首次切换模型可能需要等候加载。
+- **推荐选择 L4 GPU**。A100 也可运行。H3 int8 需要 Compute Capability ≥ 8.0 且驱动 ≥ 580，T4 不支持。
+- 默认安装 [SDXL 1.0 Base](https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/blob/main/sd_xl_base_1.0.safetensors)（6.94 GB）。可选 [SD 1.5 镜像](https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5)（4.27 GB）。两个模型均可公开下载。
+- 在本地控制台点 **用 SD 生成人物图**。选好成品后点 **用作人物参考**，填写动作和场景，再提交 H3 视频。每段都会引用这张人物图，开场构图可自由变化。
+- 模型保存在 Colab，素材库、任务记录和下载的成品保存在本地电脑。
 
-| 步骤 | 说明 | L4 实测耗时 |
-|---|---|---|
-| ① 环境检查与安装 | 校验 GPU / 驱动 / 磁盘；安装 ComfyUI、CUDA 13 PyTorch 及增强节点（SelfLift / Semantic Bridge / Motion Context） | ~1 分钟 |
-| ② 下载模型套件 | 核心 H3（~37 GB）+ 增强套件（~13 GB）+ P-H3 生图/修图（~10 GB），均按需勾选 | 1~2 分钟 |
-| ③ 启动后端并生成连接地址 | 启动 ComfyUI 并建立 Cloudflare Tunnel，复制输出的 `https://xxxx.trycloudflare.com` 填入本地 Web 控制台或 CLI | ~30 秒 |
-| ④ 诊断日志 / 原生界面（可选） | 查看 GPU、内存与 ComfyUI 日志，或通过 Colab 内建代理打开原生 ComfyUI | 按需 |
+| 步骤 | 操作 |
+|---|---|
+| ① 环境检查与安装 | 校验 GPU、驱动和磁盘，安装 ComfyUI、CUDA 13 PyTorch 及 H3 增强节点。SD 使用 ComfyUI 内置节点。 |
+| ② 下载模型 | 核心 H3 约 37 GB，增强套件约 13 GB，P-H3 约 10 GB。加上 SDXL 后默认约 67 GB。已有模型通过校验后会复用。 |
+| ③ 启动后端 | 查看 ComfyUI 已识别的 checkpoint，复制 `https://xxxx.trycloudflare.com` 到本地 Web 控制台或 CLI。重跑 ③ 会重启服务，请先等队列清空。 |
+| ④ 诊断日志 / 原生界面（可选） | 查看 GPU、内存与 ComfyUI 日志，或通过 Colab 内建代理打开原生 ComfyUI。 |
 
-> **建议配置 Hugging Face Token**：点击左侧栏「🔑 密钥」，新增只读令牌 `HF_TOKEN` 并开启「笔记本存取权」，可避免匿名限速。
-> **安全提示**：③ 输出的 `trycloudflare.com` 链接无密码保护，请仅在本地 H3 Colab Studio 中使用，切勿公开发布。
+> 建议在左侧栏「🔑 密钥」新增只读令牌 `HF_TOKEN` 并开启「笔记本存取权」，可减少匿名下载限速。
+> ③ 默认启用随机访问令牌。弹窗内复制令牌，在本地控制台分别填写地址和令牌，点击检测并保存。每次重新运行 ③ 都会更换随机令牌。
+> 如需自设令牌，请在 Colab 密钥中添加 `H3_COLAB_TOKEN` 并在 ③ 勾选 `USE_CUSTOM_TOKEN`。请勿把密钥写进代码或网址。
+> 可选 SD LoRA 请在运行 ② 后上传到 `/content/ComfyUI/models/loras/sdxl` 或 `sd15` 子目录，重新检测后选择同系列权重。
 """
     ),
     code(
         "#@title ① 环境检查 + 安装 ComfyUI 与 H3 增强节点\n"
         "FIX_SRC = " + repr(FIX_SRC) + "\n"
-        """import os, shutil, subprocess, sys, torch
+        """# 可选：复现此前安装的节点版本。填入上次输出的 JSON，留空使用仓库当前版本。
+NODE_REVISIONS_JSON = ""  #@param {type:"string"}
+import json, os, re, shutil, subprocess, sys, torch
 from pathlib import Path
 
 if not torch.cuda.is_available():
@@ -75,7 +82,7 @@ if cap < (8, 0):
 if int(drv.split(".")[0]) < 580:
     raise RuntimeError(f"当前驱动 {drv} 低于 580，不支持 CUDA 13，请断开并重新分配一台 L4 运行时。")
 if free_gb < 55:
-    raise RuntimeError(f"可用磁盘仅 {free_gb} GiB，不足以存放 H3 模型，请切换运行时。")
+    print("⚠️ 可用空间有限。② 会根据已安装文件和选中的套件估算所需的新增空间。")
 
 print("✅ 环境检查通过，开始安装...")
 
@@ -89,11 +96,22 @@ except Exception:
     print("ℹ️ 未配置 HF_TOKEN，将使用匿名下载（高峰期可能限速）")
 
 
+pins = json.loads(NODE_REVISIONS_JSON or "{}")
+if not isinstance(pins, dict) or any(not isinstance(v, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", v) for v in pins.values()):
+    raise ValueError("请填写由仓库名称和完整 commit SHA 组成的 JSON 对象。")
+revisions = {}
+
 def clone_or_pull(url: str, dest: Path):
+    revision = pins.get(dest.name)
     if not dest.exists():
         subprocess.run(["git", "clone", "--depth", "1", url, str(dest)], check=True)
-    else:
+    elif not revision:
         subprocess.run(["git", "-C", str(dest), "pull", "--ff-only"], check=False)
+    git = ["git", "-C", str(dest)]
+    if revision:
+        subprocess.run([*git, "fetch", "--depth", "1", "origin", revision], check=True)
+        subprocess.run([*git, "checkout", "--detach", revision], check=True)
+    revisions[dest.name] = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
 
 
 COMFY = Path("/content/ComfyUI")
@@ -124,6 +142,13 @@ for name, url in CUSTOM_NODES.items():
     print(f"安装节点：{name}")
     clone_or_pull(url, COMFY / "custom_nodes" / name)
 
+if set(pins) - set(revisions):
+    raise ValueError("节点版本 JSON 含未识别的仓库名称，请核对。")
+revision_text = json.dumps(revisions)
+Path("/content/h3-node-revisions.json").write_text(revision_text, encoding="utf-8")
+print("复现版本时可将以下 JSON 填到 NODE_REVISIONS_JSON：")
+print(revision_text)
+
 # 修复 Colab 代理下 /userdata/%2F 路径被解码导致的 404
 fix_dir = COMFY / "custom_nodes" / "colab_userdata_slash_fix"
 fix_dir.mkdir(parents=True, exist_ok=True)
@@ -138,27 +163,30 @@ print("✅ ① 安装完成，请继续运行 ② 下载模型")
 """
     ),
     code(
-        """#@title ② 下载 MiniMax H3 模型套件
-#@markdown **增强视频套件**（+约 13 GB）：SelfLift 两段放大、语义桥、动作/剧情 LoRA，以及视频延伸所需组件。不勾则仅下载 37 GB 核心模型（Lite 6步模式）。
+        """#@title ② 下载 MiniMax H3 和 Stable Diffusion 模型
+#@markdown 默认保留 H3 核心模型（约 37 GB）。按需勾选下列套件，可重复运行以补齐缺失文件。取消勾选不会删除已安装的模型。
+#@markdown **增强视频套件**（+约 13 GB）包含 SelfLift 两段放大、语义桥、动作/剧情 LoRA 和视频延伸所需组件。
 INSTALL_ENHANCED = True  #@param {type:"boolean"}
-#@markdown **P-H3-Image 生图/修图**（+约 10 GB）：复用同一颗 H3 底座，支持文生图与最多 8 张参考图编辑。
+#@markdown **P-H3-Image 生图/修图**（+约 10 GB）复用 H3 底座，支持文生图与最多 8 张参考图编辑。
 INSTALL_IMAGE = True  #@param {type:"boolean"}
-#@markdown **Google Drive 模型缓存**：默认关闭（直接从 Hugging Face 拉取最快）。仅在 HF 限速时勾选，首次会缓存至 `MyDrive/H3_models`。
+#@markdown **Stable Diffusion XL 1.0 Base**（+6.94 GB）使用 Stability AI 发布的单文件模型。
+INSTALL_SDXL = True  #@param {type:"boolean"}
+#@markdown **Stable Diffusion 1.5**（+4.27 GB）使用原 RunwayML 仓库的社区镜像。
+INSTALL_SD15 = False  #@param {type:"boolean"}
+#@markdown **Google Drive 模型缓存**默认关闭。启用后会在 `MyDrive/H3_models` 缓存所选模型，请预留相应空间。
 USE_DRIVE_CACHE = False  #@param {type:"boolean"}
 
-import shutil, time
+import hashlib, shutil, time
 from pathlib import Path
 from huggingface_hub import hf_hub_download
+from safetensors import SafetensorError, safe_open
 
 COMFY = Path("/content/ComfyUI")
 if not COMFY.exists():
     raise RuntimeError("请先运行单元格 ① 安装 ComfyUI。")
 
-free_gb = shutil.disk_usage("/content").free / 2**30
-need_gb = 42 + (14 if INSTALL_ENHANCED else 0) + (11 if INSTALL_IMAGE else 0)
-if free_gb < need_gb:
-    print(f"⚠️ 警告：当前剩余磁盘 {free_gb:.1f} GiB，预计需要约 {need_gb} GiB。")
-
+for family in ("sdxl", "sd15"):
+    (COMFY / "models" / "loras" / family).mkdir(parents=True, exist_ok=True)
 CACHE = None
 if USE_DRIVE_CACHE:
     from google.colab import drive
@@ -200,40 +228,150 @@ if INSTALL_IMAGE:
         ("PrunaAI/P-H3-Image-Comfy", "vae/p-h3-image_vae_int8_convrot.safetensors", "vae"),
     ]
 
+# 文件大小及 SHA-256 来自 Hugging Face 仓库中的 LFS 指针。
+SD_MODELS = [
+    (INSTALL_SDXL, "stabilityai/stable-diffusion-xl-base-1.0", "sd_xl_base_1.0.safetensors",
+     6938078334, "31e35c80fc4829d14f90153f4c74cd59c90b779f6afe05a74cd6120b893f7e5b"),
+    (INSTALL_SD15, "stable-diffusion-v1-5/stable-diffusion-v1-5", "v1-5-pruned-emaonly.safetensors",
+     4265146304, "6ce0161689b3853acaa03779ec93eafe75a02f4ced659bee03f50797806fa2fa"),
+]
+SD_CHECKS = {}
+for selected, repo, name, size, digest in SD_MODELS:
+    if selected:
+        MODEL_LIST.append((repo, name, "checkpoints"))
+        SD_CHECKS[name] = size, digest
+
+
+def valid_model(path, name):
+    if not path.is_file():
+        return False
+    if name in SD_CHECKS:
+        expected, digest = SD_CHECKS[name]
+        if path.stat().st_size != expected:
+            return False
+        check = hashlib.sha256()
+        with path.open("rb") as stream:
+            while chunk := stream.read(8 * 1024 * 1024):
+                check.update(chunk)
+        return check.hexdigest() == digest
+    # H3 文件只读 safetensors 目录，检测截断，不把张量载入内存或显存。
+    try:
+        with safe_open(str(path), framework="pt", device="cpu") as weights:
+            return bool(weights.keys())
+    except (SafetensorError, OSError):
+        return False
+
+
+def copy_model(source, dest, *, verify=False):
+    partial = dest.with_name(dest.name + ".part")
+    try:
+        shutil.copyfile(source, partial)
+        if partial.stat().st_size != source.stat().st_size or (verify and not valid_model(partial, dest.name)):
+            raise ValueError(f"模型校验失败：{dest.name}")
+        partial.replace(dest)
+    finally:
+        partial.unlink(missing_ok=True)
+
+
 t0 = time.time()
+files = [(repo, fname, COMFY / "models" / folder / Path(fname).name) for repo, fname, folder in MODEL_LIST]
+ready = {target for _, _, target in files if valid_model(target, target.name)}
+missing = {target for _, _, target in files} - ready
+sd_bytes = sum(SD_CHECKS[p.name][0] for p in missing if p.name in SD_CHECKS)
+needed = sd_bytes
+if any(p.name not in SD_CHECKS for p in missing):
+    h3_gb = 37 + (13 if INSTALL_ENHANCED else 0) + (10 if INSTALL_IMAGE else 0)
+    installed = sum(p.stat().st_size for p in ready if p.name not in SD_CHECKS)
+    needed += max(0, h3_gb * 10**9 - installed)
+free = shutil.disk_usage(COMFY).free
+print(f"已就绪 {len(ready)}/{len(files)} 个文件，预计新增 {needed/2**30:.1f} GiB，可用 {free/2**30:.1f} GiB。")
+if free < sd_bytes:
+    raise RuntimeError("剩余空间不足以添加所选 SD 模型，请释放空间或取消勾选后重跑 ②。")
+if missing and free < needed + 3 * 2**30:
+    print("⚠️ 磁盘空间紧张，请为成品和临时文件预留空间，可取消不需要的套件。")
+
 total_bytes = 0
-for repo, fname, folder in MODEL_LIST:
-    target = COMFY / "models" / folder / Path(fname).name
+for repo, fname, target in files:
     target.parent.mkdir(parents=True, exist_ok=True)
-    cached = (CACHE / Path(fname).name) if CACHE else None
-    if not target.is_file():
-        if cached and cached.is_file():
-            print(f"[Drive] 复制 {cached.name}")
-            shutil.copy(str(cached), str(target))
-        else:
-            print(f"[HF] 下载 {repo} :: {fname}")
-            got = Path(hf_hub_download(repo_id=repo, filename=fname, local_dir="/content/hf_dl"))
-            shutil.move(str(got), str(target))
-    if cached and not cached.is_file():
-        print(f"[Drive] 备份 {cached.name}")
-        shutil.copy(str(target), str(cached))
+    cached = CACHE / target.name if CACHE else None
+    cache_ok = cached is not None and cached.is_file()
+    if target in missing and cache_ok:
+        try:
+            print(f"[Drive] 恢复 {target.name}")
+            copy_model(cached, target, verify=True)
+            ready.add(target)
+        except (OSError, ValueError) as exc:
+            print(f"⚠️ 缓存不可用，将从 Hugging Face 下载：{exc}")
+            cache_ok = False
+    if target not in ready:
+        print(f"[HF] 下载 {repo} :: {fname}")
+        got = Path(hf_hub_download(repo_id=repo, filename=fname, local_dir="/content/hf_dl"))
+        if not valid_model(got, target.name):
+            got.unlink(missing_ok=True)
+            raise RuntimeError(f"{target.name} 校验失败，请检查下载源或重新运行 ②。")
+        got.replace(target)
     sz = target.stat().st_size
+    if cached and (not cache_ok or cached.stat().st_size != sz):
+        try:
+            print(f"[Drive] 备份 {target.name}")
+            copy_model(target, cached)
+        except (OSError, ValueError) as exc:
+            print(f"⚠️ 本地模型可用，Drive 备份未完成：{exc}")
     total_bytes += sz
-    print(f"  ✓ {folder:<26} {target.name[:56]:<56} {sz / 2**30:5.2f} GiB")
+    print(f"  ✓ {target.parent.name:<26} {target.name[:56]:<56} {sz / 2**30:5.2f} GiB")
 
 print(f"\\n✅ 模型就绪！总计 {total_bytes / 2**30:.1f} GiB，耗时 {(time.time() - t0) / 60:.1f} 分钟。")
 """
     ),
     code(
-        """#@title ③ 启动 ComfyUI 算力后端 + Cloudflare Tunnel（复制输出链接到本地控制台）
-import json, re, subprocess, sys, time, urllib.request
+        "#@title ③ 启动 ComfyUI 算力后端 + Cloudflare Tunnel（复制地址和访问令牌）\n"
+        "AUTH_SRC = " + repr(AUTH_SRC) + "\n"
+        """# 默认保护所有 HTTP 和 WebSocket 请求。关闭后任何知道公网地址的人都可使用此算力。
+ENABLE_TOKEN = True  #@param {type:"boolean"}
+# 勾选后读取 Colab 密钥 H3_COLAB_TOKEN。未勾选时每次随机生成。
+USE_CUSTOM_TOKEN = False  #@param {type:"boolean"}
+import hashlib, json, os, re, secrets, subprocess, sys, time, urllib.error, urllib.request
 from pathlib import Path
 
 COMFY = Path("/content/ComfyUI")
 if not COMFY.exists():
     raise RuntimeError("请先运行单元格 ① 和 ②。")
 
-for proc_name in ("comfy_proc", "tunnel_proc"):
+_worker_token = ""
+if ENABLE_TOKEN:
+    if USE_CUSTOM_TOKEN:
+        from google.colab import userdata
+        try:
+            _worker_token = userdata.get("H3_COLAB_TOKEN").strip()
+        except Exception:
+            raise RuntimeError("无法读取 H3_COLAB_TOKEN，请检查 Colab 密钥和笔记本存取权限。") from None
+        if not 16 <= len(_worker_token) <= 512 or any(not 33 <= ord(c) <= 126 for c in _worker_token):
+            raise ValueError("请为 H3_COLAB_TOKEN 设置 16–512 个非空格可打印 ASCII 字符。")
+    else:
+        _worker_token = secrets.token_urlsafe(32)
+
+def show_colab_token():
+    from google.colab import output
+    if ENABLE_TOKEN and not USE_CUSTOM_TOKEN:
+        # Show it transiently, without printing it into the saved notebook or logs.
+        output.eval_js('''((token) => {
+            const label = "复制此次访问令牌到本地控制台";
+            try { if (window.prompt(label, token) !== null) return true; } catch (e) {}
+            // Some embedded browsers forbid modal dialogs. Set only the live input value.
+            const box = document.createElement("label");
+            box.textContent = label + "（2 分钟后隐藏）";
+            const field = document.createElement("input");
+            field.readOnly = true;
+            field.size = 46;
+            field.value = token;
+            box.appendChild(field);
+            document.body.appendChild(box);
+            field.select();
+            setTimeout(() => { field.value = ""; box.remove(); }, 120000);
+            return true;
+        })(''' + json.dumps(_worker_token) + ')')
+
+for proc_name in ("tunnel_proc", "comfy_proc"):
     p = globals().get(proc_name)
     if p is not None and p.poll() is None:
         p.terminate()
@@ -244,6 +382,20 @@ for proc_name in ("comfy_proc", "tunnel_proc"):
 
 (COMFY / "input").mkdir(exist_ok=True)
 (COMFY / "output").mkdir(exist_ok=True)
+auth_dir = COMFY / "custom_nodes" / "h3_worker_auth"
+auth_dir.mkdir(parents=True, exist_ok=True)
+(auth_dir / "__init__.py").write_text(AUTH_SRC, encoding="utf-8")
+worker_env = os.environ.copy()
+worker_env.pop("HF_TOKEN", None)
+worker_env["H3_AUTH_SHA256"] = hashlib.sha256(_worker_token.encode()).hexdigest() if ENABLE_TOKEN else ""
+
+def local_request(path):
+    url = "http://127.0.0.1:8188" + path
+    if not ENABLE_TOKEN:
+        return url
+    request = urllib.request.Request(url)
+    request.add_unredirected_header("Authorization", "Bearer " + _worker_token)
+    return request
 
 comfy_log = open("/content/comfyui.log", "w")
 comfy_proc = subprocess.Popen(
@@ -256,13 +408,14 @@ comfy_proc = subprocess.Popen(
         "--max-upload-size", "500",
     ],
     cwd=str(COMFY),
+    env=worker_env,
     stdout=comfy_log,
     stderr=subprocess.STDOUT,
 )
 
 for _ in range(180):
     try:
-        with urllib.request.urlopen("http://127.0.0.1:8188/system_stats", timeout=2) as r:
+        with urllib.request.urlopen(local_request("/system_stats"), timeout=2) as r:
             stats = json.load(r)
         dev = stats["devices"][0]
         print(f"✅ ComfyUI 已启动 | GPU: {dev['name']} ({dev['vram_total'] / 2**30:.1f} GiB)")
@@ -275,6 +428,34 @@ for _ in range(180):
 else:
     print(Path("/content/comfyui.log").read_text(encoding="utf-8", errors="ignore")[-3000:])
     raise RuntimeError("等待 ComfyUI 启动超时。")
+
+# Do not open a public tunnel if the auth node failed to load.
+if ENABLE_TOKEN:
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:8188/system_stats", timeout=5):
+            raise RuntimeError("访问令牌校验未生效，已停止创建公网隧道，请检查自定义节点日志。")
+    except urllib.error.HTTPError as exc:
+        if exc.code != 401:
+            raise RuntimeError("未能验证访问控制，已停止创建公网隧道。") from None
+        exc.close()
+    if not USE_CUSTOM_TOKEN:
+        show_colab_token()
+    print("访问保护已验证。" + ("请使用 H3_COLAB_TOKEN。" if USE_CUSTOM_TOKEN else "若需再次复制，运行 show_colab_token()。"))
+else:
+    print("⚠️ 已关闭访问保护，请勿公开地址。")
+
+# 直接向这个 ComfyUI 进程查询支持的 checkpoint，不预加载模型。
+try:
+    with urllib.request.urlopen(local_request("/object_info/CheckpointLoaderSimple"), timeout=10) as r:
+        spec = json.load(r)["CheckpointLoaderSimple"]["input"]["required"]["ckpt_name"]
+    checkpoints = spec[0] if isinstance(spec[0], list) else spec[1]["options"]
+    print("ComfyUI 可用 checkpoint：" + ("、".join(checkpoints) or "暂无"))
+    missing_sd = set(globals().get("SD_CHECKS", {})) - set(checkpoints)
+    if missing_sd:
+        print("⚠️ 未识别到 " + "、".join(sorted(missing_sd)) + "，请重跑 ② 并检查 models/checkpoints。")
+except Exception as exc:
+    print(f"⚠️ 无法读取 checkpoint 清单，请在本地控制台重新检测：{exc}")
+print("SD 生图和 H3 视频共用此 ComfyUI 地址，按队列顺序使用 GPU。")
 
 # 下载并启动 cloudflared（输出写文件，避免 PIPE 缓冲区写满导致通道假死）
 cf_bin = Path("/content/cloudflared")
@@ -333,7 +514,9 @@ if log_path.exists():
     print("=== ComfyUI 关键日志（最近 40 行）===")
     print("\\n".join(hits[-40:]) or "（暂无关键日志）")
 
-if OPEN_NATIVE_COMFYUI:
+if OPEN_NATIVE_COMFYUI and globals().get("ENABLE_TOKEN", False):
+    print("当前令牌保护下请使用本地 H3 Colab Studio。原生网页不会发送访问令牌。")
+elif OPEN_NATIVE_COMFYUI:
     from google.colab import output
     output.serve_kernel_port_as_window(8188, anchor_text="打开原生 ComfyUI 界面")
 """

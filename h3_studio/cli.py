@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import shutil
 import sys
@@ -9,32 +10,50 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .comfy_client import COMFY
+from PIL import Image
+
+from . import jobs, sd
+from .comfy_client import COMFY, MONITOR
 from .config import OUTPUTS_DIR, PROJECT_ROOT, load_config, save_config
 from .jobs import add_asset_file, refresh_jobs, run_rewrite, submit_image_job, submit_video_job
+from .media import detect_kind
 from .server import run_server
+from .storyboard import plan_frames
 
 
 def _wait_job(job_id: str, timeout_min: int = 40) -> dict[str, Any]:
-    t0 = time.time()
+    t0 = time.monotonic()
     last_label = ""
     while True:
-        jobs = refresh_jobs()
-        job = next((j for j in jobs if j["id"] == job_id), None)
+        current = refresh_jobs(job_id=job_id)
+        job = next((j for j in current if j["id"] == job_id), None)
         if not job:
             raise RuntimeError(f"任务 {job_id} 不存在。")
         st = job["status"]
         if st == "done":
             return job
+        if st == "review":
+            number = job.get("segment_index", 0) + 1
+            raise RuntimeError(f"任务 {job_id} 第 {number} 段已暂停等待审核。请在 Web 控制台（./h3 serve）"
+                               "预览并确认继续或重拍。")
+        if st == "cancelled":
+            raise RuntimeError("任务已取消。")
         if st == "error":
             raise RuntimeError(f"生成失败：{job.get('error')}")
         prog = job.get("progress") or {}
-        label = f"{prog.get('label', st)} ({prog.get('percent', 0)}%, ETA {prog.get('eta', '?')}s)"
+        if job.get("sync_error"):
+            label = f"同步中断，正在重试：{job['sync_error']}"
+        else:
+            label = prog.get("label") or st
+            if prog.get("percent") is not None:
+                label += f" ({prog['percent']}%)"
+            if prog.get("eta") is not None:
+                label += f" 预计剩余 {prog['eta']} 秒"
         if label != last_label:
-            print(f"  [{int(time.time() - t0):>4}s] {label}", flush=True)
+            print(f"  [{int(time.monotonic() - t0):>4}s] {label}", flush=True)
             last_label = label
-        if time.time() - t0 > timeout_min * 60:
-            raise RuntimeError("等待任务超时。")
+        if time.monotonic() - t0 > timeout_min * 60:
+            raise RuntimeError(f"等待任务超时。可运行 h3-studio resume {job_id} 继续跟踪。")
         time.sleep(3)
 
 
@@ -46,122 +65,347 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
 
 def _cmd_check(args: argparse.Namespace) -> int:
-    url = args.url or load_config().get("colab_url", "")
-    if args.save and args.url:
-        save_config({"colab_url": args.url})
-    info = COMFY.check_connection(url)
+    url = args.url if args.url is not None else load_config().get("colab_url", "")
+    token = getpass.getpass("Colab 访问令牌：").strip() if args.ask_token else None
+    if args.ask_token and not token:
+        raise ValueError("访问令牌不能为空。")
+    info = COMFY.check_connection(url, token=token) if token else COMFY.check_connection(url)
+    if args.save and (args.url or token) and info.get("ok"):
+        patch = {"colab_url": info["url"]}
+        if token:
+            patch["colab_token"] = token
+        save_config(patch)
     print(json.dumps(info, ensure_ascii=False, indent=2))
+    return 0 if info.get("ok") else 1
+
+
+_PROFILE_LINKS = {"left": "左侧图", "right": "右侧图", "full": "全身图", "outfit": "服装图", "voice": "声音"}
+
+
+def _add_profile_links(parser: argparse.ArgumentParser) -> None:
+    for key, label in _PROFILE_LINKS.items():
+        parser.add_argument(f"--{key}-id", metavar="ASSET_ID", help=f"{label}素材 ID，传 - 清除此项")
+    parser.add_argument("--clear-links", action="store_true", help="先清空所有附图和声音绑定")
+
+
+def _save_profile(asset_id: str, args: argparse.Namespace) -> None:
+    updates = {key: getattr(args, f"{key}_id") for key in _PROFILE_LINKS}
+    updates = {key: value.strip() for key, value in updates.items() if value is not None}
+    if not updates and not args.clear_links:
+        if args.action == "links":
+            raise ValueError("请指定要更新的附图、声音或 --clear-links。")
+        jobs.set_character_profile(asset_id, args.name, args.description)
+        return
+    if not all(updates.values()):
+        raise ValueError("素材 ID 不能为空，清除绑定请传 -。")
+    old = jobs.get_asset(asset_id).get("character_profile", {})
+    if args.action == "links":
+        if not old:
+            raise ValueError("请先用 characters save 为主图建立人物档案。")
+        name, description = old["name"], old.get("description", "")
+    else:
+        name, description = args.name, args.description
+    views = {} if args.clear_links else dict(old.get("views", {}))
+    voice = None if args.clear_links else old.get("voice_id")
+    for key, value in updates.items():
+        if key == "voice":
+            voice = None if value == "-" else value
+        elif value == "-":
+            views.pop(key, None)
+        else:
+            views[key] = value
+    jobs.set_character_profile(asset_id, name, description, views=views, voice_id=voice)
+
+
+def _cmd_characters(args: argparse.Namespace) -> int:
+    if args.action:
+        if args.as_json or args.all_images or args.voices:
+            raise ValueError("--json、--all 和 --voices 仅可用于列出素材。")
+        asset_id = args.asset_id.strip()
+        if args.action in ("save", "links"):
+            _save_profile(asset_id, args)
+            print(f"已保存人物档案，素材 ID 为 {asset_id}。")
+        else:
+            jobs.remove_character_profile(asset_id)
+            print(f"已移除人物档案，图片素材 {asset_id} 仍保留在素材库中。")
+        return 0
+
+    rows = []
+    for asset in jobs.list_assets():
+        if args.voices:
+            if asset.get("kind") == "audio":
+                rows.append({"id": asset["id"], "filename": asset.get("name", "")})
+            continue
+        profile = asset.get("character_profile") or {}
+        if asset.get("kind") != "image" or (not profile and not args.all_images):
+            continue
+        rows.append({
+            "id": asset["id"], "name": profile.get("name", ""),
+            "description": profile.get("description", ""), "filename": asset.get("name", ""),
+            **{k: profile[k] for k in ("views", "voice_id") if k in profile},
+        })
+    if args.as_json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+    elif rows:
+        print("素材 ID\t音频文件" if args.voices else "素材 ID\t人物名称\t外观要点\t图片文件\t附图和声音")
+        for row in rows:
+            filename = "".join(ch if ch.isprintable() else " " for ch in row["filename"])
+            if args.voices:
+                print(f"{row['id']}\t{filename}")
+                continue
+            refs = {**row.get("views", {}), "voice": row.get("voice_id")}
+            links = " ".join(f"{label}={refs[k]}" for k, label in _PROFILE_LINKS.items() if refs.get(k))
+            print("\t".join((row["id"], row["name"] or "未建档", row["description"], filename, links)))
+    elif args.voices:
+        print("本地素材库中暂无音频。")
+    elif args.all_images:
+        print("本地素材库中暂无图片。")
+    else:
+        print("暂无已保存的人物档案。运行 h3-studio characters --all 查看本地图片的素材 ID。")
     return 0
 
 
-def _cmd_rewrite(args: argparse.Namespace) -> int:
-    prompt = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else (args.prompt or "")
-    tray = []
-    for p in args.image or []:
-        tray.append({"id": add_asset_file(Path(p))["id"]})
-    for p in args.video or []:
-        tray.append({"id": add_asset_file(Path(p))["id"]})
-    for p in args.audio or []:
-        tray.append({"id": add_asset_file(Path(p))["id"]})
-    req: dict[str, Any] = {
-        "mode": args.mode,
-        "prompt": prompt,
-        "seconds": args.seconds,
-        "tray": tray,
-    }
+def _read_segment_prompts(path: str, count: int) -> list[str]:
+    try:
+        entries = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeError) as exc:
+        raise ValueError("--segment-prompts 文件必须是 UTF-8 JSON 字符串数组。") from exc
+    if not isinstance(entries, list) or len(entries) != count:
+        raise ValueError(f"--segment-prompts 需要包含 {count} 段提示词的 JSON 数组。")
+    if any(not isinstance(entry, str) or not entry.strip() for entry in entries):
+        raise ValueError("--segment-prompts 中的每一段都需要非空文本。")
+    return [entry.strip() for entry in entries]
+
+
+def _image_engine(args: argparse.Namespace) -> str:
+    engine = args.engine or "ph3"
+    if engine in sd.SD_ENGINES and args.image:
+        if len(args.image) > 1:
+            raise ValueError("Stable Diffusion 图生图仅支持一张 --image 输入图。")
+        if detect_kind(args.image[0]) != "image":
+            raise ValueError("Stable Diffusion 的 --image 仅接受图片。")
+    return engine
+
+
+def _add_character_options(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--character", metavar="FILE",
+                       help="ref 模式人物参考图（@图片1，其他 --image 排在全部人物后面）")
+    group.add_argument("--character-job", metavar="JOB_ID",
+                       help="将本地已完成的生图任务结果作为 ref 模式人物参考图（@图片1）")
+    group.add_argument("--character-id", metavar="ASSET_ID",
+                       help="使用素材库中的图片作为 ref 模式人物参考图（@图片1，可用 characters 查看 ID）")
+    parser.add_argument("--co-star-id", action="append", type=str.strip, metavar="ASSET_ID", default=[],
+                        help="补充一位已建档的配角，最多两位，依次占用 @图片2 和 @图片3")
+
+
+def _character_id(args: argparse.Namespace) -> str | None:
+    if args.character is None and args.character_job is None and args.character_id is None:
+        if args.co_star_id:
+            raise ValueError("--co-star-id 需要先用 --character、--character-job 或 --character-id 指定主角。")
+        return None
+    if args.mode != "ref" or args.first is not None or args.last is not None:
+        raise ValueError("人物参考仅支持 --mode ref，不能与 --first 或 --last 同用。")
+    if any(detect_kind(path) != "image" for path in args.image or []):
+        raise ValueError("--image 仅接受图片，其他素材请使用 --video 或 --audio。")
+    if len(args.co_star_id) > 2 or len(set(args.co_star_id)) != len(args.co_star_id):
+        raise ValueError("--co-star-id 最多指定两位不同的配角。")
+    for aid in args.co_star_id:
+        asset = jobs.get_asset(aid)
+        if not asset.get("character_profile") or jobs._library_image_path(asset) is None:
+            raise ValueError("--co-star-id 需要已建档的人物图片素材 ID。")
+    if args.character_id is not None:
+        asset_id = args.character_id.strip()
+        if not asset_id:
+            raise ValueError("--character-id 需要本地图片素材 ID。")
+        if jobs._library_image_path(jobs.get_asset(asset_id)) is None:
+            raise ValueError("--character-id 仅接受本地素材库中存在的图片。")
+        return asset_id
+    if args.character_job is not None:
+        job_id = args.character_job.strip()
+        if not job_id:
+            raise ValueError("--character-job 需要本地已完成的生图任务 ID。")
+        return jobs.save_output_to_library(job_id, character=True)["id"]
+    if detect_kind(args.character) != "image":
+        raise ValueError("--character 仅接受人物图片。")
+    path = Path(args.character)
+    # Check the content before copying a mislabeled video or corrupt file into the library.
+    if path.is_file():
+        try:
+            with Image.open(path) as image:
+                image.verify()
+        except (OSError, SyntaxError) as exc:
+            raise ValueError(f"--character 需要可读取的图片文件：{path}") from exc
+    return add_asset_file(path)["id"]
+
+
+def _build_request(args: argparse.Namespace) -> dict[str, Any]:
+    """Keep the same media order and timing for rewrite and generation."""
+    req: dict[str, Any] = {"mode": args.mode, "seconds": args.seconds, "tray": []}
+    if args.mode == "image":
+        req["engine"] = _image_engine(args)
+        if req["engine"] in sd.SD_ENGINES and (args.video or args.audio or args.extend or args.first or args.last):
+            raise ValueError("Stable Diffusion 改写仅支持文本和可选的 --image 输入图。")
+    elif getattr(args, "engine", None):
+        raise ValueError("--engine 仅适用于 --mode image 的生图提示词改写。")
+    prompt_path = getattr(args, "segment_prompts", None)
+    if args.segmented or prompt_path is not None:
+        if args.mode not in ("ref", "text") or args.first or args.last or getattr(args, "lite", False):
+            raise ValueError("分段生成仅支持 Enhanced 引擎的 ref 或 text 模式。")
+        if args.mode == "text" and (args.image or args.video or args.audio or args.extend):
+            raise ValueError("指定参考素材或延伸原片时请使用 --mode ref。")
+        frames = plan_frames(args.seconds)
+        req["segmented"] = True
+        if prompt_path is not None:
+            if args.rewrite:
+                raise ValueError("--segment-prompts 和 --rewrite 只能选择一个。")
+            req["segment_prompts"] = _read_segment_prompts(prompt_path, len(frames))
+
+    req["prompt"] = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else args.prompt
+    character_id = _character_id(args)
+    if character_id:
+        if character_id in args.co_star_id:
+            raise ValueError("主角和配角不能使用同一个人物。")
+        req["character_id"] = character_id
+        req["tray"].append({"id": character_id})
+        if args.co_star_id:
+            req["co_star_ids"] = list(args.co_star_id)
+            req["tray"].extend({"id": aid} for aid in args.co_star_id)
+    for paths in (args.image, args.video, args.audio):
+        for path in paths or []:
+            req["tray"].append({"id": add_asset_file(Path(path))["id"]})
+    if args.extend:
+        req["tray"].append({"id": add_asset_file(Path(args.extend))["id"], "extend": True})
     if args.first:
         req["first_id"] = add_asset_file(Path(args.first))["id"]
     if args.last:
         req["last_id"] = add_asset_file(Path(args.last))["id"]
-    res = run_rewrite(req)
-    print(res["prompt"])
+    return req
+
+
+def _cmd_rewrite(args: argparse.Namespace) -> int:
+    res = run_rewrite(_build_request(args))
+    if args.segmented:
+        print(json.dumps([s["prompt"] for s in res["segments"]], ensure_ascii=False, indent=2))
+    else:
+        print(res["prompt"])
+    return 0
+
+
+def _monitor(job: dict[str, Any]) -> None:
+    if job.get("colab_url") and not MONITOR.is_alive():
+        MONITOR.start_for_job(job["colab_url"])
+
+
+def _submit(req: dict[str, Any], url: str | None) -> dict[str, Any]:
+    if url is not None:
+        req["colab_url"] = url
+    submit = submit_image_job if req["mode"] == "image" else submit_video_job
+    job = submit(req)
+    if url:
+        try:
+            save_config({"colab_url": job["colab_url"]})
+        except OSError as exc:
+            print(f"任务已提交，保存默认 Colab 地址失败：{exc}", file=sys.stderr)
+    _monitor(job)
+    return job
+
+
+def _finish(job: dict[str, Any], args: argparse.Namespace) -> int:
+    segments = len(job.get("segments") or [])
+    default = 20 if job.get("mode") == "image" else 40 * max(1, segments)
+    if job.get("status") != "done":
+        job = _wait_job(job["id"], timeout_min=args.timeout_min or default)
+    src = OUTPUTS_DIR / job["local_file"]
+    if not src.is_file():
+        raise RuntimeError(f"本地成品文件不存在：{src}")
+    dest = Path(args.out).resolve() if args.out else src
+    if dest != src:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest)
+    print(f"[DONE] {dest}")
     return 0
 
 
 def _cmd_video(args: argparse.Namespace) -> int:
-    if args.url:
-        save_config({"colab_url": args.url})
-    prompt = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else (args.prompt or "")
-    tray = []
-    for p in args.image or []:
-        tray.append({"id": add_asset_file(Path(p))["id"]})
-    for p in args.video or []:
-        tray.append({"id": add_asset_file(Path(p))["id"]})
-    for p in args.audio or []:
-        tray.append({"id": add_asset_file(Path(p))["id"]})
-    if args.extend:
-        tray.append({"id": add_asset_file(Path(args.extend))["id"], "extend": True})
-
-    req: dict[str, Any] = {
-        "mode": args.mode,
-        "prompt": prompt,
-        "seconds": args.seconds,
-        "aspect": args.aspect,
-        "resolution": args.resolution,
-        "fast": not args.quality,
-        "intensity": args.intensity,
-        "engine": "lite" if args.lite else "enhanced",
-        "seed": args.seed,
-        "tray": tray,
-    }
-    if args.first:
-        req["first_id"] = add_asset_file(Path(args.first))["id"]
-    if args.last:
-        req["last_id"] = add_asset_file(Path(args.last))["id"]
-
+    req = _build_request(args)
+    req.update(
+        aspect=args.aspect, resolution=args.resolution, fast=not args.quality,
+        intensity=args.intensity, engine="lite" if args.lite else "enhanced", seed=args.seed,
+    )
     if args.rewrite:
-        print("[1/2] 正在使用外部 LLM 改写 H3 提示词...", flush=True)
+        print("正在使用外部 LLM 规划分镜..." if args.segmented else "正在改写 H3 提示词...", flush=True)
         rw = run_rewrite(req)
-        req["final_prompt"] = rw["prompt"]
-        print(f"      改写完成 ({rw['provider']}, {rw['seconds_used']}s, {len(rw['prompt'].split())} words)", flush=True)
+        if args.segmented:
+            req["segment_prompts"] = [s["prompt"] for s in rw["segments"]]
+        else:
+            req["final_prompt"] = rw["prompt"]
+        print(f"改写完成 ({rw['provider']}, {rw['seconds_used']}s)", flush=True)
 
-    print("[2/2] 上传素材并提交至 Colab GPU...", flush=True)
-    job = submit_video_job(req)
-    print(f"      已入队 job_id={job['id']} ({job['task']}, {job['width']}x{job['height']}, {job['seconds']}s, seed={job['seed']})", flush=True)
-    done = _wait_job(job["id"], timeout_min=args.timeout_min)
-    src = OUTPUTS_DIR / done["local_file"]
-    if args.out:
-        out_path = Path(args.out).resolve()
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, out_path)
-        print(f"[DONE] {out_path}")
-    else:
-        print(f"[DONE] {src}")
-    return 0
+    print("上传素材并提交至 Colab GPU...", flush=True)
+    job = _submit(req, args.url)
+    parts = len(job.get("segments") or [])
+    detail = f", 共 {parts} 段" if parts else ""
+    print(f"已入队 job_id={job['id']} ({job['task']}, {job['width']}x{job['height']}, "
+          f"{job['seconds']}s, seed={job['seed']}{detail})", flush=True)
+    return _finish(job, args)
 
 
 def _cmd_image(args: argparse.Namespace) -> int:
-    if args.url:
-        save_config({"colab_url": args.url})
-    prompt = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else (args.prompt or "")
-    tray = [{"id": add_asset_file(Path(p))["id"]} for p in (args.image or [])]
-    req: dict[str, Any] = {
-        "mode": "image",
-        "prompt": prompt,
-        "aspect": args.aspect,
-        "image_size": args.size,
-        "seed": args.seed,
-        "tray": tray,
-    }
+    engine = _image_engine(args)
+    label = sd.LABELS.get(engine, "P-H3-Image")
+    req: dict[str, Any] = {"mode": "image", "engine": engine, "aspect": args.aspect, "seed": args.seed}
+    sd_keys = ("checkpoint", "negative_prompt", "steps", "cfg", "denoise", "lora_name", "lora_strength")
+    params = {key: getattr(args, key) for key in sd_keys if getattr(args, key) is not None}
+    if engine in sd.SD_ENGINES:
+        if args.size is not None:
+            raise ValueError("--size 仅适用于 P-H3-Image，SD 自动按模型和 --aspect 选择尺寸。")
+        req.update(params)
+        sd.options(req, has_image=bool(args.image))
+    else:
+        if params:
+            flags = ", ".join("--" + key.replace("_", "-") for key in params)
+            raise ValueError(f"{flags} 仅适用于 --engine sdxl 或 sd15。")
+        req["image_size"] = args.size or "1.3K"
+    req["prompt"] = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else args.prompt
+    req["tray"] = [{"id": add_asset_file(Path(p))["id"]} for p in (args.image or [])]
     if args.rewrite:
-        print("[1/2] 正在改写 P-H3-Image 提示词...", flush=True)
+        print(f"正在改写 {label} 提示词...", flush=True)
         rw = run_rewrite(req)
         req["final_prompt"] = rw["prompt"]
-        print(f"      改写完成 ({rw['provider']}, {rw['seconds_used']}s)", flush=True)
+        print(f"改写完成 ({rw['provider']}, {rw['seconds_used']}s)", flush=True)
 
-    print("[2/2] 提交至 Colab P-H3-Image...", flush=True)
-    job = submit_image_job(req)
-    print(f"      已入队 job_id={job['id']} ({job['task']}, {job['width']}x{job['height']}, seed={job['seed']})", flush=True)
-    done = _wait_job(job["id"], timeout_min=args.timeout_min)
-    src = OUTPUTS_DIR / done["local_file"]
-    if args.out:
-        out_path = Path(args.out).resolve()
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, out_path)
-        print(f"[DONE] {out_path}")
-    else:
-        print(f"[DONE] {src}")
-    return 0
+    print(f"提交至 Colab {label}...", flush=True)
+    job = _submit(req, args.url)
+    print(f"已入队 job_id={job['id']} ({job['task']}, {job['width']}x{job['height']}, seed={job['seed']})", flush=True)
+    return _finish(job, args)
+
+
+def _cmd_resume(args: argparse.Namespace) -> int:
+    if args.url is not None and not args.retry:
+        raise ValueError("切换算力地址需要指定 --retry，单独跟踪任务请省略 --url。")
+    if args.url is not None and not args.url.strip():
+        raise ValueError("--url 需要填写有效的 Colab 地址。")
+    job = jobs._get_job(args.job_id)
+    if args.retry and job["status"] != "review":
+        if job.get("segments") and job.get("retry_stage") not in ("join", "review"):
+            print("重试将保留已保存片段。继续生成会使用 GPU 算力，原运行时可能仍在执行。", flush=True)
+        jobs.retry_job(args.job_id, colab_url=args.url)
+        job = jobs._get_job(args.job_id)
+    elif job["status"] == "error":
+        hint = "如需重试，请显式指定 --retry。" if job.get("segments") or job.get("remote_output") else "请重新提交生成任务。"
+        raise RuntimeError(f"任务失败：{job.get('error')}。{hint}")
+    if job["status"] not in ("done", "error", "cancelled", "review"):
+        _monitor(job)
+        print(f"继续跟踪 job_id={args.job_id}", flush=True)
+    return _finish(job, args)
+
+
+def _timeout_minutes(value: str) -> int:
+    minutes = int(value)
+    if minutes <= 0:
+        raise argparse.ArgumentTypeError("超时时间必须为正整数分钟。")
+    return minutes
 
 
 def _cmd_build_notebook(_args: argparse.Namespace) -> int:
@@ -185,15 +429,38 @@ def build_parser() -> argparse.ArgumentParser:
 
     s_check = sub.add_parser("check", help="测试 Colab ComfyUI 连接并检查 GPU/模型能力")
     s_check.add_argument("--url", help="Colab trycloudflare 地址（省略则使用已保存地址）")
-    s_check.add_argument("--save", action="store_true", help="将此 URL 保存到配置")
+    s_check.add_argument("--ask-token", action="store_true", help="从终端输入访问令牌，不写入命令行历史")
+    s_check.add_argument("--save", action="store_true", help="检测成功后保存算力地址和本次输入的令牌")
     s_check.set_defaults(func=_cmd_check)
+
+    s_char = sub.add_parser("characters", help="列出或管理本地人物档案及其图片素材 ID")
+    s_char.add_argument("--json", dest="as_json", action="store_true", help="以 JSON 数组输出列表")
+    listing = s_char.add_mutually_exclusive_group()
+    listing.add_argument("--all", dest="all_images", action="store_true", help="同时列出尚未建档的本地图片")
+    listing.add_argument("--voices", action="store_true", help="列出可用于人物声音的本地音频素材 ID")
+    actions = s_char.add_subparsers(dest="action")
+    save = actions.add_parser("save", help="新增或更新图片的人物档案")
+    save.add_argument("asset_id", metavar="ASSET_ID", help="本地图片素材 ID")
+    save.add_argument("--name", required=True, help="人物名称（1–40 个字符）")
+    save.add_argument("--description", default="", help="外观要点（最多 300 个字符，省略则清空）")
+    _add_profile_links(save)
+    links = actions.add_parser("links", help="仅修改已有档案的附图和声音绑定，保留未指定项")
+    links.add_argument("asset_id", metavar="ASSET_ID", help="已建档的人物图片素材 ID")
+    _add_profile_links(links)
+    remove = actions.add_parser("remove", help="移除人物档案并保留原图片")
+    remove.add_argument("asset_id", metavar="ASSET_ID", help="本地图片素材 ID")
+    s_char.set_defaults(func=_cmd_characters)
 
     s_rw = sub.add_parser("rewrite", help="使用外部 LLM API 改写提示词")
     s_rw.add_argument("--mode", choices=["ref", "frames", "text", "image"], default="ref")
+    s_rw.add_argument("--engine", choices=("ph3", *sd.SD_ENGINES), help="--mode image 的生图引擎（默认 ph3）")
     s_rw.add_argument("--prompt", default="")
     s_rw.add_argument("--prompt-file")
-    s_rw.add_argument("--seconds", type=float, default=10)
-    s_rw.add_argument("--image", action="append", help="参考图路径（可重复）")
+    s_rw.add_argument("--seconds", type=float, default=10, help="视频时长（秒，4-150，默认 10）")
+    s_rw.add_argument("--segmented", action="store_true", help="将超过 15 秒的 ref/text 分镜输出为 JSON 字符串数组")
+    s_rw.add_argument("--extend", help="要延伸的原视频路径（ref 模式）")
+    _add_character_options(s_rw)
+    s_rw.add_argument("--image", action="append", help="参考图路径（可重复，SD 限一张）")
     s_rw.add_argument("--video", action="append", help="参考视频路径（可重复）")
     s_rw.add_argument("--audio", action="append", help="参考音频路径（可重复）")
     s_rw.add_argument("--first", help="首帧图路径")
@@ -206,13 +473,16 @@ def build_parser() -> argparse.ArgumentParser:
     s_vid.add_argument("--prompt", default="")
     s_vid.add_argument("--prompt-file")
     s_vid.add_argument("--rewrite", action="store_true", help="先用 Gemini/OpenAI 改写为 H3 规范英文提示词")
+    s_vid.add_argument("--segmented", action="store_true", help="分段生成超过 15 秒的视频（Enhanced ref/text，可配合 --rewrite 自动分镜）")
+    s_vid.add_argument("--segment-prompts", metavar="FILE", help="使用分镜 JSON 字符串数组，自动开启分段，不能与 --rewrite 同用")
+    _add_character_options(s_vid)
     s_vid.add_argument("--image", action="append", help="参考图片（可重复）")
     s_vid.add_argument("--video", action="append", help="参考视频（可重复）")
     s_vid.add_argument("--audio", action="append", help="参考音频（可重复）")
     s_vid.add_argument("--extend", help="要延伸的原视频路径（Ref 模式）")
     s_vid.add_argument("--first", help="首帧图片（frames 模式）")
     s_vid.add_argument("--last", help="尾帧图片（frames 模式）")
-    s_vid.add_argument("--seconds", type=float, default=10)
+    s_vid.add_argument("--seconds", type=float, default=10, help="视频时长（秒，4-150，默认 10；超过 15s 需注意显存与漂移）")
     s_vid.add_argument("--aspect", default="16:9", choices=["auto", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9"])
     s_vid.add_argument("--resolution", default="540p", choices=["480p", "540p", "720p"])
     s_vid.add_argument("--quality", action="store_true", help="12 步高质量模式（默认 8 步快速模式）")
@@ -220,21 +490,38 @@ def build_parser() -> argparse.ArgumentParser:
     s_vid.add_argument("--lite", action="store_true", help="使用 6 步 Lite 原生工作流（仅需 37GB 核心模型）")
     s_vid.add_argument("--seed", type=int, default=-1)
     s_vid.add_argument("--out", help="另存为指定 mp4 路径")
-    s_vid.add_argument("--timeout-min", type=int, default=40)
+    s_vid.add_argument("--timeout-min", type=_timeout_minutes, help="总等待时间（分钟，默认每段 40 分钟）")
     s_vid.set_defaults(func=_cmd_video)
 
-    s_img = sub.add_parser("image", help="在 Colab 上使用 P-H3-Image 生图或编辑图片")
+    s_img = sub.add_parser("image", help="在 Colab 上使用 P-H3-Image 或 Stable Diffusion 生图或编辑图片")
     s_img.add_argument("--url", help="Colab trycloudflare 地址")
+    s_img.add_argument("--engine", choices=("ph3", *sd.SD_ENGINES), default="ph3", help="生图引擎（默认 ph3）")
     s_img.add_argument("--prompt", default="")
     s_img.add_argument("--prompt-file")
-    s_img.add_argument("--rewrite", action="store_true", help="先用 Gemini/OpenAI 改写为 P-H3-Image 规范提示词")
-    s_img.add_argument("--image", action="append", help="参考/待编辑图片（最多 8 张，第 1 张为待编辑主图）")
+    s_img.add_argument("--rewrite", action="store_true", help="先用 Gemini/OpenAI 为所选引擎改写提示词")
+    s_img.add_argument("--image", action="append", help="待编辑图片（SD 限一张，P-H3 最多 8 张且第 1 张为主图）")
     s_img.add_argument("--aspect", default="auto", choices=["auto", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9"])
-    s_img.add_argument("--size", default="1.3K", choices=["1K", "1.3K", "1.6K", "2K", "2.7K"])
+    s_img.add_argument("--size", choices=["1K", "1.3K", "1.6K", "2K", "2.7K"], help="仅 P-H3-Image（默认 1.3K）")
     s_img.add_argument("--seed", type=int, default=-1)
     s_img.add_argument("--out", help="另存为指定 png 路径")
-    s_img.add_argument("--timeout-min", type=int, default=20)
+    s_img.add_argument("--timeout-min", type=_timeout_minutes, default=20)
+    sd_args = s_img.add_argument_group("Stable Diffusion 选项（--engine sdxl 或 sd15）")
+    sd_args.add_argument("--checkpoint", help="Colab models/checkpoints 下的 .safetensors 相对路径")
+    sd_args.add_argument("--lora-name", help="Colab models/loras 下的 SD LoRA 相对路径（.safetensors）")
+    sd_args.add_argument("--lora-strength", type=float, help="模型和 CLIP 的 LoRA 强度（-2 至 2，默认 1）")
+    sd_args.add_argument("--negative-prompt", help="反向提示词（默认留空）")
+    sd_args.add_argument("--steps", type=int, help="采样步数（1–100，默认 25）")
+    sd_args.add_argument("--cfg", type=float, help="提示词引导强度（0–30，默认 7）")
+    sd_args.add_argument("--denoise", type=float, help="图生图重绘幅度（需 --image，0.01–1，默认 0.7）")
     s_img.set_defaults(func=_cmd_image)
+
+    s_resume = sub.add_parser("resume", help="跟踪已有任务或显式重试失败的分段、下载和拼接")
+    s_resume.add_argument("job_id", help="本地任务 ID")
+    s_resume.add_argument("--retry", action="store_true", help="从中断处重试，重新生成片段会消耗 GPU 算力")
+    s_resume.add_argument("--url", help="重试分段生成时切换 Colab 地址，需同时指定 --retry")
+    s_resume.add_argument("--out", help="将成品另存为指定路径")
+    s_resume.add_argument("--timeout-min", type=_timeout_minutes, help="总等待时间（分钟，视频默认每段 40 分钟）")
+    s_resume.set_defaults(func=_cmd_resume)
 
     s_nb = sub.add_parser("build-notebook", help="重新生成 colab/H3_Colab_Worker.ipynb")
     s_nb.set_defaults(func=_cmd_build_notebook)

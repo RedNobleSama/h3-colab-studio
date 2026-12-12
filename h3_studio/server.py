@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import mimetypes
 import re
 import threading
@@ -12,11 +13,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from .comfy_client import COMFY, MONITOR
+from . import postprocess
+from . import projects
+from .batch import submit_images, submit_videos
+from .comfy_client import COMFY, MONITOR, ComfyError
 from .config import (
     LIBRARY_DIR,
     OUTPUTS_DIR,
     STATIC_DIR,
+    STORAGE_LOCK,
     THUMBS_DIR,
     ensure_dirs,
     load_config,
@@ -29,15 +34,47 @@ from .jobs import (
     delete_asset,
     delete_job,
     list_assets,
+    list_jobs,
+    recover_jobs,
     refresh_jobs,
+    remove_character_profile,
+    retry_job,
+    review_segment,
     run_rewrite,
     save_output_to_library,
-    submit_image_job,
+    set_character_profile,
+    set_scene,
     submit_video_job,
 )
 from .rewriter import guides_status, sync_official_guides, test_provider
 
 RANGE_RE = re.compile(r"bytes=(\d+)-(\d*)")
+LOG = logging.getLogger(__name__)
+_last_url_update = 0
+
+
+def _save_config(patch: dict[str, Any], *, started: int | None = None) -> dict[str, Any]:
+    """Don't let a slow check or upload undo a more recent successful choice."""
+    global _last_url_update
+    with STORAGE_LOCK:
+        current = load_config()
+        if started is not None and started < _last_url_update:
+            return current
+        updated = current if patch == {"colab_url": current["colab_url"]} else save_config(patch)
+        if "colab_url" in patch:
+            _last_url_update = started or time.monotonic_ns()
+    if current["colab_url"] != updated["colab_url"] or patch.get("colab_token"):
+        MONITOR.notify_url_changed()
+    return updated
+
+
+def _request_url(body: dict[str, Any]) -> str:
+    if "colab_url" not in body:
+        return load_config()["colab_url"]
+    url = body["colab_url"]
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("请填写 Colab 算力地址。")
+    return url
 
 
 class StudioHandler(BaseHTTPRequestHandler):
@@ -64,7 +101,10 @@ class StudioHandler(BaseHTTPRequestHandler):
         if length <= 0:
             return {}
         raw = self.rfile.read(length)
-        return json.loads(raw.decode("utf-8"))
+        body = json.loads(raw.decode("utf-8"))
+        if not isinstance(body, dict):
+            raise ValueError("请求体应为 JSON 对象。")
+        return body
 
     def _serve_file(self, path: Path, cache: str = "no-cache") -> None:
         if not path.is_file():
@@ -169,11 +209,22 @@ class StudioHandler(BaseHTTPRequestHandler):
                     "guides": guides_status(),
                 })
                 return
+            if path == "/api/projects":
+                self._send_json({"ok": True, "projects": projects.summaries()})
+                return
+            if path.startswith("/api/projects/"):
+                try:
+                    project = projects.read(path.removeprefix("/api/projects/"))
+                except ValueError as exc:
+                    self._send_error(str(exc), status=400)
+                    return
+                self._send_json({"ok": True, "project": project})
+                return
             if path == "/api/assets":
                 self._send_json({"ok": True, "assets": list_assets()})
                 return
             if path == "/api/jobs":
-                self._send_json({"ok": True, "jobs": refresh_jobs(), "ws_connected": MONITOR.connected})
+                self._send_json({"ok": True, "jobs": list_jobs(), "ws_connected": MONITOR.connected})
                 return
 
             self._send_error("未知接口", status=404)
@@ -197,27 +248,50 @@ class StudioHandler(BaseHTTPRequestHandler):
                 return
 
             body = self._read_json()
+            if path == "/api/projects":
+                self._send_json({"ok": True, "project": projects.save(body)})
+                return
+
+            m = re.fullmatch(r"/api/assets/([^/]+)/scene", path)
+            if m:
+                asset = set_scene(urllib.parse.unquote(m.group(1)), body.get("name"))
+                self._send_json({"ok": True, "asset": asset})
+                return
+            m = re.fullmatch(r"/api/assets/([^/]+)/character", path)
+            if m:
+                asset = set_character_profile(
+                    urllib.parse.unquote(m.group(1)), body.get("name", ""), body.get("description", ""),
+                    views=body.get("views"), voice_id=body.get("voice_id")
+                )
+                self._send_json({"ok": True, "asset": asset})
+                return
 
             if path == "/api/config":
-                prev_url = load_config().get("colab_url", "")
-                cfg = save_config(body)
-                if cfg.get("colab_url", "") != prev_url:
-                    MONITOR.notify_url_changed()
+                cfg = _save_config(body)
                 self._send_json({"ok": True, "config": public_config(cfg)})
                 return
 
             if path == "/api/colab/check":
-                url = str(body.get("colab_url") or load_config().get("colab_url") or "")
-                if body.get("save") and url:
-                    save_config({"colab_url": url})
-                    MONITOR.notify_url_changed()
-                info = COMFY.check_connection(url)
+                started = time.monotonic_ns()
+                url = _request_url(body)
+                token = body.get("colab_token", "")
+                if not isinstance(token, str):
+                    raise ValueError("Colab 访问令牌应为文本。")
+                token = token.strip()
+                if token:
+                    info = COMFY.check_connection(url, token="" if token == "__CLEAR__" else token)
+                else:
+                    info = COMFY.check_connection(url)
+                if body.get("save") and info.get("ok"):
+                    patch = {"colab_url": info["url"]}
+                    if token:
+                        patch["colab_token"] = token
+                    _save_config(patch, started=started)
                 self._send_json(info)
                 return
 
             if path == "/api/colab/free":
-                url = load_config().get("colab_url", "")
-                COMFY.free_memory(url)
+                COMFY.free_memory(_request_url(body))
                 self._send_json({"ok": True})
                 return
 
@@ -237,14 +311,37 @@ class StudioHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, **res})
                 return
 
-            if path == "/api/generate/video":
-                job = submit_video_job(body)
+            if path in ("/api/generate/video", "/api/generate/image", "/api/generate/videos"):
+                started = time.monotonic_ns()
+                if path.endswith("/videos"):
+                    result = submit_videos(body)
+                elif path.endswith("/video"):
+                    result = {"job": submit_video_job(body)}
+                else:
+                    result = submit_images(body)
+                if "colab_url" in body:
+                    # This job is already queued. A failure to save the default
+                    # must not invite a duplicate submission.
+                    try:
+                        _save_config({"colab_url": result["job"]["colab_url"]}, started=started)
+                    except OSError:
+                        LOG.exception("任务已提交，保存默认 Colab 地址失败")
+                self._send_json({"ok": True, **result})
+                return
+
+            m = re.fullmatch(r"/api/jobs/([^/]+)/review", path)
+            if m:
+                job = review_segment(urllib.parse.unquote(m.group(1)), body)
                 self._send_json({"ok": True, "job": job})
                 return
 
-            if path == "/api/generate/image":
-                job = submit_image_job(body)
-                self._send_json({"ok": True, "job": job})
+            m = re.fullmatch(r"/api/jobs/([^/]+)/post/(prepare|export)", path)
+            if m:
+                job_id = urllib.parse.unquote(m.group(1))
+                if m.group(2) == "prepare":
+                    self._send_json({"ok": True, **postprocess.prepare(job_id, body)})
+                else:
+                    self._send_json({"ok": True, "job": postprocess.export_video(job_id, body)})
                 return
 
             m = re.fullmatch(r"/api/jobs/([^/]+)/cancel", path)
@@ -253,15 +350,29 @@ class StudioHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True})
                 return
 
+            m = re.fullmatch(r"/api/jobs/([^/]+)/retry", path)
+            if m:
+                job_id = urllib.parse.unquote(m.group(1))
+                if "colab_url" in body:
+                    retry_job(job_id, colab_url=_request_url(body))
+                else:
+                    retry_job(job_id)
+                self._send_json({"ok": True})
+                return
+
             m = re.fullmatch(r"/api/jobs/([^/]+)/to-library", path)
             if m:
-                asset = save_output_to_library(urllib.parse.unquote(m.group(1)))
+                if not isinstance(body.get("character", False), bool):
+                    raise ValueError("character 必须为布尔值。")
+                asset = save_output_to_library(urllib.parse.unquote(m.group(1)), character=body.get("character", False))
                 self._send_json({"ok": True, "asset": asset})
                 return
 
             self._send_error("未知接口", status=404)
         except ValueError as exc:
             self._send_error(str(exc), status=400)
+        except ComfyError as exc:
+            self._send_error(str(exc), status=502)
         except Exception as exc:
             self._send_error(str(exc), status=500)
 
@@ -269,6 +380,16 @@ class StudioHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         try:
+            if path.startswith("/api/projects/"):
+                revision = urllib.parse.parse_qs(parsed.query).get("revision", ["0"])[0]
+                projects.remove(path.removeprefix("/api/projects/"), int(revision))
+                self._send_json({"ok": True})
+                return
+            m = re.fullmatch(r"/api/assets/([^/]+)/character", path)
+            if m:
+                asset = remove_character_profile(urllib.parse.unquote(m.group(1)))
+                self._send_json({"ok": True, "asset": asset})
+                return
             m = re.fullmatch(r"/api/assets/([^/]+)", path)
             if m:
                 delete_asset(urllib.parse.unquote(m.group(1)))
@@ -276,10 +397,13 @@ class StudioHandler(BaseHTTPRequestHandler):
                 return
             m = re.fullmatch(r"/api/jobs/([^/]+)", path)
             if m:
-                delete_job(urllib.parse.unquote(m.group(1)))
+                forget = urllib.parse.parse_qs(parsed.query).get("forget") == ["1"]
+                delete_job(urllib.parse.unquote(m.group(1)), forget=forget)
                 self._send_json({"ok": True})
                 return
             self._send_error("未知接口", status=404)
+        except ValueError as exc:
+            self._send_error(str(exc), status=400)
         except Exception as exc:
             self._send_error(str(exc), status=500)
 
@@ -287,26 +411,26 @@ class StudioHandler(BaseHTTPRequestHandler):
 def _background_poller(stop_event: threading.Event) -> None:
     while not stop_event.is_set():
         try:
-            refresh_jobs()
+            refresh_jobs(background=True)
         except Exception:
-            pass
+            LOG.exception("后台同步任务失败")
         stop_event.wait(4.0)
 
 
 def run_server(host: str = "127.0.0.1", port: int = 8190) -> None:
     ensure_dirs()
-    if not MONITOR.is_alive():
-        MONITOR.start()
-    stop_event = threading.Event()
-    poller = threading.Thread(target=_background_poller, args=(stop_event,), daemon=True)
-    poller.start()
-
-    httpd = ThreadingHTTPServer((host, port), StudioHandler)
-    print(f"H3 Colab Studio Web Console running at http://{host}:{port}", flush=True)
-    try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        print("\nShutting down H3 Colab Studio...")
-    finally:
-        stop_event.set()
-        httpd.server_close()
+    with ThreadingHTTPServer((host, port), StudioHandler) as httpd:
+        recover_jobs()
+        if not MONITOR.is_alive():
+            MONITOR.start()
+        stop_event = threading.Event()
+        poller = threading.Thread(target=_background_poller, args=(stop_event,), daemon=True)
+        poller.start()
+        print(f"H3 Colab Studio Web Console running at http://{host}:{httpd.server_port}", flush=True)
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            print("\nShutting down H3 Colab Studio...")
+        finally:
+            stop_event.set()
+            poller.join(timeout=2)

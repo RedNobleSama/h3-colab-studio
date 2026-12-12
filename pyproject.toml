@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "h3-colab-studio"
 version = "0.1.0"
-description = "Local Web Studio & CLI for MiniMax H3 powered by Google Colab GPU (ComfyUI + SelfLift + Motion Context + P-H3-Image)"
+description = "Local Web Studio and CLI for MiniMax H3, P-H3-Image and Stable Diffusion on Colab ComfyUI"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

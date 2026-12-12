@@ -1,0 +1,44 @@
+.studio-dialog.post-dialog { width: min(950px, 95vw); font-size: 13px; }
+.post-dialog header, .post-dialog footer {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 14px 20px; background: var(--panel);
+}
+.post-dialog header { border-bottom: 1px solid var(--border); }
+.post-dialog footer { border-top: 1px solid var(--border); position: sticky; bottom: 0; z-index: 1; }
+.post-dialog h2 { margin: 0; font-size: 17px; }
+.post-dialog p { margin: 7px 0; line-height: 1.5; overflow-wrap: anywhere; }
+#post-controls {
+  margin: 0; padding: 18px 20px; border: 0; min-width: 0;
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.07fr); gap: 22px;
+}
+.post-preview {
+  background: var(--bg); border-radius: 10px; min-height: 245px;
+  display: grid; place-items: center; overflow: hidden;
+}
+#post-frame { width: 100%; position: relative; background: #000; }
+#post-video { position: absolute; inset: 0; width: 100%; height: 100%; }
+#post-caption {
+  position: absolute; inset: auto 4% 16%; text-align: center; pointer-events: none;
+  color: #fff; text-shadow: 0 1px 3px #000, 1px 1px 3px #000; font-weight: 600;
+  white-space: pre-line; overflow-wrap: anywhere; max-height: 80%; overflow: hidden;
+}
+.post-options { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 14px 0; }
+.post-options label { min-width: 0; }
+.post-dialog select { margin-top: 4px; padding: 7px; min-width: 0; }
+.post-dialog select:disabled { opacity: .6; }
+.post-row, .post-audio { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.post-dialog input { accent-color: var(--primary); vertical-align: middle; }
+.post-dialog strong { font-size: 14px; margin-right: auto; }
+#post-srt { font: 13px/1.45 ui-monospace, monospace; min-height: 104px; margin-bottom: 5px; }
+.post-audio { margin: 14px 0 5px; border-top: 1px solid var(--border); padding-top: 12px; }
+.post-track { display: grid; grid-template-columns: 42% 1fr 38px; align-items: center; gap: 10px; min-height: 32px; }
+.post-track input { width: 100%; min-width: 0; }
+.post-track output { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+#post-status { overflow-wrap: anywhere; }
+.post-error { color: #fca5a5; }
+@media (max-width: 800px) {
+  #post-controls { grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 14px; }
+  .post-preview { min-height: 0; }
+  .post-dialog header, .post-dialog footer { padding: 12px 14px; }
+  .post-dialog .post-options { grid-template-columns: 1fr; }
+}

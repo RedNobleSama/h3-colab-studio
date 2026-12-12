@@ -1,0 +1,247 @@
+"""Build one continuous video from a durable plan of sequential Enhanced jobs."""
+from __future__ import annotations
+
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from . import config, media, storyboard, workflows
+from .config import FPS
+from .rewriter import LABEL, continuation_prompt, with_character_reference
+
+
+def duration(req: dict[str, Any]) -> float:
+    if req.get("mode", "ref") not in ("ref", "text") or req.get("engine", "enhanced") != "enhanced":
+        raise ValueError("分段生成仅支持 Enhanced 引擎的参考生视频和纯文生视频。")
+    try:
+        seconds = float(req.get("seconds", 0))
+    except (TypeError, ValueError):
+        raise ValueError("请输入有效的分段生成时长。") from None
+    storyboard.plan_frames(seconds)
+    return seconds
+
+
+def _prompts(req: dict[str, Any], tagged: str, frames: list[int]) -> list[str]:
+    if "segment_prompts" in req:
+        prompts = req["segment_prompts"]
+        if not isinstance(prompts, list) or len(prompts) != len(frames):
+            raise ValueError(f"当前时长需要 {len(frames)} 段分镜，请重新规划。")
+        if any(not isinstance(p, str) or not p.strip() for p in prompts):
+            raise ValueError("每一段的分镜提示词都必须是非空文本。")
+        return [p.strip() for p in prompts]
+
+    base = str(req.get("final_prompt") or "").strip() or tagged.strip()
+    if not base:
+        raise ValueError("请输入视频描述或逐段分镜。")
+    prompts = []
+    start = 0
+    for i, count in enumerate(frames, 1):
+        ending = "Conclude the story." if i == len(frames) else "Leave the action in progress."
+        prompts.append(
+            f"{base}\n\nRender only part {i} of {len(frames)}, from {start / FPS:.2f} to "
+            f"{(start + count) / FPS:.2f} seconds of this story. Keep identities, voices, style "
+            f"and camera motion consistent. Advance without repeating earlier actions or dialogue. {ending}"
+        )
+        start += count
+    return prompts
+
+
+def create_job(
+    req: dict[str, Any], cfg: dict[str, Any], url: str, tagged: str, chosen: dict[str, list[dict[str, Any]]],
+    task: str, source: dict[str, Any] | None, seconds: float, size: tuple[int, int],
+) -> dict[str, Any]:
+    if len(chosen["image"]) > 8:
+        raise ValueError("分段生成最多支持 8 张参考图，需预留一张用于上一段尾帧。")
+    frames = storyboard.plan_frames(seconds)
+    prompts = [with_character_reference(p, chosen) for p in _prompts(req, tagged, frames)]
+    counts = {label: len(chosen[kind]) for kind, label in LABEL.items()}
+    for i, prompt in enumerate(prompts, 1):
+        storyboard.validate_references(prompt, i, counts, continuing=i > 1 or source is not None)
+    # Fail before using a GPU if this host cannot prepare or assemble the clips.
+    media.ffmpeg_exe()
+    media.ffprobe_exe()
+    seed = workflows.resolve_seed(req.get("seed", -1))
+    if not 0 <= seed < 2**64:
+        raise ValueError("种子须为 -1 或无符号 64 位整数。")
+    refs = [{"id": item["id"], "use_audio": item.get("use_audio", True)}
+            for items in chosen.values() for item in items]
+    # Freeze only rendering settings. LLM credentials must never be stored in job records.
+    settings = {key: cfg[key] for key in ("steps", "loras", "extend", "intensity_multipliers")}
+    job = {
+        "id": f"series_{uuid.uuid4().hex}", "created": time.time(), "status": "preparing",
+        "colab_url": url, "mode": req.get("mode", "ref"), "task": task, "engine": "enhanced",
+        "prompt": req.get("prompt", ""), "final_prompt": req.get("final_prompt") or tagged or prompts[0],
+        "aspect": req.get("aspect", "16:9"), "resolution": req.get("resolution", "540p"),
+        "width": size[0], "height": size[1], "seconds": seconds, "seed": seed,
+        "fast": bool(req.get("fast", True)), "intensity": str(req.get("intensity", "off")),
+        "tray": req.get("tray", []), "references": refs, "settings": settings,
+        "segmented": True, "segment_index": 0, "review": req.get("review", False), "review_revision": 0,
+        "segments": [
+            {"frames": count, "seconds": count / FPS, "prompt": prompts[i], "seed": (seed + i) % (2**64)}
+            for i, count in enumerate(frames)
+        ],
+    }
+    if req.get("character_id"):
+        job["character_id"] = req["character_id"]
+        job["cast_guidance"] = [
+            {"character": True, "subject": image.get("subject", 1), "supplements": image.get("supplements", []),
+             "character_profile": {"description": image.get("character_profile", {}).get("description", "")}}
+            for image in chosen["image"] if image.get("character")
+        ]
+        if profile := chosen["image"][0].get("character_profile"):
+            job["character_name"] = profile["name"]
+    if source:
+        # Older library entries only stored the container duration to two decimals.
+        info = media.probe_media(Path(source["local_path"]), "video")
+        source_frames = round(float(info.get("duration") or 0) * FPS)
+        if source_frames < 1:
+            raise ValueError("无法确定延伸原片的时长，请检查视频文件。")
+        job["extend"] = {"source_id": source["id"], "source_name": source["name"], "frames": source_frames}
+    return job
+
+
+def segment_files(job: dict[str, Any]) -> set[str]:
+    return {take["file"] for part in job.get("segments", [])
+            for take in [part, *part.get("versions", [])] if take.get("file")}
+
+
+def _take(part: dict[str, Any]) -> dict[str, Any]:
+    return {k: part[k] for k in ("prompt", "seed", "file", "prompt_id", "take_id") if k in part}
+
+
+def select_take(part: dict[str, Any], filename: str | None) -> dict[str, Any]:
+    """Only select stored versions. Never open a path supplied by the client."""
+    versions = list(part.get("versions", []))
+    if part.get("file"):
+        versions.append(_take(part))
+    chosen = next((v for v in versions if v["file"] == filename), None)
+    if not chosen:
+        raise ValueError("未找到指定版本，请刷新后重试。")
+    path = config.OUTPUTS_DIR / chosen["file"]
+    if not path.is_file() or not path.stat().st_size:
+        raise ValueError("选中的分段文件缺失，请恢复文件或重拍。")
+    versions.remove(chosen)
+    return {"frames": part["frames"], "seconds": part["seconds"], **chosen, "versions": versions}
+
+
+def retake(job: dict[str, Any], index: int, req: dict[str, Any],
+           assets: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Fork a completed film or keep the current review's takes in the same series."""
+    original = job["segments"][index]
+    prompt = req.get("prompt", original["prompt"])
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("重拍提示词不能为空。")
+    seed = req.get("seed", -1)
+    if type(seed) is not int or not -1 <= seed < 2**64:
+        raise ValueError("重拍种子须为 -1 或无符号 64 位整数。")
+    seed = workflows.resolve_seed(seed)
+    validate_inputs(dict(job, segment_index=index), assets)
+    counts = {label: 0 for label in LABEL.values()}
+    for ref in job["references"]:
+        counts[LABEL[assets[ref["id"]]["kind"]]] += 1
+    if job.get("character_id") and prompt != original["prompt"]:
+        # Keep the identity from the original shoot despite later edits to the library profile.
+        people = job.get("cast_guidance") or [dict(assets[job["character_id"]], character=True)]
+        prompt = with_character_reference(prompt.strip(), {"image": people})
+    storyboard.validate_references(prompt, index + 1, counts, continuing=index > 0 or bool(job.get("extend")))
+
+    parts = list(job["segments"])
+    if job["status"] == "done":
+        # The immutable prefix files are shared. Only copy plan fields to avoid
+        # carrying over outputs, statistics, transfer state or the old revision.
+        keys = ("colab_url", "mode", "task", "engine", "prompt", "final_prompt", "aspect", "resolution",
+                "width", "height", "seconds", "seed", "fast", "intensity", "tray", "references", "settings",
+                "segmented", "extend", "project_id", "project_name", "character_id", "character_name",
+                "co_star_ids", "cast_guidance")
+        updated = {k: job[k] for k in keys if k in job}
+        updated.update(id=f"series_{uuid.uuid4().hex}", created=time.time(), parent_id=job["id"],
+                       retake_from=index, review_revision=0)
+        for i in range(index, len(parts)):
+            parts[i] = {k: parts[i][k] for k in ("frames", "seconds", "prompt", "seed")}
+    else:
+        updated = dict(job)
+        parts[index] = {"frames": original["frames"], "seconds": original["seconds"],
+                        "versions": [*original.get("versions", []), _take(original)],
+                        "take_id": uuid.uuid4().hex[:12]}
+    parts[index].update(prompt=prompt.strip(), seed=seed)
+    if index == 0:
+        updated["seed"] = seed
+    updated.update(segments=parts, segment_index=index, review=True, status="preparing", force_reupload=True)
+    return updated
+
+
+def _source_path(job: dict[str, Any], assets: dict[str, dict[str, Any]]) -> Path:
+    item = assets.get(job["extend"]["source_id"])
+    if not item or not (config.LIBRARY_DIR / item["file"]).is_file():
+        raise ValueError("延伸原片已不在素材库中。")
+    return config.LIBRARY_DIR / item["file"]
+
+
+def validate_inputs(job: dict[str, Any], assets: dict[str, dict[str, Any]]) -> None:
+    """Check the whole timeline before spending GPU time on a later clip."""
+    if job.get("extend"):
+        _source_path(job, assets)
+    for i, part in enumerate(job["segments"][:job["segment_index"]], 1):
+        path = config.OUTPUTS_DIR / part["file"]
+        if not path.is_file() or not path.stat().st_size:
+            raise ValueError(f"已保存的第 {i} 段缺失，请先恢复文件 {path.name}。")
+    for ref in job["references"]:
+        item = assets.get(ref["id"])
+        if not item or not (config.LIBRARY_DIR / item["file"]).is_file():
+            raise ValueError(f"参考素材已不在素材库中：{ref['id']}")
+
+
+def build_workflow(job: dict[str, Any], assets: dict[str, dict[str, Any]], client: Any) -> tuple[dict, int, int, int]:
+    validate_inputs(job, assets)
+    index = job["segment_index"]
+    part = job["segments"][index]
+    url, cfg = job["colab_url"], job["settings"]
+    size = job["width"], job["height"]
+    chosen: dict[str, list[dict[str, Any]]] = {"image": [], "video": [], "audio": []}
+    for ref in job["references"]:
+        item = assets[ref["id"]]
+        name = client.upload_file(url, config.LIBRARY_DIR / item["file"], remote_name=item["remote_name"],
+                                  force=bool(job.get("force_reupload")))
+        chosen[item["kind"]].append(dict(item, use_audio=ref["use_audio"], remote_name=name))
+
+    task, prompt = job["task"], part["prompt"]
+    tail_remote = None
+    frames = part["frames"]
+    if index or job.get("extend"):
+        task = "Ref2VA"
+        if index:
+            prev = job["segments"][index - 1]
+            path, count = config.OUTPUTS_DIR / prev["file"], prev["frames"]
+        else:
+            path, count = _source_path(job, assets), job["extend"]["frames"]
+        # Derive both references from the final cut, excluding surplus H3 grid frames.
+        with tempfile.TemporaryDirectory(dir=config.TMP_DIR, prefix="h3-context-") as folder:
+            tail = Path(folder) / "tail.mp4"
+            last = Path(folder) / "last.png"
+            media.make_segment_tail(path, tail, count, *size, float(cfg["extend"]["tail_seconds"]))
+            media.extract_last_frame(tail, last)
+            prefix = f"h3s_{job['id']}_{index}"
+            tail_remote = client.upload_file(url, tail, remote_name=f"{prefix}.mp4", force=True)
+            image = client.upload_file(url, last, remote_name=f"{prefix}.png", force=True)
+            chosen["image"].append({"remote_name": image})
+        prompt = continuation_prompt(prompt, len(chosen["image"]))
+        # MotionContextTrim removes the carried frames before the worker saves the clip.
+        frames += int(cfg["extend"]["context_length"])
+    return workflows.build_enhanced_video_workflow(
+        cfg, prompt, task, chosen, seconds=frames / FPS, size=size, fast=job["fast"],
+        intensity=job["intensity"], seed=part["seed"], extend_tail_remote=tail_remote,
+    )
+
+
+def assemble(job: dict[str, Any], assets: dict[str, dict[str, Any]]) -> Path:
+    output = config.OUTPUTS_DIR / f"{job['id']}_full.mp4"
+    if output.is_file() and output.stat().st_size:
+        return output  # Atomic publication succeeded just before a restart.
+    paths = [config.OUTPUTS_DIR / s["file"] for s in job["segments"]]
+    frames = [s["frames"] for s in job["segments"]]
+    if job.get("extend"):
+        paths.insert(0, _source_path(job, assets))
+        frames.insert(0, job["extend"]["frames"])
+    return media.join_segments(paths, frames, output, job["width"], job["height"])

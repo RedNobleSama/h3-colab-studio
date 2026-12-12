@@ -1,4 +1,4 @@
-"""External LLM prompt rewriter (Gemini & OpenAI-compatible) for MiniMax H3 & P-H3-Image."""
+"""Gemini and OpenAI-compatible prompt rewriting for H3, P-H3-Image and Stable Diffusion."""
 from __future__ import annotations
 
 import base64
@@ -14,7 +14,7 @@ from typing import Any
 
 from PIL import Image, ImageOps
 
-from .config import DEFAULT_STATS, GUIDES_CACHE_DIR, GUIDES_DIR, STATS_PATH, STORAGE_LOCK, load_json, save_json
+from .config import DEFAULT_STATS, GUIDES_CACHE_DIR, GUIDES_DIR, STATS_PATH, load_json, save_json, storage_transaction
 from .media import extract_sparse_frames, pad_square
 
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
@@ -174,7 +174,7 @@ def normalize_base(text: str, task: str, duration: float) -> str:
     for m in re.finditer(r"<Subject (\d+)>\s+is\s+(.+)", parts.get("subject_definitions", "")):
         subjects[m.group(1)] = m.group(2).split(",")[0].strip().rstrip(".")
     body = re.sub(r"<Subject (\d+)>", lambda m: subjects.get(m.group(1), "the character"), body)
-    shots = [int(n) for n in re.findall(r"\[Shot (\d+)\]", body)]
+    shots = [int(n) for n in re.findall(r"\[Shot\s+(\d+)(?:\s*,[^\]\n]*)?\]", body, re.I)]
     out: list[str] = []
     head = alignment_line(task, duration, max(shots) if shots else 1)
     if head:
@@ -185,20 +185,70 @@ def normalize_base(text: str, task: str, duration: float) -> str:
     return "\n".join(out)
 
 
+CHARACTER_DIRECTION = (
+    "Use <Picture 1> as the main character's identity reference. Preserve the same facial features, "
+    "hair and build across shots. Follow the requested action, setting and camera angle independently "
+    "of the portrait's pose and background."
+)
+
+
+def _character_direction(item: dict[str, Any]) -> str:
+    # The name is a local library label. Only appearance notes go to the models.
+    detail = item.get("character_profile", {}).get("description")
+    n = item.get("subject", 1)
+    direction = CHARACTER_DIRECTION if n == 1 else (
+        f"Match <Subject {n}> to <Picture {n}>. Keep this person's identity distinct from the other subjects."
+    )
+    if item.get("supplements"):
+        direction += f" For <Subject {n}> use " + ", ".join(item["supplements"]) + "."
+    return direction + (f" Key appearance details to retain: {detail}" if detail else "")
+
+
+def with_character_reference(text: str, chosen: dict[str, list[dict[str, Any]]]) -> str:
+    """Apply the same identity guidance to plain prompts and edited H3 sections."""
+    if not chosen.get("image") or not chosen["image"][0].get("character"):
+        return text
+    direction = "\n".join(_character_direction(item) for item in chosen["image"] if item.get("character"))
+    # Replace only generated guidance lines, keeping the user's shot descriptions.
+    text = re.sub(r"(?m)^" + re.escape(CHARACTER_DIRECTION) +
+                  r"(?: For <Subject 1> use [^\r\n]*| Key appearance details to retain: [^\r\n]*)?\r?\n?"
+                  r"(?:Match <Subject [23]> to <Picture [23]>\. Keep this person's identity distinct[^\r\n]*\r?\n?)*",
+                  "", text, count=1)
+    section = re.search(r"(?im)^retention_analysis:[ \t]*\r?\n", text)
+    pos = section.end() if section else 0
+    return text[:pos] + direction + "\n" + text[pos:]
+
+
+def continuation_prompt(text: str, frame_number: int) -> str:
+    return f"{text}\n<Picture {frame_number}> is the last frame of the previous clip; the video continues directly from it."
+
+
 def raw_video_prompt(tagged_text: str, task: str, duration: float, chosen: dict[str, list[dict[str, Any]]], extend_src: dict[str, Any] | None) -> str:
     if task == "Ref2VA":
         if extend_src:
-            k = len(chosen.get("image", []))
-            tagged_text += f"\n<Picture {k}> is the last frame of the previous clip; the video continues directly from it."
+            return continuation_prompt(tagged_text, len(chosen.get("image", [])))
         return tagged_text
     head = alignment_line(task, duration)
     return (head + "\n\n" if head else "") + tagged_text
 
 
-def replace_mentions(text: str, tray_by_kind: dict[str, list[dict[str, Any]]]) -> tuple[str, dict[str, list[dict[str, Any]]]]:
+def replace_mentions(
+    text: str,
+    tray_by_kind: dict[str, list[dict[str, Any]]],
+    *,
+    pin_first_image: bool = False,
+    pinned_images: int = 0,
+) -> tuple[str, dict[str, list[dict[str, Any]]]]:
     """Convert @图片1 / @视频1 / @音频1 into <Picture 1> / <Video 1> / <Audio 1> and collect used items."""
     chosen: dict[str, list[dict[str, Any]]] = {"image": [], "video": [], "audio": []}
+    if not MENTION_RE.search(text):
+        return text, {kind: list(tray_by_kind.get(kind, [])) for kind in chosen}
+
     seen: dict[tuple[str, int], int] = {}
+    pinned = max(int(pin_first_image), pinned_images)
+    for i, item in enumerate(tray_by_kind.get("image", [])[:pinned], 1):
+        chosen["image"].append(item)
+        seen[("image", i)] = i
 
     def _sub(match: re.Match[str]) -> str:
         raw_kind = match.group(1)
@@ -215,13 +265,7 @@ def replace_mentions(text: str, tray_by_kind: dict[str, list[dict[str, Any]]]) -
             seen[key] = len(chosen[kind])
         return f"<{LABEL[kind]} {seen[key]}>"
 
-    if MENTION_RE.search(text):
-        tagged = MENTION_RE.sub(_sub, text)
-    else:
-        tagged = text
-        for kind in ("image", "video", "audio"):
-            chosen[kind] = list(tray_by_kind.get(kind, []))
-    return tagged, chosen
+    return MENTION_RE.sub(_sub, text), chosen
 
 
 def _jpeg_b64(im: Image.Image) -> str:
@@ -326,6 +370,41 @@ def _call_openai(oa: dict[str, Any], rw: dict[str, Any], system: str, parts: lis
     return re.sub(r"<think>.*?</think>", "", str(text or ""), flags=re.S).strip()
 
 
+def video_reference_parts(
+    rw: dict[str, Any],
+    text: str,
+    chosen: dict[str, list[dict[str, Any]]],
+) -> list[tuple[str, Any]]:
+    """Label references once, preserving the order used by the ComfyUI graph."""
+    side = int(rw.get("image_side", 768))
+    parts: list[tuple[str, Any]] = []
+    for kind in ("image", "video", "audio"):
+        for idx, item in enumerate(chosen.get(kind, []), start=1):
+            label = f"<{LABEL[kind]} {idx}>"
+            text += f"{CHINESE_NAME[kind]}{idx} / reference {kind} {idx}: {label}."
+            if kind == "image" and item.get("character"):
+                text += (
+                    f" {_character_direction(item)}\nDefine this person as <Subject {idx}> in subject_definitions "
+                    f"and link them to <Picture {idx}> in retention_analysis for every clip. "
+                    "The portrait does not prescribe a starting frame.\n"
+                )
+            local_path = Path(item["local_path"])
+            if kind == "image" and local_path.is_file():
+                with Image.open(local_path) as im:
+                    parts += [("text", text), ("image", pad_square(im, side))]
+                text = ""
+            elif kind == "video" and local_path.is_file():
+                src_dur, frames = extract_sparse_frames(local_path, int(rw.get("video_frames", 8)))
+                text += f"{label} duration: {src_dur:.2f}s. Sparse frames follow in source order."
+                for ts, im in frames:
+                    text += f"{label} frame near {ts:.2f}s."
+                    parts += [("text", text), ("image", pad_square(im, side))]
+                    text = ""
+    if text:
+        parts.append(("text", text))
+    return parts
+
+
 def rewrite_video_prompt(
     cfg: dict[str, Any],
     tagged_text: str,
@@ -336,7 +415,6 @@ def rewrite_video_prompt(
 ) -> dict[str, Any]:
     rw = cfg["rewriter"]
     provider = rw.get("provider", "gemini")
-    side = int(rw.get("image_side", 768))
 
     has_cjk = bool(re.search(r"[\u3400-\u9fff]", tagged_text))
     names = (
@@ -379,25 +457,7 @@ def rewrite_video_prompt(
         f"Original prompt:\n{original}\n"
     )
 
-    parts: list[tuple[str, Any]] = []
-    for kind in ("image", "video", "audio"):
-        for idx, item in enumerate(chosen.get(kind, []), start=1):
-            label = f"<{LABEL[kind]} {idx}>"
-            text += f"{CHINESE_NAME[kind]}{idx} / reference {kind} {idx}: {label}."
-            local_path = Path(item["local_path"])
-            if kind == "image" and local_path.is_file():
-                with Image.open(local_path) as im:
-                    parts += [("text", text), ("image", pad_square(im, side))]
-                text = ""
-            elif kind == "video" and local_path.is_file():
-                src_dur, frames = extract_sparse_frames(local_path, int(rw.get("video_frames", 8)))
-                text += f"{label} duration: {src_dur:.2f}s. Sparse frames follow in source order."
-                for ts, im in frames:
-                    text += f"{label} frame near {ts:.2f}s."
-                    parts += [("text", text), ("image", pad_square(im, side))]
-                    text = ""
-    if text:
-        parts.append(("text", text))
+    parts = video_reference_parts(rw, text, chosen)
 
     if task == "Ref2VA":
         system = SYSTEM_REF + get_guide_text("ref")
@@ -415,33 +475,47 @@ def rewrite_video_prompt(
         out = normalize_base(out, task, duration)
 
     used = round(time.time() - t0, 1)
-    with STORAGE_LOCK:
+    with storage_transaction():
         stats = load_json(STATS_PATH, DEFAULT_STATS)
         stats["rewrite"] = round(float(stats.get("rewrite", 8.0)) * 0.6 + used * 0.4, 1)
         save_json(STATS_PATH, stats)
     return {"prompt": out, "seconds_used": used, "task": task, "provider": provider}
 
 
-def rewrite_image_prompt(cfg: dict[str, Any], tagged_text: str, refs: list[dict[str, Any]]) -> dict[str, Any]:
-    rw = cfg["rewriter"]
+def _image_for_rewrite(path: Path, side: int) -> Image.Image:
+    with Image.open(path) as source:
+        image = ImageOps.exif_transpose(source).convert("RGB")
+        image.thumbnail((side, side))
+        return image
+
+
+def _call_image_rewriter(
+    rw: dict[str, Any], system: str, parts: list[tuple[str, Any]], task: str
+) -> dict[str, Any]:
     provider = rw.get("provider", "gemini")
-    side = int(rw.get("image_side", 768))
-    spec = (GUIDES_DIR / "p_h3_image_spec.txt").read_text(encoding="utf-8")
-    system = spec + "\n\nReturn only the final rewritten prompt as plain text."
-    parts: list[tuple[str, Any]] = [("text", f"User input: {tagged_text}\nNumber of input images: {len(refs)}")]
-    for idx, item in enumerate(refs, start=1):
-        lp = Path(item["local_path"])
-        if lp.is_file():
-            with Image.open(lp) as im:
-                im = ImageOps.exif_transpose(im).convert("RGB")
-                im.thumbnail((side, side))
-                parts += [("text", f"<Picture {idx}>:"), ("image", im.copy())]
-    t0 = time.time()
+    if provider not in ("openai", "gemini"):
+        raise ValueError(f"不支持的改写后端：{provider}")
+    t0 = time.monotonic()
     if provider == "openai":
         out = _call_openai(rw["openai"], rw, system, parts, max_tokens=2048)
     else:
         out = _call_gemini(rw["gemini"], rw, system, parts, max_tokens=2048)
     out = re.sub(r"^```\w*\n|\n```$", "", out.strip())
+    return {"prompt": out, "seconds_used": round(time.monotonic() - t0, 1), "task": task, "provider": provider}
+
+
+def rewrite_image_prompt(cfg: dict[str, Any], tagged_text: str, refs: list[dict[str, Any]]) -> dict[str, Any]:
+    rw = cfg["rewriter"]
+    side = int(rw.get("image_side", 768))
+    spec = (GUIDES_DIR / "p_h3_image_spec.txt").read_text(encoding="utf-8")
+    system = spec + "\n\nReturn only the final rewritten prompt as plain text."
+    parts: list[tuple[str, Any]] = [("text", f"User input: {tagged_text}\nNumber of input images: {len(refs)}")]
+    for idx, item in enumerate(refs, start=1):
+        path = Path(item["local_path"])
+        if path.is_file():
+            parts += [("text", f"<Picture {idx}>:"), ("image", _image_for_rewrite(path, side))]
+    result = _call_image_rewriter(rw, system, parts, "Edit" if refs else "T2I")
+    out = result["prompt"]
     m = re.search(r"\{.*\}", out, flags=re.S)
     if m:
         try:
@@ -449,7 +523,70 @@ def rewrite_image_prompt(cfg: dict[str, Any], tagged_text: str, refs: list[dict[
             out = str(parsed.get("rewritten_prompt") or parsed.get("prompt") or out).strip()
         except ValueError:
             pass
-    return {"prompt": out, "seconds_used": round(time.time() - t0, 1), "task": "Edit" if refs else "T2I", "provider": provider}
+    result["prompt"] = out
+    return result
+
+
+def strip_sd_references(text: str) -> str:
+    """Stable Diffusion conditions on an image latent, so CLIP needs no numbered image labels."""
+    text, count = re.subn(r"<\s*(?:Picture|Image)\s*\d+\s*>|@(?:图片|圖片|Image)\s*\d+", "", text, flags=re.I)
+    if not count:
+        return text.strip()
+    text = re.sub(r"[,，](?:[ \t]*[,，])+", ",", text)
+    return re.sub(r"[ \t]+", " ", text).strip(" \t\r\n,，")
+
+
+def _sd_positive_prompt(raw: str) -> str:
+    if raw.startswith("{"):
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError("SD 提示词改写返回的 JSON 不完整，请重试。") from exc
+        raw = data.get("positive_prompt") or data.get("prompt") or data.get("rewritten_prompt") or ""
+        if not isinstance(raw, str):
+            raise ValueError("SD 提示词改写应返回英文正向提示词。")
+    # Some providers add headings or a separate negative prompt despite the instruction.
+    raw = re.split(r"(?:^|\s)\**(?:negative(?: prompt)?|负(?:向|面)提示词)\**\s*[:：]", raw, maxsplit=1, flags=re.I)[0]
+    raw = re.sub(r"^\s*\**(?:positive(?: prompt)?|prompt|正向提示词)\**\s*[:：]\**", "", raw, flags=re.I)
+    prompt = strip_sd_references(" ".join(raw.split()))
+    if not re.search("[a-zA-Z]", prompt):
+        raise ValueError("改写未返回有效的 SD 英文正向提示词，请重试或手动输入。")
+    return prompt
+
+
+def rewrite_sd_prompt(
+    cfg: dict[str, Any], tagged_text: str, refs: list[dict[str, Any]], engine: str,
+) -> dict[str, Any]:
+    """Rewrite only the positive prompt when the caller explicitly requests it."""
+    if len(refs) > 1:
+        raise ValueError("Stable Diffusion 图生图仅支持一张输入图。")
+    if engine == "sdxl":
+        style = "Stable Diffusion XL. Use compact natural English phrases."
+    elif engine == "sd15":
+        style = "Stable Diffusion 1.5. Use short comma-separated visual tags."
+    else:
+        raise ValueError(f"不支持的 Stable Diffusion 引擎：{engine}")
+    system = (
+        "Write one concise English CLIP positive prompt for " + style + " "
+        "Describe the final image. Prioritize the main subject, composition and requested changes, "
+        "then lighting, setting, palette and style. Preserve explicit constraints and exact quoted text. "
+        "Use up to 45 words. Return a single plain-text line without headings, explanations, "
+        "image placeholders, negative prompts or generation settings."
+    )
+    rw = cfg["rewriter"]
+    request = strip_sd_references(tagged_text)
+    if not request:
+        raise ValueError("请先输入图片描述。")
+    parts: list[tuple[str, Any]] = [("text", request)]
+    if refs:
+        path = Path(refs[0]["local_path"])
+        if not path.is_file():
+            raise ValueError("图生图输入图不存在，请重新导入素材。")
+        system += " Keep the input image's recognizable features except where the user requests changes."
+        parts.append(("image", _image_for_rewrite(path, int(rw.get("image_side", 768)))))
+    result = _call_image_rewriter(rw, system, parts, "I2I" if refs else "T2I")
+    result["prompt"] = _sd_positive_prompt(result["prompt"])
+    return result
 
 
 def test_provider(cfg: dict[str, Any], provider: str, override: dict[str, Any] | None = None) -> dict[str, Any]:

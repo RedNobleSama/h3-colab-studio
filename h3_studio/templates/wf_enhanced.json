@@ -75,7 +75,7 @@
   },
   "250": {
     "inputs": {
-      "expression": "max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17",
+      "expression": "min(3592, max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17)",
       "values.a": [
         "259",
         0

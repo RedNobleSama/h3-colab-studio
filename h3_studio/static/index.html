@@ -5,6 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>H3 Colab Studio · 本地控制台</title>
   <link rel="stylesheet" href="/static/style.css" />
+  <link rel="stylesheet" href="/static/workspace.css" />
+  <link rel="stylesheet" href="/static/review.css" />
+  <link rel="stylesheet" href="/static/post.css" />
 </head>
 <body>
   <header class="topbar">
@@ -21,9 +24,11 @@
       <input
         id="colabUrlInput"
         type="text"
+        aria-label="Colab 算力地址"
         placeholder="粘贴 Colab ③ 输出的 https://xxxx.trycloudflare.com 链接"
         autocomplete="off"
       />
+      <input id="workerToken" type="password" placeholder="Colab 口令" aria-label="Colab 访问口令" autocomplete="off" title="粘贴第 ③ 步生成的口令后点连接检测。留空复用本地址已存口令。" />
       <button class="btn btn-primary" id="btnCheckColab">连接检测</button>
       <button class="btn btn-ghost" id="btnFreeMem" title="卸载 Colab ComfyUI 显存缓存">释放显存</button>
       <button class="btn btn-ghost" id="btnOpenSettings">⚙ 设置</button>
@@ -31,10 +36,22 @@
   </header>
 
   <div class="cap-strip" id="capStrip">
-    <span class="cap-hint" id="gpuSummary">尚未连接 Colab 算力端 — 请先运行 <code>colab/H3_Colab_Worker.ipynb</code> 并将链接贴到上方。</span>
+    <span class="cap-hint" id="gpuSummary" role="status">请运行 <code>colab/H3_Colab_Worker.ipynb</code> 并将链接贴到上方。</span>
     <div class="cap-badges" id="capBadges"></div>
   </div>
 
+  <details id="workerAdvice" class="hidden worker-advice"><summary>算力配置建议</summary><div id="workerAdviceBody"></div></details>
+  <section class="project-bar" aria-label="项目管理">
+    <strong>项目</strong>
+    <select id="projectSelect" aria-label="打开已保存的项目"><option value="">打开项目…</option></select>
+    <input type="text" id="projectName" maxlength="80" placeholder="未命名草稿" aria-label="当前项目名称" />
+    <button id="saveProject" class="btn btn-sm btn-secondary">保存项目</button>
+    <button id="copyProject" class="btn-link hidden">另存为</button>
+    <button id="newProject" class="btn-link">新建</button>
+    <button id="removeProject" class="btn-link hidden">删除项目</button>
+    <span class="muted" role="status" id="projectStatus"></span>
+    <label class="project-scope hidden" id="projectScope"><input type="checkbox" id="projectOnly" />只看本项目任务</label>
+  </section>
   <main class="studio-grid">
     <!-- Left: Local Asset Library -->
     <section class="panel library-panel">
@@ -52,6 +69,8 @@
 
       <div class="filter-row" id="assetFilters">
         <button class="chip active" data-kind="all">全部</button>
+        <button class="chip" data-kind="character">人物</button>
+        <button class="chip" data-kind="scene">场景</button>
         <button class="chip" data-kind="image">图片</button>
         <button class="chip" data-kind="video">视频</button>
         <button class="chip" data-kind="audio">音频</button>
@@ -66,7 +85,29 @@
         <button class="tab active" data-mode="ref">参考生视频 / 数字人</button>
         <button class="tab" data-mode="frames">首尾帧生视频</button>
         <button class="tab" data-mode="text">纯文生视频</button>
-        <button class="tab" data-mode="image">P-H3 生图 / 修图</button>
+        <button class="tab" data-mode="image" title="P-H3 Image、SDXL 1.0、SD 1.5">生图 / 修图</button>
+      </div>
+
+      <div class="image-engine hidden" id="imgEnginePanel">
+        <label class="param">
+          <span>图片引擎</span>
+          <select id="imgEngineInput">
+            <option value="ph3" selected>P-H3 Image</option>
+            <option value="sdxl">SDXL 1.0</option>
+            <option value="sd15">SD 1.5</option>
+          </select>
+        </label>
+        <label class="param hidden" id="sdCheckpointParam">
+          <span>模型文件（Checkpoint）</span>
+          <select id="sdCheckpointInput" aria-describedby="sdCheckpointHint"></select>
+        </label>
+        <div class="muted" id="sdCheckpointHint" role="status"></div>
+        <label class="param hidden" id="sdLoraParam">SD LoRA（可选）
+          <select id="sdLora"><option value="">不加载</option></select>
+        </label>
+        <label class="param hidden" id="sdLoraWeightParam">LoRA 强度（−2 到 2）
+          <input type="number" min="-2" max="2" step="0.05" value="1" id="sdLoraWeight" />
+        </label>
       </div>
 
       <!-- Mode-specific reference area -->
@@ -75,9 +116,34 @@
           <span id="trayTitle">当前引用素材（点击左侧素材加入；点击标签插入提示词）</span>
           <button class="btn-link" id="btnClearTray">清空</button>
         </div>
+        <div class="character-start" id="characterStart">
+          <button class="btn btn-sm btn-secondary" id="btnCreateCharacter">用 SD 生成人物图</button>
+          <span class="muted">选好人物后，点「用作人物参考」回来编排视频。</span>
+        </div>
+        <div class="character-ref hidden" id="characterReference">
+          <img id="characterThumb" alt="人物参考图" />
+          <div class="character-info">
+            <strong id="characterTitle">人物参考</strong>
+            <button class="tag-btn" id="btnCharacterTag" title="在描述中插入人物标签">@图片1</button>
+            <div class="muted" id="characterDescription"></div>
+          </div>
+          <div class="character-actions">
+            <button class="btn btn-sm btn-secondary" id="btnEditCharacter">保存人物档案</button>
+            <button class="btn-link" id="btnRemoveCharacter">移除人物</button>
+          </div>
+        </div>
+        <div id="castPanel" class="hidden">
+          <div id="castExtras"></div>
+          <div class="cast-controls">
+            <select id="costarSelect" aria-label="选择配角"></select>
+            <button class="btn btn-sm btn-secondary" id="addCostar">加入配角</button>
+          </div>
+          <div class="muted" id="castSummary"></div>
+        </div>
         <div class="tray-items" id="trayItems">
           <div class="empty-hint">暂未选择素材。Ref2VA 支持最多 9 图 / 3 视频 / 3 音频；勾选视频「延伸」可无缝续写原片。</div>
         </div>
+        <div class="param-warn hidden" role="alert" id="sdTrayWarning">SD 图生图仅支持一张底图。请移除多余的图片，或切换至 P-H3 Image 进行多图编辑。</div>
       </div>
 
       <div class="frames-box hidden" id="framesBox">
@@ -104,15 +170,21 @@
         ></textarea>
       </div>
 
+      <label class="field hidden" id="sdNegativeField">
+        <span>负面提示词 <span class="muted">可选</span></span>
+        <textarea id="sdNegativeInput" rows="2" placeholder="描述想避免的内容，例如 blurry, watermark"></textarea>
+      </label>
+
       <!-- Rewrite action + Final Prompt -->
       <div class="rewrite-bar">
         <button class="btn btn-accent" id="btnRewrite">✨ AI 改写为 H3 规范提示词</button>
-        <span class="muted" id="rewriteStatus">使用设置中的 Gemini / OpenAI 接口，不占用 Colab 显存</span>
+        <button class="btn btn-secondary hidden" id="btnManualStoryboard">手动分镜</button>
+        <span class="muted" id="rewriteStatus" role="status">使用设置中的 Gemini / OpenAI 接口，不占用 Colab 显存</span>
       </div>
 
       <details class="final-prompt-details" id="finalPromptDetails">
         <summary>
-          <span>最终送出提示词（可手动微调；留空则直接使用上方描述）</span>
+          <span id="finalPromptLabel">最终送出提示词（可手动微调，留空则使用上方描述）</span>
           <span class="badge-count" id="finalWordCount">0 words</span>
         </summary>
         <textarea
@@ -125,12 +197,25 @@
         </div>
       </details>
 
+      <div id="storyboard" class="storyboard hidden">
+        <div class="field-head">
+          <strong id="storyboardTitle">分镜提示词</strong>
+          <button class="btn-link" id="btnClearStoryboard">清除分镜，恢复共用描述</button>
+        </div>
+        <div id="storyboardRefs" class="muted">分镜内请用 &lt;Picture 1&gt;、&lt;Video 1&gt;、&lt;Audio 1&gt; 引用素材。选定的人物固定为 &lt;Picture 1&gt;，其余素材按描述中 @ 首次出现的顺序编号，无 @ 时按素材槽顺序编号。</div>
+        <div class="param-warn hidden" id="storyboardWarning" role="status">描述、时长或素材已变化。请重新分镜或清除分镜后提交。</div>
+        <div id="storyboardList" class="storyboard-list"></div>
+      </div>
+
       <!-- Video Params -->
       <div class="params-grid" id="videoParams">
-        <label class="param">
-          <span>时长 (<b id="secVal">10</b> 秒)</span>
-          <input type="range" id="secondsInput" min="4" max="15" step="1" value="10" />
-        </label>
+        <div class="param param-duration">
+          <div class="param-head">
+            <label for="secondsNumberInput">时长 (<b id="secVal">10</b> 秒)</label>
+            <input type="number" id="secondsNumberInput" class="param-num" min="4" max="150" step="1" value="10" aria-label="视频时长（秒）" />
+          </div>
+          <input type="range" id="secondsInput" min="4" max="150" step="1" value="10" />
+        </div>
         <label class="param">
           <span>画幅比例</span>
           <select id="aspectInput">
@@ -178,11 +263,30 @@
           <span>随机种子 (-1 随机)</span>
           <input type="number" id="seedInput" value="-1" />
         </label>
+        <div class="segment-option hidden" id="segmentOption">
+          <label class="segment-toggle">
+            <input type="checkbox" id="segmentedInput" aria-describedby="segmentHint" />
+            <strong>自动分段</strong>
+            <span id="segmentCount" class="badge"></span>
+          </label>
+          <div id="segmentHint" class="muted">
+            使用 Motion Context 逐段续写，每段单独消耗 GPU 算力，完成后在本地自动拼接。请保持控制台服务和 Colab 运行。
+            <span id="segmentRefHint">分段模式最多使用 8 张参考图。</span>
+            <span id="extendDurationHint" class="hidden">勾选延伸后，所选时长为新增时长，成片包含原片。</span>
+          </div>
+          <label id="reviewOption" class="segment-toggle hidden">
+            <input id="reviewInput" type="checkbox" />
+            <strong>逐段审核</strong> 每段完成后暂停，可预览、重拍或确认继续
+          </label>
+        </div>
+        <div class="param-warn hidden" id="secondsWarn">
+          ⚠ 单次生成超过 15 秒可能耗尽显存或出现画面漂移。可降低分辨率，或在增强引擎的纯文生视频、参考生视频模式下启用自动分段。
+        </div>
       </div>
 
       <!-- Image Params -->
       <div class="params-grid hidden" id="imageParams">
-        <label class="param">
+        <label class="param" id="imgSizeParam">
           <span>长边尺寸</span>
           <select id="imgSizeInput">
             <option value="1K">1K (1024)</option>
@@ -201,14 +305,46 @@
             <option value="1:1">1:1</option>
             <option value="4:3">4:3</option>
             <option value="3:4">3:4</option>
+            <option value="21:9">21:9</option>
           </select>
         </label>
         <label class="param">
           <span>随机种子 (-1 随机)</span>
           <input type="number" id="imgSeedInput" value="-1" />
         </label>
+        <label class="param hidden" id="sdStepsParam">
+          <span>采样步数（1–100）</span>
+          <input type="number" id="sdStepsInput" min="1" max="100" step="1" value="25" />
+        </label>
+        <label class="param hidden" id="sdCfgParam">
+          <span>提示词引导强度 CFG（0–30）</span>
+          <input type="number" id="sdCfgInput" min="0" max="30" step="any" value="7" />
+        </label>
+        <label class="param hidden" id="sdCountParam">
+          <span>候选图片数量</span>
+          <select id="sdCountInput" aria-describedby="sdCountHint">
+            <option value="1" selected>1 张</option>
+            <option value="2">2 张</option>
+            <option value="3">3 张</option>
+            <option value="4">4 张</option>
+          </select>
+        </label>
+        <label class="param hidden" id="sdDenoiseParam">
+          <span>降噪强度（0.01–1）</span>
+          <input type="number" id="sdDenoiseInput" min="0.01" max="1" step="0.01" value="0.7" />
+          <span>值越小，越接近原图</span>
+        </label>
+        <div class="param-warn hidden" id="sdCountHint">每张图单独排队并使用 GPU。固定种子会逐张加 1，随机种子每张不同。可在任务卡点击「对比本组」选人。</div>
+        <div class="param-warn hidden" id="sdBatchNotice" role="alert"></div>
       </div>
 
+      <details class="batch-video" id="videoBatch">
+        <summary>批量生成独立视频</summary>
+        <p class="muted">沿用当前素材、画幅、时长与引擎。每行一条视频描述，单独排队和计费。不会使用上方描述、最终提示词或 AI 改写。</p>
+        <textarea id="videoTakes" rows="4" placeholder="她面向镜头微笑&#10;她走进花店，拿起一束花"></textarea>
+        <button class="btn btn-secondary btn-sm" id="queueVideos">按行提交 2–8 条视频</button>
+        <div id="videoBatchStatus" role="status" class="muted"></div>
+      </details>
       <div class="submit-row">
         <button class="btn btn-primary btn-lg" id="btnGenerate">🚀 提交到 Colab GPU 生成</button>
       </div>
@@ -220,9 +356,53 @@
         <h2>任务与本地成品</h2>
         <span class="muted" id="jobsCount">0 条记录</span>
       </div>
+      <details id="runSummary"><summary id="usageLabel">运行用时</summary>
+        <label class="param">每小时参考单价（元，选填）<input id="hourRate" type="number" min="0" step="0.01" placeholder="按自己的算力单价填写" /></label>
+        <div class="muted" id="usageNotes"></div>
+      </details>
       <div class="job-list" id="jobList"></div>
     </section>
   </main>
+
+  <dialog id="profileDialog" class="studio-dialog" aria-labelledby="profileTitle">
+    <form id="profileForm">
+      <div class="modal-header">
+        <h3 id="profileTitle">人物档案</h3>
+        <button type="button" class="btn-icon" id="btnCloseProfile" aria-label="关闭人物档案">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="profile-preview">
+          <img id="profilePhoto" alt="当前人物" />
+          <label class="field">
+            <span>人物名称</span>
+            <input type="text" id="profileName" maxlength="40" placeholder="例如 小岚" required />
+            <span class="muted">名称仅在本地显示，可在素材库的「人物」中找到。</span>
+          </label>
+        </div>
+        <label class="field">
+          <span>外观要点（选填）</span>
+          <textarea id="profileDescription" maxlength="300" rows="3" placeholder="例如 齐耳黑发，浅棕色眼睛，银色圆框眼镜"></textarea>
+          <span class="muted">写一行需要保留的特征。作为人物参考时，每段视频都会带上这些要点。使用 AI 改写或分镜时，图和要点会发给配置的改写服务。</span>
+        </label>
+        <div class="profile-refs" id="profileRefs"></div>
+        <span class="muted">选填。选择这个人物时，附图和声音会随每段视频发送到 Colab。使用 AI 改写时会发送附图，声音仅传编号。</span>
+        <button type="button" class="btn btn-secondary btn-sm hidden" id="reuseRecipe">载入这张图的 SD 参数</button>
+        <div class="job-error hidden" id="profileError" role="alert"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn-link hidden" id="btnDeleteProfile">移除档案</button>
+        <button type="submit" class="btn btn-primary" id="btnSaveProfile">保存档案</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="batchDialog" class="studio-dialog" aria-labelledby="batchTitle">
+    <div class="modal-header">
+      <h3 id="batchTitle">对比候选图片</h3>
+      <button class="btn-icon" id="btnCloseBatch" aria-label="关闭候选图片对比">✕</button>
+    </div>
+    <div class="candidate-grid" id="batchCandidates"></div>
+  </dialog>
 
   <!-- Settings Modal -->
   <div class="modal-backdrop hidden" id="settingsModal">
@@ -233,6 +413,10 @@
       </div>
       <div class="modal-body">
         <div class="settings-section">
+          <h4>Colab 算力</h4>
+          <label class="segment-toggle"><input type="checkbox" id="autoFree" />切换模型且队列空闲时自动释放显存</label>
+          <p class="muted">在顶部输入第 ③ 步的访问口令，连接成功后只保存到本地密钥文件。换地址时请使用新地址的口令。</p>
+          <button class="btn-link" id="forgetToken">清除当前地址的口令</button>
           <h4>1. 外部 LLM 提示词改写（Gemini / OpenAI 兼容）</h4>
           <label class="field-inline">
             <span>默认改写服务</span>
@@ -316,6 +500,8 @@
         <button class="btn-icon" id="btnClosePromptModal">✕</button>
       </div>
       <div class="modal-body">
+        <p class="muted" id="promptJobId"></p>
+        <div class="job-model-details hidden" id="promptJobParams"></div>
         <pre class="prompt-pre" id="promptModalBody"></pre>
       </div>
       <div class="modal-footer">
@@ -325,7 +511,11 @@
     </div>
   </div>
 
-  <div class="toast-container" id="toasts"></div>
+  <div class="toast-container" id="toasts" role="status"></div>
+  <script src="/static/projects.js"></script>
+  <script src="/static/cast.js"></script>
+  <script src="/static/review.js"></script>
+  <script src="/static/post.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

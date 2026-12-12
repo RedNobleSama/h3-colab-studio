@@ -1,11 +1,12 @@
-"""ComfyUI workflow builders for MiniMax H3 (Enhanced SelfLift, Lite 6-step, Motion Context, P-H3-Image)."""
+"""ComfyUI workflows for MiniMax H3 video, P-H3-Image and Stable Diffusion."""
 from __future__ import annotations
 
 import json
 import random
 from typing import Any
 
-from .config import FPS, TEMPLATES_DIR
+from . import sd
+from .config import FPS, MAX_VIDEO_FRAMES, TEMPLATES_DIR
 
 TEMPLATE_ENHANCED = TEMPLATES_DIR / "wf_enhanced.json"
 
@@ -15,7 +16,7 @@ N_VAE, N_AVAE, N_CLIP, N_LEN, N_SECONDS = "36", "37", "38", "250", "259"
 N_DECODE, N_ADECODE = "253", "254"
 PREVIEW_ONLY = ("401", "329", "364", "51", "252")
 
-# Node IDs in P-H3-Image workflow
+# Image workflows share sampler/save IDs with the progress monitor and downloader.
 N_IMG_ENC, N_IMG_SAMPLER, N_IMG_SAVE = "ienc", "isamp", "isave"
 
 ASPECTS: dict[str, tuple[int, int]] = {
@@ -69,7 +70,7 @@ def _bypass(wf: dict[str, Any], node_id: str, port: str = "model") -> None:
     del wf[node_id]
 
 
-def _resolve_seed(seed: Any) -> int:
+def resolve_seed(seed: Any) -> int:
     if seed in (None, "", -1, "-1"):
         return random.randint(0, 2**48 - 1)
     return int(seed)
@@ -151,7 +152,7 @@ def build_enhanced_video_workflow(
     total_steps, low_steps = cfg["steps"]["fast" if fast else "normal"]
     wf[N_SCHED]["inputs"]["steps"] = int(total_steps)
     wf[N_SAMPLER]["inputs"]["transition_step"] = int(low_steps)
-    actual_seed = _resolve_seed(seed)
+    actual_seed = resolve_seed(seed)
     wf[N_SAMPLER]["inputs"]["seed"] = actual_seed
 
     images_out: list[Any] = [N_DECODE, 0]
@@ -169,6 +170,10 @@ def build_enhanced_video_workflow(
                 "context_length": str(ext["context_length"]),
                 "audio_context_length": int(ext["audio_context_length"]),
                 "context_frames": ["ec", 0],
+                # We pass decoded frames. Masked hold requires the previous latent.
+                "hold": "pinned",
+                "geiru_drop": False,
+                "sound_release": 12,
                 "audio_vae": [N_AVAE, 0],
                 "context_audio": ["ec", 1],
             },
@@ -222,7 +227,7 @@ def build_lite_video_workflow(
 ) -> tuple[dict[str, Any], int, int, int]:
     """Build pure-native 6-step MiniMax H3 workflow (only needs 37GB base models, zero custom nodes)."""
     width, height = size
-    actual_seed = _resolve_seed(seed)
+    actual_seed = resolve_seed(seed)
 
     wf: dict[str, Any] = {
         "1": {
@@ -252,7 +257,7 @@ def build_lite_video_workflow(
         "58": {
             "class_type": "ComfyMathExpression",
             "inputs": {
-                "expression": "max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17",
+                "expression": f"min({MAX_VIDEO_FRAMES}, max(5, round(a * 24)) + (5 - (max(5, round(a * 24)) % 17)) % 17)",
                 "values.a": ["56", 0],
             },
         },
@@ -369,7 +374,7 @@ def build_ph3_image_workflow(
         raise ValueError("P-H3-Image 编辑最多支持 8 张参考图（第 1 张为待编辑主图）。")
     p = cfg["ph3"]
     w, h = size
-    actual_seed = _resolve_seed(seed)
+    actual_seed = resolve_seed(seed)
 
     g: dict[str, Any] = {
         "iu": {"class_type": "UNETLoader", "inputs": {"unet_name": p["unet"], "weight_dtype": "default"}},
@@ -413,9 +418,69 @@ def build_ph3_image_workflow(
     return g, actual_seed
 
 
-def check_image_wiring(entry: dict[str, Any], remote_names: list[str]) -> str | None:
-    """Ensure ComfyUI actually wired every reference image into PH3ImageConditioning."""
+def build_sd_image_workflow(
+    prompt: str, size: tuple[int, int], params: dict[str, Any], *,
+    source_image: str | None = None, seed: int = -1,
+) -> tuple[dict[str, Any], int]:
+    """Use native ComfyUI nodes and a single checkpoint containing UNet, CLIP and VAE."""
+    width, height = size
+    actual_seed = resolve_seed(seed)
+    model, clip, vae = ["ckpt", 0], ["ckpt", 1], ["ckpt", 2]
+    graph = {
+        "ckpt": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": params["checkpoint"]}},
+    }
+    if params.get("lora_name"):
+        graph["sd_lora"] = {
+            "class_type": "LoraLoader",
+            "inputs": {"model": model, "clip": clip, "lora_name": params["lora_name"],
+                       "strength_model": params["lora_strength"], "strength_clip": params["lora_strength"]},
+        }
+        model, clip = ["sd_lora", 0], ["sd_lora", 1]
+    graph["pos"] = {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": clip}}
+    graph["neg"] = {"class_type": "CLIPTextEncode", "inputs": {"text": params["negative_prompt"], "clip": clip}}
+    if source_image:
+        graph["source"] = {"class_type": "LoadImage", "inputs": {"image": source_image}}
+        graph["scale"] = {
+            "class_type": "ImageScale",
+            "inputs": {"image": ["source", 0], "width": width, "height": height,
+                       "upscale_method": "lanczos", "crop": "center"},
+        }
+        graph["latent"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["scale", 0], "vae": vae}}
+    else:
+        graph["latent"] = {
+            "class_type": "EmptyLatentImage", "inputs": {"width": width, "height": height, "batch_size": 1},
+        }
+    graph[N_IMG_SAMPLER] = {
+        "class_type": "KSampler",
+        "inputs": {
+            "model": model, "seed": actual_seed, "steps": params["steps"], "cfg": params["cfg"],
+            "sampler_name": sd.SAMPLER, "scheduler": sd.SCHEDULER, "denoise": params["denoise"],
+            "positive": ["pos", 0], "negative": ["neg", 0], "latent_image": ["latent", 0],
+        },
+    }
+    graph["decode"] = {"class_type": "VAEDecode", "inputs": {"samples": [N_IMG_SAMPLER, 0], "vae": vae}}
+    graph[N_IMG_SAVE] = {
+        "class_type": "SaveImage", "inputs": {"images": ["decode", 0], "filename_prefix": "H3ColabStudio/sd"},
+    }
+    return graph, actual_seed
+
+
+def check_image_wiring(entry: dict[str, Any], remote_names: list[str], engine: str = "ph3") -> str | None:
+    """Reject an edit that ran without the requested reference image(s)."""
+    if not remote_names:
+        return None
     ran = (entry.get("prompt") or [None, None, {}])[2]
+    if engine in sd.SD_ENGINES:
+        # Follow the executed graph, not just a LoadImage that may be disconnected.
+        node = ran.get(N_IMG_SAMPLER, {})
+        for port, class_type in (("latent_image", "VAEEncode"), ("pixels", "ImageScale"), ("image", "LoadImage")):
+            link = node.get("inputs", {}).get(port)
+            node = ran.get(link[0], {}) if isinstance(link, list) and link else {}
+            if node.get("class_type") != class_type:
+                return f"SD 图生图未正确接入 {class_type}，请检查输入图和工作流。"
+        if node.get("inputs", {}).get("image") != remote_names[0]:
+            return "SD 图生图实际使用的图片与所选图片不一致。"
+        return None
     enc = ran.get(N_IMG_ENC, {})
     for i, rname in enumerate(remote_names, start=1):
         link = enc.get("inputs", {}).get(f"images.image_{i}")
@@ -450,5 +515,9 @@ def find_saved_image(entry: dict[str, Any]) -> dict[str, Any] | None:
 def execution_error(entry: dict[str, Any]) -> str:
     for name, msg in (entry.get("status") or {}).get("messages") or []:
         if name == "execution_error" and isinstance(msg, dict):
-            return f"{msg.get('node_type', 'ComfyUI')}: {str(msg.get('exception_message', '')).strip()}"
+            detail = str(msg.get("exception_message", "")).strip()
+            diagnostic = f"{msg.get('exception_type', '')} {detail}".lower()
+            if "out of memory" in diagnostic or "outofmemory" in diagnostic:
+                detail += " 显存不足。请等待队列空闲后释放显存，降低分辨率或缩短视频，也可切换至更大显存的 GPU。"
+            return f"{msg.get('node_type', 'ComfyUI')}: {detail}"
     return "ComfyUI 执行失败"

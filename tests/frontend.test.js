@@ -1,0 +1,1235 @@
+// Run offline with: node --test tests/frontend.test.js
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const source = fs.readFileSync(path.join(__dirname, "../h3_studio/static/app.js"), "utf8");
+
+// Minimal element doubles for the controller. No browser or network needed.
+class Element {
+  get value() { return this._value ?? ""; }
+  set value(value) { this._value = String(value); }
+  checked = false;
+  children = [];
+  dataset = {};
+  style = {};
+  classList = {
+    add(name) { this[name] = true; },
+    remove(name) { this[name] = false; },
+    toggle(name, value) { this[name] = !!value; },
+  };
+  focus() { this.focused = true; }
+  showModal() { this.open = true; }
+  close() { this.open = false; this.onclose?.(); }
+  addEventListener(event, handler) { this["on" + event] = handler; }
+  querySelector(selector) {
+    return this.children.find(child => child.tagName === selector) || (this[selector] ??= new Element());
+  }
+  get options() { return this.children; }
+  add(option) { this.appendChild(option); }
+  replaceChildren(...children) {
+    this.children = [];
+    this.append(...children);
+    this.value = this.children[0]?.value || "";
+  }
+  append(...children) {
+    for (const child of children) {
+      this.appendChild(typeof child === "string" ? Object.assign(new Element(), { textContent: child }) : child);
+    }
+  }
+  appendChild(child) { this.insertBefore(child, null); }
+  insertBefore(child, ref) {
+    child.remove();
+    this.children.splice(ref ? this.children.indexOf(ref) : this.children.length, 0, child);
+    child.parent = this;
+  }
+  remove() {
+    if (this.parent) this.parent.children.splice(this.parent.children.indexOf(this), 1);
+    this.parent = null;
+  }
+  set innerHTML(markup) { this.markup = markup; this.children = []; }
+}
+
+async function studio({workspace = false, assets = [], cache = new Map()} = {}) {
+  const elements = {};
+  const $ = (id) => elements[id] ??= new Element();
+  function createElement(tagName) {
+    const el = new Element();
+    el.tagName = tagName;
+    Object.defineProperty(el, "id", {
+      set(id) { this._id = id; elements[id] = this; },
+      get() { return this._id; },
+    });
+    return el;
+  }
+  $("secondsInput").value = "10";
+  $("engineInput").value = "enhanced";
+  $("imgEngineInput").value = "ph3";
+  $("imgAspectInput").value = "auto";
+  $("imgSizeInput").value = "1.3K";
+  $("sdStepsInput").value = "25";
+  $("sdCfgInput").value = "7";
+  $("sdDenoiseInput").value = "0.7";
+  $("sdLoraWeight").value = "1";
+  const calls = [];
+  const responses = { "/api/config": { config: { colab_url: "" } } };
+  const ctx = vm.createContext({
+    document: { getElementById: $, querySelectorAll: () => [], createElement },
+    setInterval() {}, setTimeout() {}, confirm: () => false,
+    async fetch(url, { method = "GET", body }) {
+      const call = { url, method, body: body && JSON.parse(body) };
+      calls.push(call);
+      const reply = await (typeof responses[url] === "function" ? responses[url](call) : responses[url]) || {};
+      return { ok: true, json: async () => reply };
+    },
+  });
+  if (workspace) {
+    responses["/api/assets"] = { assets };
+    responses["/api/projects"] = { projects: [] };
+    ctx.window = new Element();
+    ctx.sessionStorage = {
+      getItem: key => cache.get(key) ?? null,
+      setItem: (key, value) => cache.set(key, value),
+    };
+    ctx.Option = class extends Element {
+      constructor(label, value) { super(); this.textContent = label; this.value = value; }
+    };
+    for (const file of ["projects.js", "cast.js"]) {
+      vm.runInContext(fs.readFileSync(path.join(__dirname, "../h3_studio/static", file), "utf8"), ctx);
+    }
+  }
+  vm.runInContext(source, ctx);
+  await new Promise(setImmediate);
+  calls.length = 0;
+  const state = vm.runInContext("state", ctx);
+  const setUrl = (url) => { $("colabUrlInput").value = url; $("colabUrlInput").oninput(); };
+  return { ctx, $, calls, responses, state, setUrl, cache };
+}
+
+test("每次提交和释放显存都使用当前地址，失败的连接检测不覆盖缓存", async () => {
+  const { ctx, $, calls, responses, state, setUrl } = await studio();
+  setUrl("https://a.invalid");
+  responses["/api/colab/check"] = { url: "https://a.invalid", gpu: "A" };
+  await ctx.checkColab();
+  setUrl("https://b.invalid");
+  assert.equal(state.colabInfo, null);
+  responses["/api/colab/check"] = { ok: false, error: "offline" };
+  await ctx.checkColab();
+  assert.equal(state.config.colab_url, "https://a.invalid");
+  setUrl("https://a.invalid");
+  responses["/api/generate/video"] = responses["/api/generate/image"] = { job: { task: "demo" } };
+  $("secondsNumberInput").value = "150";
+  await ctx.doGenerate();
+  state.mode = "image";
+  setUrl("https://c.invalid");
+  await ctx.doGenerate();
+  await $("btnFreeMem").onclick();
+  const mutations = calls.filter((c) => c.method === "POST").slice(2);
+  assert.deepEqual(mutations.map((c) => [c.url, c.body.colab_url]), [
+    ["/api/generate/video", "https://a.invalid"],
+    ["/api/generate/image", "https://c.invalid"],
+    ["/api/colab/free", "https://c.invalid"],
+  ]);
+  assert.equal(mutations[0].body.seconds, 150);
+});
+
+test("旧地址的迟到响应不会点亮新地址的连接状态", async () => {
+  const { ctx, state, responses, setUrl } = await studio();
+  setUrl("https://a.invalid");
+  let finish;
+  responses["/api/colab/check"] = new Promise((resolve) => { finish = resolve; });
+  const old = ctx.checkColab();
+  setUrl("https://b.invalid");
+  responses["/api/colab/check"] = { url: "https://b.invalid", gpu: "B" };
+  await ctx.checkColab();
+  finish({ url: "https://a.invalid", gpu: "A" });
+  await old;
+  assert.equal(state.colabInfo.gpu, "B");
+  assert.equal(state.config.colab_url, "https://b.invalid");
+});
+
+test("改写过期时可以取消提交，保留手动输入", async () => {
+  const { ctx, $, calls, responses, setUrl } = await studio();
+  setUrl("https://a.invalid");
+  responses["/api/rewrite"] = { prompt: "old" };
+  await ctx.doRewrite();
+  $("promptInput").value = "new";
+  await ctx.doGenerate();
+  assert.equal(calls.length, 1);
+  $("finalPromptInput").value = "edited";
+  $("finalPromptInput").oninput();
+  responses["/api/generate/video"] = { job: {} };
+  await ctx.doGenerate();
+  assert.equal(calls[1].body.final_prompt, "edited");
+});
+
+test("轮询不重叠，更新其他任务时保留已有视频，删除需确认", async () => {
+  const { ctx, $, calls, responses } = await studio();
+  const done = { id: "done", status: "done", local_file: "out.mp4", clip_file: "clip.mp4" };
+  let finish;
+  responses["/api/jobs"] = new Promise((resolve) => { finish = resolve; });
+  const first = ctx.loadJobs();
+  await ctx.loadJobs(true);
+  assert.equal(calls.length, 1);
+  finish({ jobs: [done] });
+  await first;
+  const list = $("jobList").children;
+  const video = list[0];
+  const active = { id: "live", status: "running", progress: { percent: 50 } };
+  responses["/api/jobs"] = { jobs: [active, done] };
+  await ctx.loadJobs();
+  assert.equal(list[1], video);
+  active.progress.percent++;
+  await ctx.loadJobs();
+  assert.equal(list[1], video);
+  const actions = video.querySelector(".job-actions").children;
+  let message;
+  ctx.confirm = (text) => { message = text; return false; };
+  await actions.find((a) => a.textContent === "删除").onclick();
+  assert.match(message, /out\.mp4\nclip\.mp4/);
+  assert.ok(calls.every((c) => c.method === "GET"));
+});
+
+test("失联和取消失败有明确提示，移除记录与重试不会重新生成", async () => {
+  const { ctx, $, calls, responses } = await studio();
+  const job = { id: "job", status: "running", sync_error: "timeout" };
+  responses["/api/jobs"] = { jobs: [job] };
+  const card = () => $("jobList").children[0];
+  const action = (name) => card().querySelector(".job-actions").children.find((a) => a.textContent === name);
+  await ctx.loadJobs();
+  assert.match(card().markup, /timeout/);
+  responses["/api/jobs/job/cancel"] = { ok: false, error: "无法取消" };
+  await action("中止任务").onclick();
+  assert.equal($("toasts").children.at(-1).textContent, "无法取消");
+  assert.equal(action("中止任务").disabled, false);
+  job.cancel_requested = true;
+  await ctx.loadJobs();
+  assert.ok(action("等待中止确认").disabled);
+  ctx.confirm = () => true;
+  await action("仅移除本地记录").onclick();
+  assert.ok(calls.some((c) => c.method === "DELETE" && c.url === "/api/jobs/job?forget=1"));
+  responses["/api/jobs"] = { jobs: [{ id: "retry", status: "error", remote_output: { filename: "test.mp4" } }] };
+  await ctx.loadJobs();
+  await action("重试下载").onclick();
+  assert.ok(calls.some((c) => c.method === "POST" && c.url === "/api/jobs/retry/retry"));
+  assert.ok(!calls.some((c) => c.url.includes("/api/generate/")));
+});
+
+test("删除素材时确认，后端拒绝删除时保留引用", async () => {
+  const { ctx, $, calls, responses, state } = await studio();
+  state.assets = [{ id: "v", name: "source.mp4", kind: "video" }];
+  state.tray = [{ id: "v", extend: true }];
+  ctx.renderAssets();
+  const button = $("assetList").children[0].querySelector(".asset-del");
+  await button.onclick({ stopPropagation() {} });
+  assert.equal(calls.length, 0);
+  ctx.confirm = () => true;
+  responses["/api/assets/v"] = { ok: false, error: "素材正在使用" };
+  await button.onclick({ stopPropagation() {} });
+  assert.equal(calls[0].method, "DELETE");
+  assert.equal(state.tray[0].id, "v");
+  assert.equal($("toasts").children.at(-1).textContent, "素材正在使用");
+});
+
+test("拼接失败后可以直接下载独立续片，拼接成功后两份文件均可下载", async () => {
+  const { ctx, $, responses } = await studio();
+  const job = { id: "ext", status: "error", extend: {}, clip_file: "test_clip.mp4", remote_output: {} };
+  responses["/api/jobs"] = { jobs: [job] };
+  const links = () => $("jobList").children[0].querySelector(".job-actions").children
+    .filter((a) => a.download).map((a) => a.href);
+  await ctx.loadJobs();
+  assert.deepEqual(links(), ["/media/outputs/test_clip.mp4"]);
+  Object.assign(job, { status: "done", local_file: "test_full.mp4" });
+  await ctx.loadJobs();
+  assert.deepEqual(links(), ["/media/outputs/test_full.mp4", "/media/outputs/test_clip.mp4"]);
+});
+
+test("能力标签显示缺失依赖，图片请求不夹带隐藏的音视频引用", async () => {
+  const { ctx, $, state } = await studio();
+  ctx.renderColabStatus({ capabilities: { enhanced: false, missing: { enhanced: ["SelfLiftH3Sampler"] } } });
+  assert.match($("capBadges").children[1].title, /SelfLiftH3Sampler/);
+  state.mode = "image";
+  state.assets = [{ id: "v", kind: "video" }, { id: "p", kind: "image" }];
+  state.tray = [{ id: "v" }, { id: "p" }];
+  assert.deepEqual(ctx.collectRequestPayload().tray.map((t) => t.id), ["p"]);
+});
+
+function enableSegments(ctx, $, seconds) {
+  ctx.syncSecondsUI(seconds);
+  $("segmentedInput").checked = true;
+  $("segmentedInput").onchange();
+}
+
+test("长视频默认单次提交，增强模式可分段并随引擎、时长和模式回退", async () => {
+  const { ctx, $, calls, responses, setUrl } = await studio();
+  setUrl("https://worker.invalid");
+  ctx.syncSecondsUI(150);
+  assert.equal(ctx.collectRequestPayload().segmented, undefined);
+  assert.equal($("segmentOption").classList.hidden, false);
+  enableSegments(ctx, $, 150);
+  assert.match($("segmentCount").textContent, /11 段/);
+  $("finalPromptInput").value = "shared";
+  responses["/api/generate/video"] = { job: {} };
+  await ctx.doGenerate();
+  assert.equal(calls[0].url, "/api/generate/video");
+  assert.equal(calls[0].body.segmented, true);
+  assert.equal(calls[0].body.segment_prompts, undefined);
+  assert.equal(calls[0].body.final_prompt, "shared");
+  $("engineInput").value = "lite";
+  $("engineInput").onchange();
+  assert.equal($("segmentedInput").checked, false);
+  $("engineInput").value = "enhanced";
+  enableSegments(ctx, $, 28);
+  assert.match($("segmentCount").textContent, /2 段/);
+  ctx.syncSecondsUI(15);
+  assert.equal($("segmentedInput").checked, false);
+  enableSegments(ctx, $, 16);
+  ctx.setMode("frames");
+  assert.equal($("segmentOption").classList.hidden, true);
+  assert.equal(ctx.collectRequestPayload().segmented, undefined);
+});
+
+test("分镜可逐段编辑，旧改写不混入，描述变化或空分镜时阻止提交", async () => {
+  const { ctx, $, calls, responses, setUrl } = await studio();
+  setUrl("https://worker.invalid");
+  ctx.setMode("text");
+  $("promptInput").value = "sunrise";
+  responses["/api/rewrite"] = { prompt: "short scene" };
+  await ctx.doRewrite();
+  enableSegments(ctx, $, 16);
+  assert.match($("btnRewrite").textContent, /AI 分镜/);
+  responses["/api/rewrite"] = {
+    segments: [{ prompt: "one", seconds: 8 }, { prompt: "two", seconds: 8 }],
+  };
+  await ctx.doRewrite();
+  assert.equal(calls[1].body.segmented, true);
+  assert.equal(calls[1].body.final_prompt, "");
+  const input = $("storyboardList").children[1].children[0];
+  input.value = " ";
+  input.oninput();
+  await ctx.doGenerate();
+  assert.equal(calls.length, 2);
+  input.value = "edited";
+  input.oninput();
+  $("promptInput").value = "new scene";
+  $("promptInput").oninput();
+  assert.equal($("storyboardWarning").classList.hidden, false);
+  await ctx.doGenerate();
+  assert.equal(calls.length, 2);
+  $("promptInput").value = "sunrise";
+  responses["/api/generate/video"] = { job: {} };
+  await ctx.doGenerate();
+  assert.deepEqual(calls[2].body.segment_prompts, ["one", "edited"]);
+  assert.equal(calls[2].body.final_prompt, "");
+  $("btnClearStoryboard").onclick();
+  await ctx.doGenerate();
+  assert.equal(calls[4].body.segment_prompts, undefined);
+  assert.equal(calls[4].body.final_prompt, "");
+  assert.equal(calls[4].body.prompt, "sunrise");
+});
+
+test("延伸分段保留原片，分镜请求途中修改时长不会套用旧结果", async () => {
+  const { ctx, $, state, calls, responses, setUrl } = await studio();
+  setUrl("https://worker.invalid");
+  state.tray = [{ id: "video", extend: true }];
+  ctx.renderTray();
+  enableSegments(ctx, $, 20);
+  assert.equal($("extendDurationHint").classList.hidden, false);
+  let finish;
+  responses["/api/rewrite"] = new Promise((resolve) => { finish = resolve; });
+  const pending = ctx.doRewrite();
+  await ctx.doGenerate();
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].body.tray, state.tray);
+  ctx.syncSecondsUI(24);
+  finish({ segments: [{ prompt: "a", seconds: 10 }, { prompt: "b", seconds: 10 }] });
+  await pending;
+  assert.equal(state.storyboard, null);
+  assert.match($("rewriteStatus").textContent, /已变化/);
+});
+
+test("分段任务按阶段启用中止、续跑和本地重试，并显示已完成分段", async () => {
+  const { ctx, $, calls, responses } = await studio();
+  const job = {
+    id: "multi", status: "preparing", segment_index: 1, colab_url: "https://a.invalid",
+    segments: [{ prompt: "first", seconds: 9, file: "first clip.mp4" }, { prompt: "second", seconds: 9 }],
+  };
+  responses["/api/jobs"] = { jobs: [job] };
+  const card = () => $("jobList").children[0];
+  const actions = () => card().querySelector(".job-actions").children;
+  const action = (label) => actions().find((a) => a.textContent === label);
+  const address = () => actions().find((a) => a.className === "retry-url");
+  const retries = () => calls.filter((c) => c.url === "/api/jobs/multi/retry");
+  await ctx.loadJobs();
+  assert.ok(action("中止任务"));
+  assert.equal(action("删除"), undefined);
+  assert.match(card().markup, /first%20clip.mp4/);
+  action("查看分镜").onclick();
+  assert.match($("promptModalBody").textContent, /第 2 段.*\nsecond/);
+  job.status = "submitting";
+  await ctx.loadJobs();
+  assert.equal(action("中止任务"), undefined);
+  assert.equal(action("删除"), undefined);
+  Object.assign(job, { status: "cancelled", retry_stage: "generate", submission_uncertain: true });
+  await ctx.loadJobs();
+  let message;
+  ctx.confirm = (msg) => { message = msg; return false; };
+  await action("删除").onclick();
+  assert.match(message, /所有已下载的分段/);
+  await action("继续生成").onclick();
+  assert.match(message, /重复生成/);
+  assert.equal(retries().length, 0);
+  ctx.confirm = () => true;
+  await action("继续生成").onclick();
+  assert.deepEqual(retries()[0].body, {});
+  address().value = "https://b.invalid";
+  await action("继续生成").onclick();
+  assert.deepEqual(retries()[1].body, { colab_url: "https://b.invalid" });
+  Object.assign(job, { status: "error", retry_stage: "join" });
+  await ctx.loadJobs();
+  assert.equal(address(), undefined);
+  await action("重试拼接").onclick();
+  assert.deepEqual(retries()[2].body, {});
+  Object.assign(job, { status: "running", sync_error: "offline" });
+  await ctx.loadJobs();
+  address().value = "a.invalid/";
+  await action("换地址继续生成").onclick();
+  assert.equal(retries().length, 3);
+  address().value = "https://c.invalid";
+  ctx.confirm = (msg) => { message = msg; return true; };
+  await action("换地址继续生成").onclick();
+  assert.match(message, /可能仍在运行/);
+  assert.deepEqual(retries()[3].body, { colab_url: "https://c.invalid" });
+});
+
+test("手动分镜可只填分段，保持帧数精度且不调用外部模型", async () => {
+  const { ctx, $, calls, responses, state, setUrl } = await studio();
+  setUrl("https://worker.invalid");
+  ctx.setMode("text");
+  assert.equal($("btnManualStoryboard").classList.hidden, true);
+  enableSegments(ctx, $, 150);
+  assert.equal($("btnManualStoryboard").classList.hidden, false);
+  $("btnManualStoryboard").onclick();
+  assert.deepEqual(Array.from(state.storyboard.segments, (s) => s.seconds * 24),
+    [328, 328, 328, 327, 327, 327, 327, 327, 327, 327, 327]);
+  const prompts = $("storyboardList").children.map((label, i) => {
+    const input = label.children[0];
+    input.value = "shot " + i;
+    input.oninput();
+    return input.value;
+  });
+  $("btnManualStoryboard").onclick(); // Reject replacing the edited storyboard.
+  await ctx.doRewrite();
+  responses["/api/generate/video"] = { job: {} };
+  await ctx.doGenerate();
+  assert.equal(calls[0].url, "/api/generate/video");
+  assert.deepEqual(calls[0].body.segment_prompts, prompts);
+  assert.equal(calls[0].body.prompt, "");
+  assert.equal(calls.some((c) => c.url === "/api/rewrite"), false);
+});
+
+test("手动分镜按原描述的首次引用顺序编号，并保留原始素材标签", async () => {
+  const { ctx, $, calls, responses, state, setUrl } = await studio();
+  setUrl("https://worker.invalid");
+  enableSegments(ctx, $, 16);
+  state.tray = ["a", "b", "v", "s"].map((id) => ({ id }));
+  const original = "@图片2 @音频1 @图片1 @Image2 @视频1";
+  $("promptInput").value = original;
+  $("btnManualStoryboard").onclick();
+  assert.equal(state.storyboard.segments[0].prompt, "<Picture 1> <Audio 1> <Picture 2> <Picture 1> <Video 1>");
+  $("btnClearStoryboard").onclick();
+  $("finalPromptInput").value = "Make @图片1 wave";
+  $("btnManualStoryboard").onclick();
+  assert.equal(state.storyboard.segments[0].prompt, "Make <Picture 2> wave");
+  const input = $("storyboardList").children[1].children[0];
+  input.value = "@图片2";
+  input.oninput();
+  await ctx.doGenerate();
+  assert.equal(calls.length, 0);
+  input.value = "Follow <Picture 1>";
+  input.oninput();
+  responses["/api/generate/video"] = { job: {} };
+  await ctx.doGenerate();
+  assert.equal(calls[0].body.prompt, original);
+  assert.deepEqual(calls[0].body.segment_prompts, ["Make <Picture 2> wave", "Follow <Picture 1>"]);
+});
+
+test("中间段可在原地址重试下载并继续，也可确认换地址重新生成本段", async () => {
+  const { ctx, $, calls, responses } = await studio();
+  const job = {
+    id: "multi", status: "error", retry_stage: "download", colab_url: "https://old.invalid",
+    segments: [{}, {}, {}], segment_index: 1,
+  };
+  responses["/api/jobs"] = { jobs: [job] };
+  await ctx.loadJobs();
+  const actions = $("jobList").children[0].querySelector(".job-actions").children;
+  const retry = actions.find((a) => a.textContent === "重试下载");
+  const regenerate = actions.find((a) => a.textContent === "换地址重新生成本段");
+  const input = actions.find((a) => a.className === "retry-url");
+  const retries = () => calls.filter((c) => c.url === "/api/jobs/multi/retry");
+  let message;
+  ctx.confirm = (text) => { message = text; return false; };
+  await retry.onclick();
+  assert.match(message, /自动生成后续 1 段/);
+  input.value = "https://old.invalid";
+  await regenerate.onclick();
+  assert.ok(input.focused);
+  input.value = "https://new.invalid";
+  await regenerate.onclick();
+  assert.match(message, /重新生成当前段/);
+  assert.equal(retries().length, 0);
+  ctx.confirm = () => true;
+  await retry.onclick();
+  assert.deepEqual(retries()[0].body, {});
+  await regenerate.onclick();
+  assert.deepEqual(retries()[1].body, { colab_url: "https://new.invalid" });
+});
+
+test("算力端检测发现续写节点不兼容时不启动第一段", async () => {
+  const { ctx, $, calls, state, setUrl } = await studio();
+  setUrl("https://worker.invalid");
+  enableSegments(ctx, $, 16);
+  $("promptInput").value = "海上日出";
+  state.colabInfo = { capabilities: { motion_context: false, missing: { motion_context: ["MiniMaxH3MotionContextTrim"] } } };
+  await ctx.doGenerate();
+  assert.equal(calls.length, 0);
+  assert.match($("toasts").children.at(-1).textContent, /MiniMaxH3MotionContextTrim/);
+  setUrl("https://new-worker.invalid");
+  assert.equal(state.colabInfo, null);
+});
+
+function chooseImageEngine($, engine) {
+  $("imgEngineInput").value = engine;
+  $("imgEngineInput").onchange();
+}
+
+test("P-H3 保持默认。SDXL 与 SD 1.5 不依赖连接检测，三种改写草稿独立", async () => {
+  const { ctx, $, calls, responses, setUrl } = await studio();
+  ctx.setMode("image");
+  setUrl("https://worker.invalid");
+  $("promptInput").value = "雨夜";
+  responses["/api/rewrite"] = { prompt: "P-H3 image" };
+  await ctx.doRewrite();
+  assert.equal(calls[0].body.engine, "ph3");
+  assert.equal(calls[0].body.image_size, "1.3K");
+  chooseImageEngine($, "sdxl");
+  assert.equal($("finalPromptInput").value, "");
+  assert.equal($("imgSizeParam").classList.hidden, true);
+  assert.equal($("sdDenoiseParam").classList.hidden, true);
+  assert.equal($("sdNegativeField").classList.hidden, false);
+  responses["/api/rewrite"] = { prompt: "cinematic rainy night" };
+  await ctx.doRewrite();
+  assert.equal(calls[1].body.engine, "sdxl");
+  $("sdNegativeInput").value = "watermark";
+  responses["/api/generate/image"] = { job: { engine: "sdxl" } };
+  await ctx.doGenerate();
+  assert.deepEqual(calls[2].body, {
+    mode: "image", engine: "sdxl", checkpoint: "sd_xl_base_1.0.safetensors",
+    prompt: "雨夜", final_prompt: "cinematic rainy night", negative_prompt: "watermark",
+    aspect: "auto", steps: 25, cfg: 7, seed: -1, tray: [], colab_url: "https://worker.invalid",
+  });
+  chooseImageEngine($, "sd15");
+  assert.equal($("finalPromptInput").value, "");
+  assert.equal(ctx.collectRequestPayload().checkpoint, "v1-5-pruned-emaonly.safetensors");
+  chooseImageEngine($, "ph3");
+  assert.equal($("finalPromptInput").value, "P-H3 image");
+  assert.equal(ctx.collectRequestPayload().negative_prompt, undefined);
+  chooseImageEngine($, "sdxl");
+  assert.equal($("finalPromptInput").value, "cinematic rainy night");
+});
+
+test("SD 单图模式保留已有引用，多图时阻止生成与改写，校验步数、CFG 和降噪强度", async () => {
+  const { ctx, $, state, calls, responses, setUrl } = await studio();
+  setUrl("https://worker.invalid");
+  state.assets = [{ id: "a", kind: "image" }, { id: "b", kind: "image" }];
+  state.tray = [{ id: "a" }, { id: "b" }];
+  ctx.setMode("image");
+  chooseImageEngine($, "sd15");
+  assert.equal($("sdTrayWarning").classList.hidden, false);
+  await ctx.doGenerate();
+  await ctx.doRewrite();
+  assert.equal(calls.length, 0);
+  assert.equal(state.tray.length, 2);
+  state.tray.pop();
+  ctx.renderTray();
+  assert.equal($("sdDenoiseParam").classList.hidden, false);
+  ctx.onAssetClick(state.assets[1]);
+  assert.equal(state.tray.length, 1);
+  for (const [id, val] of [["sdDenoiseInput", "0"], ["sdStepsInput", "101"], ["sdCfgInput", ""]]) {
+    const old = $(id).value;
+    $(id).value = val;
+    await ctx.doGenerate();
+    $(id).value = old;
+  }
+  assert.equal(calls.length, 0);
+  $("sdCfgInput").value = "0";
+  $("sdStepsInput").value = "100";
+  $("imgSeedInput").value = "0";
+  $("promptInput").value = "rain";
+  responses["/api/generate/image"] = { job: {} };
+  await ctx.doGenerate();
+  assert.deepEqual(calls[0].body.tray, [{ id: "a" }]);
+  assert.equal(calls[0].body.denoise, 0.7);
+  assert.equal(calls[0].body.cfg, 0);
+  assert.equal(calls[0].body.seed, 0);
+  assert.equal(calls[0].body.steps, 100);
+});
+
+test("检测可选择子目录自定义模型，过滤异系列默认文件，换地址后清除旧列表", async () => {
+  const { ctx, $, calls, responses, setUrl } = await studio();
+  setUrl("https://worker.invalid");
+  ctx.setMode("image");
+  chooseImageEngine($, "sdxl");
+  const file = "My Models/XL <custom>.safetensors";
+  responses["/api/colab/check"] = {
+    capabilities: { sd_image: true, sdxl: false, sd15: true, sd_checkpoints: [file, "v1-5-pruned-emaonly.safetensors"] },
+  };
+  await ctx.checkColab();
+  const select = $("sdCheckpointInput");
+  assert.equal(select.children.length, 2);
+  assert.equal(select.children[1].textContent, file);
+  await ctx.doGenerate();
+  assert.equal(calls.length, 1);
+  select.value = file;
+  $("promptInput").value = "test";
+  responses["/api/generate/image"] = { job: {} };
+  await ctx.doGenerate();
+  assert.equal(calls[1].body.checkpoint, file);
+  setUrl("https://other.invalid");
+  assert.equal(select.children.length, 1);
+  assert.equal(ctx.collectRequestPayload().checkpoint, "sd_xl_base_1.0.safetensors");
+});
+
+test("SD 成品展示参数，设为视频首帧先确认替换，保留原尾帧", async () => {
+  const { ctx, $, state, calls, responses } = await studio();
+  ctx.setMode("image");
+  chooseImageEngine($, "sd15");
+  state.firstId = "original";
+  state.lastId = "last";
+  state.assets = [{ id: "original", kind: "image" }, { id: "last", kind: "image" }];
+  const job = {
+    id: "img", status: "done", mode: "image", engine: "sd15", task: "I2I", local_file: "img.png",
+    width: 512, height: 512, seed: 1234, checkpoint: "SD15/<custom>.safetensors", cfg: 7,
+    steps: 25, denoise: 0.42, negative_prompt: "watermark", final_prompt: "night street",
+  };
+  responses["/api/jobs"] = { jobs: [job] };
+  responses["/api/jobs/img/to-library"] = { asset: { id: "new", kind: "image", name: "frame.png" } };
+  await ctx.loadJobs();
+  const card = $("jobList").children[0];
+  assert.match(card.markup, /SD 1.5/);
+  assert.match(card.markup, /&lt;custom&gt;/);
+  const action = (label) => card.querySelector(".job-actions").children.find((a) => a.textContent === label);
+  action("提示词与参数").onclick();
+  assert.match($("promptJobParams").textContent, /CFG 7.*降噪 0.42/);
+  assert.match($("promptJobParams").textContent, /watermark/);
+  assert.equal($("promptModalBody").textContent, "night street");
+  await action("用作视频首帧").onclick();
+  assert.equal(state.firstId, "original");
+  assert.equal(calls.length, 1);
+  ctx.confirm = () => true;
+  await action("用作视频首帧").onclick();
+  assert.equal(state.mode, "frames");
+  assert.equal(state.firstId, "new");
+  assert.equal(state.lastId, "last");
+  assert.equal($("aspectInput").value, "auto");
+  assert.equal(state.assets.length, 3);
+  assert.equal(calls[1].url, "/api/jobs/img/to-library");
+  assert.equal(calls.length, 2);
+});
+
+test("一键设置视频首帧时保留用户手动选择的画幅", async () => {
+  const { ctx, $, responses } = await studio();
+  $("aspectInput").value = "4:3";
+  $("aspectInput").onchange();
+  ctx.setMode("image");
+  responses["/api/jobs/sd/to-library"] = { asset: { id: "source", kind: "image", name: "sdxl.png" } };
+  await ctx.addOutput({ id: "sd" }, new Element(), true);
+  assert.equal(ctx.collectRequestPayload().first_id, "source");
+  assert.equal(ctx.collectRequestPayload().aspect, "4:3");
+});
+
+test("SD 人物成品进入参考生视频，不沿用生图底图、描述、改写或已有首尾帧", async () => {
+  const { ctx, $, calls, responses, state, setUrl } = await studio();
+  setUrl("https://gpu.invalid");
+  state.firstId = "first";
+  state.lastId = "last";
+  ctx.setMode("image");
+  chooseImageEngine($, "sdxl");
+  state.assets = [{ id: "base", kind: "image" }];
+  ctx.onAssetClick(state.assets[0]);
+  $("promptInput").value = "人物肖像";
+  $("finalPromptInput").value = "portrait";
+  const job = { id: "sd", status: "done", mode: "image", engine: "sdxl", task: "I2I", local_file: "p.png" };
+  const asset = { id: "hero", kind: "image", name: "portrait", thumb: "p.jpg" };
+  responses["/api/jobs"] = { jobs: [job] };
+  responses["/api/jobs/sd/to-library"] = { asset };
+  await ctx.loadJobs();
+  const actions = $("jobList").children[0].querySelector(".job-actions").children;
+  await actions.find((button) => button.textContent === "用作人物参考").onclick();
+  assert.deepEqual(calls[1].body, { character: true });
+  assert.equal(calls.length, 2);
+  assert.equal(state.mode, "ref");
+  assert.equal(state.characterId, "hero");
+  assert.equal($("characterThumb").src, "/media/thumbs/p.jpg");
+  assert.equal($("characterReference").classList.hidden, false);
+  assert.equal($("promptInput").value, "");
+  assert.equal($("finalPromptInput").value, "");
+  ctx.onAssetClick(asset);
+  $("promptInput").value = "走进花房";
+  responses["/api/generate/video"] = { job: { task: "Ref2VA" } };
+  await ctx.doGenerate();
+  const video = calls[2];
+  assert.equal(video.url, "/api/generate/video");
+  assert.equal(video.body.colab_url, "https://gpu.invalid");
+  assert.equal(video.body.character_id, "hero");
+  assert.deepEqual(video.body.tray, [{ id: "hero" }]);
+  assert.equal(video.body.first_id, null);
+  assert.equal(video.body.last_id, null);
+  assert.equal(video.body.prompt, "走进花房");
+  ctx.setMode("frames");
+  assert.equal(ctx.collectRequestPayload().character_id, undefined);
+  assert.equal(ctx.collectRequestPayload().first_id, "first");
+  assert.equal(ctx.collectRequestPayload().last_id, "last");
+  ctx.setMode("image");
+  assert.equal($("characterReference").classList.hidden, true);
+  const image = ctx.collectRequestPayload();
+  assert.equal(image.prompt, "人物肖像");
+  assert.equal(image.final_prompt, "portrait");
+  assert.equal(image.character_id, undefined);
+  assert.equal(image.tray[0].id, "base");
+  $("btnClearTray").onclick();
+  ctx.setMode("ref");
+  assert.equal(ctx.collectRequestPayload().character_id, "hero");
+  assert.equal($("promptInput").value, "走进花房");
+});
+
+test("素材库可设为人物，其他图从 2 开始，替换人物时分镜过期，移除不丢失描述", async () => {
+  const { ctx, $, calls, state, setUrl } = await studio();
+  setUrl("https://gpu.invalid");
+  state.assets = ["hero", "cafe", "friend"].map((id) => ({ id, kind: "image", thumb: id + ".jpg" }));
+  ctx.renderAssets();
+  const select = (i) => $("assetList").children[i].children[0].onclick({ stopPropagation() {} });
+  ctx.onAssetClick(state.assets[0]);
+  select(0);
+  ctx.onAssetClick(state.assets[1]);
+  assert.equal($("trayItems").children.length, 1);
+  assert.match($("trayItems").children[0].markup, /@图片2/);
+  $("promptInput").value = "走进 @图片2";
+  enableSegments(ctx, $, 20);
+  $("btnManualStoryboard").onclick();
+  assert.equal(state.storyboard.segments[0].prompt, "走进 <Picture 2>");
+  assert.equal(ctx.manualPrompt("@图片2", "@图片1 微笑"), "<Picture 1> 微笑");
+  assert.equal($("storyboardWarning").classList.hidden, true);
+  select(2);
+  assert.equal(state.characterId, "hero"); // cancelled
+  ctx.confirm = () => true;
+  select(2);
+  assert.equal(state.characterId, "friend");
+  assert.equal($("storyboardWarning").classList.hidden, false);
+  await ctx.doGenerate();
+  assert.equal(calls.length, 0);
+  $("btnRemoveCharacter").onclick();
+  assert.equal(ctx.collectRequestPayload().character_id, undefined);
+  assert.equal($("promptInput").value, "走进 @图片1"); // Same scene, moved from slot 2 to slot 1.
+  assert.equal($("characterReference").classList.hidden, true);
+  assert.match($("trayItems").children[0].markup, /@图片1/);
+  select(0);
+  $("btnClearTray").onclick();
+  assert.equal(state.characterId, null);
+  assert.equal(state.tray.length, 0);
+});
+
+test("人物入库期间继续编辑时保留当前草稿，切换人物后旧改写不覆盖输入", async () => {
+  const { ctx, $, responses, state } = await studio();
+  ctx.setMode("image");
+  let complete;
+  responses["/api/jobs/late/to-library"] = new Promise((resolve) => { complete = resolve; });
+  const pending = ctx.useCharacterOutput({ id: "late" }, new Element());
+  $("promptInput").value = "新描述";
+  complete({ asset: { id: "hero", kind: "image" } });
+  await pending;
+  assert.equal(state.mode, "image");
+  assert.equal(state.characterId, null);
+  assert.equal(state.assets.length, 1);
+  ctx.selectCharacter(state.assets[0]);
+  $("promptInput").value = "向观众挥手";
+  responses["/api/rewrite"] = new Promise((resolve) => { complete = resolve; });
+  const rewrite = ctx.doRewrite();
+  $("btnRemoveCharacter").onclick();
+  ctx.onAssetClick(state.assets[0]);
+  complete({ prompt: "outdated description" });
+  await rewrite;
+  assert.equal($("finalPromptInput").value, "");
+  assert.match($("rewriteStatus").textContent, /创作内容已变化/);
+});
+
+test("参考生视频的 SD 人物入口采用可用模型，创建人物后恢复原有视频描述", async () => {
+  for (const [caps, expected] of [[null, "sdxl"], [{ sdxl: false, sd15: true }, "sd15"]]) {
+    const { $, ctx, calls, state, responses } = await studio();
+    state.colabInfo = { capabilities: caps };
+    $("promptInput").value = "主角转身";
+    $("btnCreateCharacter").onclick();
+    assert.equal($("characterStart").classList.hidden, true);
+    assert.equal(ctx.collectRequestPayload().engine, expected);
+    assert.equal($("promptInput").value, "");
+    assert.equal(calls.length, 0);
+    $("promptInput").value = "a studio portrait";
+    const portrait = { id: "subject", name: "actor", kind: "image", thumb: "sample.jpg" };
+    responses["/api/jobs/done/to-library"] = { asset: portrait };
+    await ctx.useCharacterOutput({ id: "done" }, new Element());
+    assert.equal($("promptInput").value, "主角转身");
+    assert.equal(ctx.collectRequestPayload().character_id, portrait.id);
+    assert.equal($("characterStart").classList.hidden, true);
+    $("btnRemoveCharacter").onclick();
+    assert.equal($("characterStart").classList.hidden, false);
+  }
+});
+
+test("人物图换位时主描述按图片 ID 保持相同场景和角色，不改视频音频编号", async () => {
+  const { ctx, $, state } = await studio();
+  state.assets = ["scene", "person", "sky"].map((id) => ({id, kind: "image"}));
+  state.tray = state.assets.map(({ id }) => ({ id }));
+  $("promptInput").value = "@圖片2 走进 @Image 1，@图片3 @视频1 @音频1";
+  ctx.setMode("image");
+  $("promptInput").value = "portrait";
+  ctx.selectCharacter(state.assets[1]);
+  assert.equal($("promptInput").value, "@圖片1 走进 @Image 2，@图片3 @视频1 @音频1");
+  assert.deepEqual(Array.from(ctx.collectRequestPayload().tray, (x) => x.id), ["person", "scene", "sky"]);
+  $("btnRemoveCharacter").onclick();
+  assert.equal($("promptInput").value, "主角 走进 @Image 1，@图片2 @视频1 @音频1");
+  ctx.setMode("image");
+  assert.equal($("promptInput").value, "portrait");
+});
+
+test("批量 SD 一次提交，实时对比，选择已完成候选图后不自动提交视频", async () => {
+  const { ctx, $, responses, calls, state, setUrl } = await studio();
+  setUrl("https://worker.invalid");
+  $("btnCreateCharacter").onclick();
+  $("promptInput").value = "florist";
+  $("sdCountInput").value = "3";
+  $("sdCountInput").onchange();
+  assert.match($("btnGenerate").textContent, /3 张/);
+  assert.equal($("sdCountHint").classList.hidden, false);
+  const jobs = [3, 2, 1].map((i) => ({
+    id: "img" + i, mode: "image", engine: "sdxl", status: "queued", task: "T2I",
+    seed: 4 + i, batch_id: "set", batch_index: i, batch_count: 3,
+  }));
+  responses["/api/generate/image"] = { job: jobs[2], jobs };
+  responses["/api/jobs"] = { jobs };
+  await ctx.doGenerate();
+  assert.equal(calls[0].body.count, 3);
+  assert.equal($("sdCountInput").value, "1");
+  assert.equal(ctx.collectRequestPayload().count, undefined);
+  const action = $("jobList").children[0].querySelector(".job-actions").children.find((b) => b.textContent === "对比本组");
+  action.onclick();
+  assert.equal($("batchDialog").open, true);
+  assert.equal($("batchCandidates").children.length, 3);
+  assert.match($("batchCandidates").children[0].markup, /排队中/);
+  Object.assign(jobs[1], { status: "done", local_file: "p 2.png" });
+  await ctx.loadJobs();
+  assert.match($("batchTitle").textContent, /1\/3/);
+  const chosen = $("batchCandidates").children[1];
+  assert.match(chosen.markup, /p%202.png/);
+  responses["/api/jobs/img2/to-library"] = { asset: { id: "chosen", kind: "image", thumb: "p2.jpg" } };
+  await chosen.querySelector("button").onclick();
+  assert.equal($("batchDialog").open, false);
+  assert.equal(state.mode, "ref");
+  assert.equal(state.characterId, "chosen");
+  assert.deepEqual(calls.filter((c) => c.method === "POST").map((c) => c.url),
+    ["/api/generate/image", "/api/jobs/img2/to-library"]);
+});
+
+test("部分候选提交失败时有持续提示，不自动重试，非 SD 引擎不传数量", async () => {
+  const { ctx, $, responses, calls, setUrl } = await studio();
+  setUrl("https://worker.invalid");
+  $("btnCreateCharacter").onclick();
+  $("promptInput").value = "portrait";
+  $("sdCountInput").value = "4";
+  chooseImageEngine($, "ph3");
+  assert.equal(ctx.collectRequestPayload().count, undefined);
+  assert.equal($("sdCountParam").classList.hidden, true);
+  chooseImageEngine($, "sd15");
+  const job = { id: "img", mode: "image", engine: "sd15", status: "queued", batch_id: "b", batch_index: 1, batch_count: 4 };
+  responses["/api/generate/image"] = { job, jobs: [job], batch_error: "已确认提交 1/4 张。请核对队列。" };
+  responses["/api/jobs"] = { jobs: [job] };
+  await ctx.doGenerate();
+  assert.equal(calls.filter((c) => c.method === "POST").length, 1);
+  assert.equal($("sdBatchNotice").classList.hidden, false);
+  assert.match($("sdBatchNotice").textContent, /1\/4/);
+  ctx.showBatch(job);
+  assert.match($("batchCandidates").children[3].markup, /暂无任务记录/);
+});
+
+test("人物档案可以命名、筛选、沿用、移除。修改外观使旧分镜失效，名称仅留在本地", async () => {
+  const { ctx, $, responses, calls, state } = await studio();
+  const hero = { id: "person", kind: "image", name: "hero.png", thumb: "hero.jpg" };
+  state.assets = [hero, { id: "scene", kind: "image", name: "street.png" }];
+  ctx.selectCharacter(hero);
+  $("promptInput").value = "走进店里";
+  enableSegments(ctx, $, 20);
+  $("btnManualStoryboard").onclick();
+  $("btnEditCharacter").onclick();
+  assert.equal($("profileDialog").open, true);
+  const submit = () => $("profileForm").onsubmit({preventDefault() {}});
+  $("profileName").value = " ";
+  await submit();
+  assert.equal(calls.length, 0);
+  const profile = { name: "小岚<test>", description: "短发，圆眼镜" };
+  $("profileName").value = profile.name;
+  $("profileDescription").value = profile.description;
+  const path = "/api/assets/person/character";
+  responses[path] = { asset: { ...hero, character_profile: profile } };
+  await submit();
+  assert.deepEqual(calls[0], { url: path, method: "POST", body: profile });
+  assert.equal($("profileDialog").open, false);
+  assert.equal($("characterTitle").textContent, profile.name);
+  assert.equal($("characterDescription").textContent, profile.description);
+  assert.equal($("storyboardWarning").classList.hidden, false);
+  const payload = ctx.collectRequestPayload();
+  assert.equal(payload.expected_character_description, profile.description);
+  assert.ok(!JSON.stringify(payload).includes(profile.name));
+  state.assetFilter = "character";
+  $("btnRemoveCharacter").onclick();
+  assert.equal($("assetList").children.length, 1);
+  assert.match($("assetList").children[0].markup, /小岚&lt;test&gt;/);
+  $("assetList").children[0].onclick();
+  assert.equal(state.characterId, "person");
+  $("btnRemoveCharacter").onclick();
+  state.jobs = [{id:"film", mode:"ref", status:"done", task:"Ref2VA", character_id:"person", character_name:profile.name}];
+  ctx.renderJobs();
+  const video = $("jobList").children[0];
+  assert.match(video.markup, /小岚&lt;test&gt;/);
+  video.querySelector(".job-actions").children.find((b) => b.textContent === "沿用人物").onclick();
+  assert.equal(state.characterId, "person");
+  $("btnEditCharacter").onclick();
+  assert.equal($("profileName").value, profile.name);
+  responses[path] = {asset: hero};
+  ctx.confirm = () => true;
+  await $("btnDeleteProfile").onclick();
+  assert.equal(calls[1].method, "DELETE");
+  assert.equal(state.characterId, "person");
+  assert.equal(state.assets.length, 2);
+  assert.equal(ctx.collectRequestPayload().expected_character_description, "");
+  assert.equal($("assetList").children.length, 0);
+});
+
+function workspaceAssets() {
+  const image = id => ({ id, kind: "image", name: id + ".png", thumb: id + ".jpg" });
+  return [
+    {...image("lead"), character_profile: {name: "小岚", description: "短发", views: {left: "side"}, voice_id: "voice"}},
+    {...image("guest"), character_profile: {name: "店主", description: "围裙"}},
+    {...image("third"), character_profile: {name: "旅人", description: "长发"}},
+    image("side"), image("base"), image("cafe"),
+    {id: "voice", kind: "audio", name: "对白.wav", file: "voice 1.wav"},
+  ];
+}
+
+function addCostar($, id) {
+  $("costarSelect").value = id;
+  $("costarSelect").onchange();
+  $("addCostar").onclick();
+}
+
+function localProjects(responses) {
+  let saved;
+  responses["/api/projects"] = ({method, body}) => {
+    if (method === "GET") return {projects: saved ? [saved] : []};
+    saved = {...body, id: "abc", revision: (body.revision || 0) + 1};
+    return {project: saved};
+  };
+  responses["/api/projects/abc"] = () => ({project: saved});
+}
+
+test("项目存取还原图像和视频草稿、分镜及逐段审核，连接和密钥不进入草稿", async () => {
+  const {ctx, $, state, calls, cache, responses, setUrl} = await studio({workspace: true, assets: workspaceAssets()});
+  localProjects(responses);
+  setUrl("https://private.invalid");
+  $("workerToken").value = "worker-secret";
+  $("setGeminiKey").value = "model-secret";
+  $("projectName").value = "咖啡店";
+  ctx.setMode("image");
+  chooseImageEngine($, "sdxl");
+  ctx.onAssetClick(state.assets.find(a => a.id === "base"));
+  $("promptInput").value = "人物肖像";
+  $("finalPromptInput").value = "portrait";
+  $("sdNegativeInput").value = "blur";
+  $("sdCountInput").value = "4";
+  ctx.studioCast.modelOption($("sdCheckpointInput"), "portraitXL.safetensors");
+  ctx.studioCast.modelOption($("sdLora"), "sdxl/outfit.safetensors");
+  $("sdLoraWeight").value = "0.35";
+  ctx.setMode("ref");
+  ctx.selectCharacter(state.assets[0]);
+  addCostar($, "guest");
+  ctx.onAssetClick(state.assets.find(a => a.id === "cafe"));
+  $("promptInput").value = "@图片1 和 @图片2 走进 @图片3";
+  enableSegments(ctx, $, 30);
+  $("reviewInput").checked = true;
+  $("btnManualStoryboard").onclick();
+  const middle = $("storyboardList").children[1].querySelector("textarea");
+  middle.value = "The two sit down.";
+  middle.oninput();
+  await $("saveProject").onclick();
+  assert.equal(state.projectId, "abc");
+  assert.equal($("projectSelect").options[1].value, "abc");
+  const record = calls.find(c => c.url === "/api/projects" && c.method === "POST").body;
+  assert.equal(record.draft.storyboard.segments[1].prompt, middle.value);
+  for (const text of [JSON.stringify(record), ...cache.values()]) {
+    assert.doesNotMatch(text, /private\.invalid|worker-secret|model-secret|workerToken|colabUrlInput|setGeminiKey/);
+  }
+  $("newProject").onclick();
+  assert.equal(state.projectId, null);
+  assert.equal(state.storyboard, null);
+  assert.equal($("reviewInput").checked, false);
+  setUrl("https://new.invalid");
+  $("workerToken").value = "new-secret";
+  $("projectSelect").value = "abc";
+  await $("projectSelect").onchange();
+  assert.equal($("colabUrlInput").value, "https://new.invalid");
+  assert.equal($("workerToken").value, "new-secret");
+  assert.equal($("storyboardWarning").classList.hidden, true);
+  assert.equal($("storyboardList").children[1].querySelector("textarea").value, middle.value);
+  $("workerToken").value = "";
+  responses["/api/generate/video"] = {job: {task: "Ref2VA"}};
+  await ctx.doGenerate();
+  const video = calls.find(c => c.url === "/api/generate/video").body;
+  assert.equal(video.project_id, "abc");
+  assert.equal(video.seconds, 30);
+  assert.equal(video.review, true);
+  assert.equal(video.segmented, true);
+  assert.deepEqual(video.tray.map(t => t.id), ["lead", "guest", "cafe"]);
+  assert.deepEqual(video.segment_prompts, ["<Picture 1> 和 <Picture 2> 走进 <Picture 3>", middle.value,
+    "<Picture 1> 和 <Picture 2> 走进 <Picture 3>"]);
+  ctx.setMode("image");
+  const image = ctx.collectRequestPayload();
+  assert.equal(image.engine, "sdxl");
+  assert.equal(image.prompt, "人物肖像");
+  assert.equal(image.final_prompt, "portrait");
+  assert.equal(image.negative_prompt, "blur");
+  assert.equal(image.tray[0].id, "base");
+  assert.equal(image.count, undefined);
+  assert.equal(image.lora_name, "sdxl/outfit.safetensors");
+  assert.equal(image.lora_strength, 0.35);
+  assert.equal(image.checkpoint, "portraitXL.safetensors");
+});
+
+test("分镜中途切换到 SD 后刷新，再回到视频时仍然分段审核", async () => {
+  const first = await studio({workspace: true});
+  first.$("promptInput").value = "穿过花店";
+  enableSegments(first.ctx, first.$, 30);
+  first.$("reviewInput").checked = true;
+  first.$("btnManualStoryboard").onclick();
+  first.ctx.setMode("image");
+  chooseImageEngine(first.$, "sdxl");
+  first.ctx.window.onpagehide();
+  const {ctx, $, state} = await studio({workspace: true, cache: first.cache});
+  assert.equal(state.mode, "image");
+  ctx.setMode("ref");
+  assert.equal(ctx.collectRequestPayload().review, true);
+  assert.equal(state.storyboard.segments.length, 3);
+  assert.equal($("storyboardWarning").classList.hidden, true);
+  ctx.setMode("image");
+  ctx.setMode("text");
+  assert.equal(ctx.collectRequestPayload().segmented, undefined);
+});
+
+test("标签页草稿刷新后保留项目版本和首尾帧，未保存改动可取消切换", async () => {
+  const first = await studio({workspace: true, assets: workspaceAssets()});
+  localProjects(first.responses);
+  first.ctx.setMode("frames");
+  first.ctx.onAssetClick(first.state.assets[0]);
+  first.ctx.onAssetClick(first.state.assets[1]);
+  first.$("projectName").value = "街景";
+  await first.$("saveProject").onclick();
+  first.$("promptInput").value = "从近景拉远";
+  first.ctx.window.onpagehide();
+  const {ctx, $, state, responses, calls} = await studio({workspace: true, assets: workspaceAssets(), cache: first.cache});
+  assert.equal(state.projectId, "abc");
+  assert.equal(state.mode, "frames");
+  $("newProject").onclick(); // Decline to discard the unsaved change.
+  const request = ctx.collectRequestPayload();
+  assert.equal(request.prompt, "从近景拉远");
+  assert.equal(request.first_id, "lead");
+  assert.equal(request.last_id, "guest");
+  localProjects(responses);
+  await $("saveProject").onclick();
+  assert.equal(calls[0].body.id, "abc");
+  assert.equal(calls[0].body.revision, 1);
+  assert.match($("projectStatus").textContent, /v2/);
+});
+
+test("项目筛选同步刷新任务和算力估算，删除项目保留任务", async () => {
+  const {ctx, $, state, responses, calls} = await studio({workspace: true});
+  localProjects(responses);
+  $("projectName").value = "计时";
+  await $("saveProject").onclick();
+  state.jobs = [
+    {id: "a", mode: "text", status: "done", project_id: "abc", worker_seconds: 1800},
+    {id: "b", mode: "text", status: "queued", project_id: "abc"},
+    {id: "c", mode: "text", status: "done", worker_seconds: 3600},
+  ];
+  $("hourRate").value = "10";
+  $("projectOnly").checked = true;
+  $("projectOnly").onchange();
+  assert.deepEqual($("jobList").children.map(el => el.dataset.jobId), ["a", "b"]);
+  assert.match($("usageLabel").textContent, /¥5\.00/);
+  assert.match($("usageNotes").textContent, /1\/2/);
+  ctx.confirm = () => true;
+  await $("removeProject").onclick();
+  assert.equal(calls.find(c => c.method === "DELETE").url, "/api/projects/abc?revision=1");
+  assert.equal(state.projectId, null);
+  assert.equal($("projectOnly").checked, false);
+  assert.equal($("jobList").children.length, 3);
+  assert.match($("usageLabel").textContent, /¥15\.00/);
+});
+
+test("批量视频复用项目与人物快照，阻止口令未验证、分段和重复提交", async () => {
+  const {ctx, $, state, calls, responses, setUrl} = await studio({workspace: true, assets: workspaceAssets()});
+  localProjects(responses);
+  ctx.confirm = () => true;
+  setUrl("https://worker.invalid");
+  ctx.selectCharacter(state.assets[0]);
+  addCostar($, "guest");
+  $("projectName").value = "旅行";
+  $("finalPromptInput").value = "single shot";
+  $("videoTakes").value = "  开门  \n\n  向镜头挥手  ";
+  await $("saveProject").onclick();
+  calls.length = 0;
+  $("workerToken").value = "secret";
+  await $("queueVideos").onclick();
+  $("workerToken").value = "";
+  enableSegments(ctx, $, 25);
+  await $("queueVideos").onclick();
+  assert.equal(calls.length, 0);
+  ctx.syncSecondsUI(8);
+  let reply;
+  responses["/api/generate/videos"] = new Promise(resolve => { reply = resolve; });
+  const submission = $("queueVideos").onclick();
+  await $("queueVideos").onclick();
+  assert.equal(calls.length, 1);
+  const {url, body} = calls[0];
+  assert.equal(url, "/api/generate/videos");
+  assert.equal(body.project_id, "abc");
+  assert.equal(body.colab_url, "https://worker.invalid");
+  assert.equal(body.seconds, 8);
+  assert.equal(body.final_prompt, "");
+  assert.deepEqual(body.prompts, ["开门", "向镜头挥手"]);
+  assert.equal(body.character_id, "lead");
+  assert.deepEqual(body.co_star_ids, ["guest"]);
+  assert.deepEqual(body.expected_cast, [["lead", "短发", {left: "side"}, "voice"], ["guest", "围裙", {}, null]]);
+  reply({jobs: [{}], batch_error: "第 2 条待确认"});
+  await submission;
+  assert.equal($("queueVideos").disabled, false);
+  assert.match($("videoBatchStatus").textContent, /第 2 条待确认/);
+  assert.equal(calls.filter(c => c.method === "POST").length, 1);
+});
+
+test("主配角增减重排场景标签，附图和声音绑定可编辑并使旧分镜过期", async () => {
+  const {ctx, $, state, calls, responses} = await studio({workspace: true, assets: workspaceAssets()});
+  ctx.selectCharacter(state.assets[0]);
+  ctx.onAssetClick(state.assets.find(a => a.id === "cafe"));
+  $("promptInput").value = "@图片1 走进 @图片2";
+  addCostar($, "guest");
+  addCostar($, "third");
+  assert.equal($("costarSelect").disabled, true);
+  assert.equal($("promptInput").value, "@图片1 走进 @图片4");
+  assert.match($("castSummary").textContent, /3 位人物、1 张附图、1 段声音/);
+  assert.ok($("castExtras").children[0].children.some(el => el.href === "/media/library/voice%201.wav"));
+  $("castExtras").children[1].children.find(el => el.textContent === "移除配角").onclick();
+  assert.equal($("promptInput").value, "@图片1 走进 @图片3");
+  assert.equal(ctx.collectRequestPayload().co_star_ids[0], "third");
+  enableSegments(ctx, $, 22);
+  $("btnManualStoryboard").onclick();
+  assert.equal($("storyboardWarning").classList.hidden, true);
+  $("btnEditCharacter").onclick();
+  assert.equal($("link-left").value, "side");
+  assert.equal($("link-voice").value, "voice");
+  assert.deepEqual($("link-voice").options.map(o => o.value), ["", "voice"]);
+  assert.ok(!$("link-outfit").options.some(o => ["lead", "voice"].includes(o.value)));
+  $("link-voice").value = "";
+  $("link-outfit").value = "base";
+  const profile = {name: "小岚", description: "短发", views: {left: "side", outfit: "base"}, voice_id: null};
+  responses["/api/assets/lead/character"] = {asset: {...state.assets[0], character_profile: profile}};
+  await $("profileForm").onsubmit({preventDefault() {}});
+  assert.deepEqual(calls[0].body, profile);
+  assert.equal($("storyboardWarning").classList.hidden, false);
+  assert.match($("castSummary").textContent, /2 位人物、2 张附图、0 段声音/);
+});
+
+test("人物档案恢复原 SD 图生图配方，不提交任务，缺失底图不覆盖当前编辑", async () => {
+  const {ctx, $, state, calls} = await studio({workspace: true, assets: workspaceAssets()});
+  ctx.confirm = () => true;
+  state.assets[0].sd_recipe = {
+    engine: "sd15", task: "I2I", aspect: "3:4", prompt: "肖像", final_prompt: "portrait",
+    negative_prompt: "blur", steps: 31, cfg: 5.5, seed: 0, denoise: 0.35,
+    checkpoint: "custom.safetensors", lora_name: "sd15/coat.safetensors", lora_strength: 0, tray: [{id: "base"}],
+  };
+  ctx.selectCharacter(state.assets[0]);
+  $("promptInput").value = "视频草稿";
+  $("btnEditCharacter").onclick();
+  assert.equal($("reuseRecipe").classList.hidden, false);
+  $("reuseRecipe").onclick();
+  const request = ctx.collectRequestPayload();
+  for (const [key, value] of Object.entries(state.assets[0].sd_recipe)) {
+    if (!["task", "tray"].includes(key)) assert.equal(request[key], value, key);
+  }
+  assert.equal(request.tray[0].id, "base");
+  assert.equal(request.count, undefined);
+  ctx.setMode("ref");
+  assert.equal($("promptInput").value, "视频草稿");
+  state.assets = state.assets.filter(a => a.id !== "base");
+  $("btnEditCharacter").onclick();
+  $("reuseRecipe").onclick();
+  assert.equal(state.mode, "ref");
+  assert.equal($("promptInput").value, "视频草稿");
+  assert.equal(calls.length, 0);
+});
+
+test("场景标记仅改素材，选入参考后保留原 ID，取消标记仍可使用原图", async () => {
+  const {ctx, $, state, responses, calls} = await studio({workspace: true, assets: workspaceAssets()});
+  const image = state.assets.find(a => a.id === "cafe");
+  const path = "/api/assets/cafe/scene";
+  const mark = card => card.children.find(el => el.textContent.endsWith("场景")).onclick({stopPropagation() {}});
+  ctx.prompt = () => "咖啡店";
+  responses[path] = {asset: {...image, scene_name: "咖啡店"}};
+  await mark($("assetList").children[state.assets.indexOf(image)]);
+  assert.equal(calls[0].body.name, "咖啡店");
+  assert.equal(state.tray.length, 0);
+  state.assetFilter = "scene";
+  ctx.renderAssets();
+  const card = $("assetList").children[0];
+  assert.match(card.markup, /咖啡店/);
+  card.onclick();
+  ctx.prompt = () => "";
+  responses[path] = {asset: image};
+  await mark(card);
+  assert.equal(calls[1].body.name, "");
+  assert.equal($("assetList").children.length, 0);
+  assert.equal(ctx.collectRequestPayload().tray[0].id, "cafe");
+});
+
+test("SD LoRA 只列兼容模型，提交保留强度 0，切换算力清空旧选择", async () => {
+  const {ctx, $, calls, responses, setUrl} = await studio({workspace: true});
+  setUrl("https://worker.invalid");
+  ctx.setMode("image");
+  chooseImageEngine($, "sdxl");
+  responses["/api/colab/check"] = {capabilities: {
+    sdxl: true, sd_image: true, sd_loras: ["sdxl/look.safetensors", "sd15/other.safetensors"],
+  }};
+  await ctx.checkColab();
+  assert.deepEqual($("sdLora").options.map(o => o.value), ["", "sdxl/look.safetensors"]);
+  $("sdLora").value = "sdxl/look.safetensors";
+  $("sdLora").onchange();
+  assert.equal($("sdLoraWeightParam").classList.hidden, false);
+  $("promptInput").value = "portrait";
+  $("sdLoraWeight").value = "0";
+  responses["/api/generate/image"] = {job: {}};
+  await ctx.doGenerate();
+  const image = calls.find(c => c.url === "/api/generate/image").body;
+  assert.equal(image.lora_name, "sdxl/look.safetensors");
+  assert.equal(image.lora_strength, 0);
+  setUrl("https://another.invalid");
+  assert.equal(ctx.collectRequestPayload().lora_name, undefined);
+  assert.equal($("sdLoraWeightParam").classList.hidden, true);
+});
