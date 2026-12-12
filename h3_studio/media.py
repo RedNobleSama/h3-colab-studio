@@ -52,7 +52,24 @@ def _duration(info: dict[str, Any]) -> float | None:
     return seconds if math.isfinite(seconds) and seconds > 0 else None
 
 
-def probe_media(path: Path, kind: str) -> dict[str, Any]:
+def managed_file(root: Path, name: str, extensions: set[str]) -> Path:
+    """Resolve an existing library/output basename, excluding external paths and symlinks."""
+    if not isinstance(name, str) or Path(name).name != name or "\\" in name or Path(name).suffix.lower() not in extensions:
+        raise ValueError("请选择本机已保存的视频或音频。")
+    path = root / name
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("视频或音频文件不存在，请刷新后重试。")
+    return path
+
+
+def _rate(value: str | None) -> float:
+    try:
+        return float(Fraction(value or "0"))
+    except (ValueError, ZeroDivisionError, OverflowError):
+        return 0.0
+
+
+def probe_media(path: Path, kind: str, *, timing: bool = False) -> dict[str, Any]:
     info: dict[str, Any] = {"width": None, "height": None, "duration": None, "has_audio": False}
     if kind == "image":
         with Image.open(path) as im:
@@ -73,12 +90,17 @@ def probe_media(path: Path, kind: str) -> dict[str, Any]:
     info["duration"] = _duration(data.get("format") or {})
     for stream in data.get("streams") or []:
         ctype = stream.get("codec_type")
-        if ctype == "video" and info["width"] is None:
+        if ctype == "video" and info["width"] is None and not (stream.get("disposition") or {}).get("attached_pic"):
             info["width"] = stream.get("width")
             info["height"] = stream.get("height")
             if kind == "video":
                 # A longer audio track should not turn into frozen frames at the cut.
                 info["duration"] = _duration(stream) or info["duration"]
+                if timing:
+                    nominal = _rate(stream.get("r_frame_rate"))
+                    avg = _rate(stream.get("avg_frame_rate"))
+                    rotation = next((s["rotation"] for s in stream.get("side_data_list", []) if "rotation" in s), 0)
+                    info.update(fps=avg or nominal, nominal_fps=nominal, rotation=rotation % 360)
         elif ctype == "audio":
             info["has_audio"] = True
     return info

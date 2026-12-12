@@ -13,9 +13,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import postprocess
+from . import enhance, lora_jobs, postprocess
 from . import projects
-from .batch import submit_images, submit_videos
+from .batch import submit_images, submit_videos, submit_views
 from .comfy_client import COMFY, MONITOR, ComfyError
 from .config import (
     LIBRARY_DIR,
@@ -248,6 +248,18 @@ class StudioHandler(BaseHTTPRequestHandler):
                 return
 
             body = self._read_json()
+            if path == "/api/training/check":
+                self._send_json({"ok": True, **lora_jobs.check(body)})
+                return
+            if path == "/api/training/views":
+                self._send_json({"ok": True, **submit_views(body)})
+                return
+            if path == "/api/training/start":
+                self._send_json({"ok": True, "job": lora_jobs.submit(body)})
+                return
+            if path == "/api/training/install":
+                self._send_json({"ok": True, "lora_name": lora_jobs.install(body)})
+                return
             if path == "/api/projects":
                 self._send_json({"ok": True, "project": projects.save(body)})
                 return
@@ -311,9 +323,11 @@ class StudioHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, **res})
                 return
 
-            if path in ("/api/generate/video", "/api/generate/image", "/api/generate/videos"):
+            if path in ("/api/generate/video", "/api/generate/image", "/api/generate/videos", "/api/enhance"):
                 started = time.monotonic_ns()
-                if path.endswith("/videos"):
+                if path == "/api/enhance":
+                    result = {"job": enhance.submit(body)}
+                elif path.endswith("/videos"):
                     result = submit_videos(body)
                 elif path.endswith("/video"):
                     result = {"job": submit_video_job(body)}

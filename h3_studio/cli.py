@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import re
 import shutil
 import sys
 import time
@@ -12,7 +13,7 @@ from typing import Any
 
 from PIL import Image
 
-from . import jobs, sd
+from . import enhance, jobs, lora_jobs, sd
 from .comfy_client import COMFY, MONITOR
 from .config import OUTPUTS_DIR, PROJECT_ROOT, load_config, save_config
 from .jobs import add_asset_file, refresh_jobs, run_rewrite, submit_image_job, submit_video_job
@@ -313,7 +314,7 @@ def _submit(req: dict[str, Any], url: str | None) -> dict[str, Any]:
 
 def _finish(job: dict[str, Any], args: argparse.Namespace) -> int:
     segments = len(job.get("segments") or [])
-    default = 20 if job.get("mode") == "image" else 40 * max(1, segments)
+    default = {"image": 20, "training": 120}.get(job.get("mode"), 40 * max(1, segments))
     if job.get("status") != "done":
         job = _wait_job(job["id"], timeout_min=args.timeout_min or default)
     src = OUTPUTS_DIR / job["local_file"]
@@ -322,9 +323,94 @@ def _finish(job: dict[str, Any], args: argparse.Namespace) -> int:
     dest = Path(args.out).resolve() if args.out else src
     if dest != src:
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dest)
+        if job.get("mode") == "enhance":
+            # An --out argument must never overwrite the original, even on resume.
+            with src.open("rb") as original, dest.open("xb") as result:
+                shutil.copyfileobj(original, result)
+        else:
+            shutil.copy2(src, dest)
     print(f"[DONE] {dest}")
+    if job.get("mode") == "training":
+        print(f"SD LoRA 文件 {job['lora_name']}，触发词 {job['trigger']}。")
+        if job.get("drive_saved"):
+            print("已备份到 Google Drive。")
+        if job.get("warning"):
+            print(job["warning"], file=sys.stderr)
     return 0
+
+
+def _read_training_set(path: Path) -> list[dict[str, str]]:
+    if not path.is_file() or path.stat().st_size > 1024 * 1024:
+        raise ValueError("--dataset 需要不超过 1 MiB 的本地 JSON 文件。")
+    try:
+        items = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("--dataset 需要 UTF-8 JSON 数组。") from exc
+    if not isinstance(items, list) or not 2 <= len(items) <= 32:
+        raise ValueError("--dataset 需要 2–32 个图片素材条目。")
+    for i, item in enumerate(items, 1):
+        if (not isinstance(item, dict) or set(item) - {"id", "caption"}
+                or not isinstance(item.get("id"), str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", item["id"])
+                or not isinstance(item.get("caption", ""), str)):
+            raise ValueError(f"--dataset 第 {i} 项仅接受素材库图片 id 和可选的 caption 文本。")
+    return items
+
+
+def _cmd_lora(args: argparse.Namespace) -> int:
+    url = args.url if args.url is not None else load_config().get("colab_url", "")
+    if not url.strip():
+        raise ValueError("请先用 ./h3 check --url 地址 --ask-token --save 保存 Colab 地址和口令。")
+    req = {"colab_url": url.strip()}
+    if args.action == "check":
+        print(json.dumps(lora_jobs.check(req), ensure_ascii=False, indent=2))
+        return 0
+    if args.action == "install":
+        name = lora_jobs.install(dict(req, job_id=args.job_id))
+        print(f"已安装 LoRA，生图时可用 --lora-name {name}")
+        return 0
+
+    req["images"] = _read_training_set(args.dataset)
+    for key in ("name", "trigger", "engine", "checkpoint", "character_id", "seed", "steps",
+                "rank", "learning_rate", "backup", "consent"):
+        value = getattr(args, key)
+        if value is not None:
+            req[key] = value
+    job = lora_jobs.submit(req)
+    print(f"已提交 LoRA 训练 job_id={job['id']}，共 {len(req['images'])} 张图片。", flush=True)
+    if args.no_wait:
+        print(f"请保持 Colab 运行，使用 ./h3 resume {job['id']} 继续跟踪并下载模型。")
+        return 0
+    _monitor(job)
+    return _finish(job, args)
+
+
+def _cmd_enhance(args: argparse.Namespace) -> int:
+    if not (args.upscale or args.rife or args.latentsync):
+        raise ValueError("请至少选择 --upscale、--rife 或 --latentsync。")
+    if (args.audio or args.audio_id) and not args.latentsync:
+        raise ValueError("使用新配音需要 --latentsync。")
+    if args.out and Path(args.out).exists():
+        raise ValueError("输出文件已存在，请为增强成片选择新路径。")
+    url = jobs._target_url({"colab_url": args.url} if args.url is not None else {}, load_config())
+    req = dict(colab_url=url, seedvr2=bool(args.upscale), resolution=args.upscale or 1080,
+               rife=args.rife, latentsync=args.latentsync)
+    for path, kind in ((args.video, "video"), (args.audio, "audio")):
+        if path and (not path.is_file() or detect_kind(path.name) != kind):
+            raise ValueError(f"请检查文件路径和媒体类型：{path}")
+    if args.job_id:
+        req["source_job_id"] = args.job_id
+    else:
+        req["video_id"] = add_asset_file(args.video)["id"] if args.video else args.video_id
+    if args.audio or args.audio_id:
+        req["audio_id"] = add_asset_file(args.audio)["id"] if args.audio else args.audio_id
+    job = enhance.submit(req)
+    print(f"已提交 AI 视频增强 job_id={job['id']}，目标 {job['width']}×{job['height']}，"
+          f"{job['fps']:.3g} fps。", flush=True)
+    if args.no_wait:
+        print(f"使用 ./h3 resume {job['id']} 继续跟踪并下载成片。")
+        return 0
+    _monitor(job)
+    return _finish(job, args)
 
 
 def _cmd_video(args: argparse.Namespace) -> int:
@@ -433,6 +519,33 @@ def build_parser() -> argparse.ArgumentParser:
     s_check.add_argument("--save", action="store_true", help="检测成功后保存算力地址和本次输入的令牌")
     s_check.set_defaults(func=_cmd_check)
 
+    lora = sub.add_parser("lora", help="检测、训练或安装 SD 人物 LoRA")
+    lora.set_defaults(func=_cmd_lora)
+    modes = lora.add_subparsers(dest="action", required=True)
+    inspect = modes.add_parser("check", help="检查训练节点、基础模型和 Drive 备份选项")
+    install = modes.add_parser("install", help="将已下载的训练成品安装到当前 Colab")
+    install.add_argument("job_id", metavar="JOB_ID", help="本地训练任务 ID")
+    train = modes.add_parser("train", allow_abbrev=False, help="上传已选图片并使用 Colab GPU 训练人物 LoRA")
+    for command in (inspect, install, train):
+        command.add_argument("--url", help="已在本机保存口令的 Colab 地址，省略使用默认地址")
+    train.add_argument("--dataset", required=True, type=Path, help='训练图 JSON 数组文件，每项为 {"id":"素材ID","caption":"可选说明"}')
+    train.add_argument("--engine", required=True, choices=sd.SD_ENGINES, help="训练基础模型系列")
+    train.add_argument("--name", required=True, help="模型名称，限 1–48 个英文字母、数字、下划线或连字符")
+    train.add_argument("--trigger", required=True, help="人物触发词，自动加入每张图片的训练说明")
+    train.add_argument("--consent", required=True, action="store_true",
+                       help="确认有权使用所选图片并同意上传到 Colab 训练，将消耗 GPU 算力")
+    train.add_argument("--character-id", help="关联已建档人物，数据集需包含该主图 ID")
+    train.add_argument("--checkpoint", help="同系列 SD 模型在 models/checkpoints 下的相对路径")
+    train.add_argument("--backup", action="store_true", help="将模型备份到 Google Drive，需在 ② 勾选 USE_DRIVE_LORAS")
+    train.add_argument("--rank", type=int, choices=(4, 8, 16, 32), default=8, help="LoRA 秩（默认 8）")
+    train.add_argument("--steps", type=int, default=300, help="训练步数（10–2000，默认 300）")
+    train.add_argument("--learning-rate", type=float, default=0.0001, help="学习率（默认 0.0001）")
+    train.add_argument("--seed", type=int, default=-1, help="训练种子（默认 -1 随机）")
+    train.add_argument("--timeout-min", type=_timeout_minutes, help="等待时间（分钟，默认 120）")
+    output = train.add_mutually_exclusive_group()
+    output.add_argument("--out", help="下载后另存为指定 .safetensors 路径")
+    output.add_argument("--no-wait", action="store_true", help="提交后立即退出，用 resume 跟踪并下载成品")
+
     s_char = sub.add_parser("characters", help="列出或管理本地人物档案及其图片素材 ID")
     s_char.add_argument("--json", dest="as_json", action="store_true", help="以 JSON 数组输出列表")
     listing = s_char.add_mutually_exclusive_group()
@@ -466,6 +579,24 @@ def build_parser() -> argparse.ArgumentParser:
     s_rw.add_argument("--first", help="首帧图路径")
     s_rw.add_argument("--last", help="尾帧图路径")
     s_rw.set_defaults(func=_cmd_rewrite)
+
+    enh = sub.add_parser("enhance", help="对已下载的成片或本地视频进行 AI 增强", allow_abbrev=False)
+    source = enh.add_mutually_exclusive_group(required=True)
+    source.add_argument("--job-id", help="已下载的视频任务 ID")
+    source.add_argument("--video", type=Path, help="将本地视频导入素材库并增强")
+    source.add_argument("--video-id", help="视频素材 ID")
+    enh.add_argument("--upscale", type=int, choices=(720, 1080), help="SeedVR2 高清修复的目标短边")
+    enh.add_argument("--rife", action="store_true", help="RIFE 二倍补帧")
+    enh.add_argument("--latentsync", action="store_true", help="同步口型，默认使用原声（人脸权重仅限非商业研究）")
+    audio = enh.add_mutually_exclusive_group()
+    audio.add_argument("--audio", type=Path, help="导入新配音，替换原声")
+    audio.add_argument("--audio-id", help="配音素材 ID")
+    enh.add_argument("--url", help="本次使用的 Colab 地址")
+    enh.add_argument("--timeout-min", type=_timeout_minutes, help="等待分钟数，默认 40")
+    output = enh.add_mutually_exclusive_group()
+    output.add_argument("--out", help="另存 MP4 成片路径")
+    output.add_argument("--no-wait", action="store_true", help="只提交任务并打印任务 ID")
+    enh.set_defaults(func=_cmd_enhance)
 
     s_vid = sub.add_parser("video", help="在 Colab 上生成 MiniMax H3 音视频")
     s_vid.add_argument("--url", help="Colab trycloudflare 地址")

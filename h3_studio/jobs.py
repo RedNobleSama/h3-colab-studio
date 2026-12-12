@@ -11,7 +11,7 @@ from typing import Any
 
 from PIL import Image
 
-from . import cast, projects, sd, sequence, storyboard
+from . import cast, enhance, lora_jobs, projects, sd, sequence, storyboard
 from .comfy_client import COMFY, MONITOR
 from .config import (
     ASSETS_PATH,
@@ -175,7 +175,7 @@ def add_asset_bytes(filename: str, data: bytes, *, source_job_id: str | None = N
     thumb_name = f"{aid}.jpg"
     thumb = THUMBS_DIR / thumb_name
     try:
-        meta = probe_media(dest, kind)
+        meta = probe_media(dest, kind, timing=True) if kind == "video" else probe_media(dest, kind)
         has_thumb = make_thumbnail(dest, kind, thumb)
     except Exception:
         dest.unlink(missing_ok=True)
@@ -196,6 +196,8 @@ def add_asset_bytes(filename: str, data: bytes, *, source_job_id: str | None = N
         "size_bytes": len(data),
         "created": time.time(),
     }
+    if meta.get("fps"):
+        item["fps"] = meta["fps"]
     if source_job_id is not None:
         item["source_job_id"] = source_job_id
     if kind == "image" and sd_recipe:
@@ -222,6 +224,8 @@ def delete_asset(asset_id: str) -> None:
             if asset_id in profile.get("views", {}).values() or profile.get("voice_id") == asset_id:
                 raise ValueError(f"素材仍绑定在「{profile['name']}」的人物档案中，请先解除绑定。")
         records = load_json(JOBS_PATH, [])
+        if target["kind"] in ("video", "audio"):
+            enhance.check_delete(records, target["kind"] + "_id", asset_id)
         if any(j["status"] in ACTIVE_STATES and any(r["id"] == asset_id for r in j.get("references", []))
                for j in records):
             raise ValueError("该素材正用于分段生成，请等待完成或先中止任务。")
@@ -424,6 +428,8 @@ def _record_job(job: dict[str, Any]) -> None:
             if any(r["id"] not in available for r in job["references"]):
                 raise ValueError("参考素材已删除，请重新选择。")
         jobs = load_json(JOBS_PATH, [])
+        if job.get("mode") == "enhance" and any(j["id"] == job["id"] for j in jobs):
+            raise ValueError("算力端返回了重复的任务编号。")
         jobs.insert(0, job)
         save_json(JOBS_PATH, jobs)
 
@@ -658,6 +664,12 @@ def submit_image_job(req: dict[str, Any], *, batch: tuple[str, int, int] | None 
     job.update(project)
     if batch:
         job["batch_id"], job["batch_index"], job["batch_count"] = batch
+        caption = req.get("view_caption")
+        if is_sd and refs and isinstance(caption, str) and 1 <= len(caption) <= 300:
+            job["view_caption"] = caption
+            label = req.get("view_label")
+            if isinstance(label, str) and 1 <= len(label) <= 20:
+                job["view_label"] = label
     _record_job(job)
     return job
 
@@ -791,6 +803,10 @@ def _transition(job: dict[str, Any], *, after_cancel: bool = False, **changes: A
 def _progress(job: dict[str, Any], stats: dict[str, Any]) -> dict[str, Any]:
     status = job["status"]
     snapshot = MONITOR.snapshot(_remote_id(job)) if status in REMOTE_STATES else None
+    if job.get("mode") == "training":
+        return lora_jobs.progress(job, snapshot)
+    if job.get("mode") == "enhance":
+        return enhance.progress(job, snapshot)
     if not job.get("segmented"):
         return _estimate_job(job, snapshot, stats)
     idx, parts = job["segment_index"], job["segments"]
@@ -868,6 +884,14 @@ def _download_file(job: dict[str, Any], dest: Path) -> None:
 def _finish_transfer(job: dict[str, Any]) -> None:
     job_id = job["id"]
     OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+    if job.get("mode") == "training":
+        name = lora_jobs.download(job)
+        _transition(job, status="done", local_file=name, finished=time.time())
+        return
+    if job.get("mode") == "enhance":
+        result = enhance.download(job)
+        _transition(job, status="done", **result, finished=time.time())
+        return
     if not job.get("extend"):
         ext = ".mp4"
         if job.get("mode") == "image":
@@ -1159,9 +1183,26 @@ def _reconcile(job: dict[str, Any], running: set[str], pending: set[str]) -> Non
         _transition(job, status="error", error=execution_error(entry), **finished)
         return
 
+    if job.get("mode") == "training":
+        try:
+            trained = lora_jobs.output_fields(job, entry)
+        except ValueError as exc:
+            _transition(job, status="error", error=str(exc), **finished)
+            return
+        transfer = _transition(job, status="downloading", **trained, **clear)
+        if transfer:
+            _start_transfer(transfer)
+        return
+
     is_image = job.get("mode") == "image"
     error = check_image_wiring(entry, job.get("refs") or [], job.get("engine", "ph3")) if is_image else None
-    output = find_saved_image(entry) if is_image else find_saved_video(entry)
+    if job.get("mode") == "enhance":
+        saved = (entry.get("outputs") or {}).get("sv") or {}
+        output = find_saved_video({"outputs": {"sv": saved}})
+        if not output or not output["filename"].lower().endswith(".mp4"):
+            error = "增强任务缺少 MP4 成片，请检查 Colab 视频保存节点。"
+    else:
+        output = find_saved_image(entry) if is_image else find_saved_video(entry)
     if error or not output:
         error = error or ("ComfyUI 完成但未找到输出图片。" if is_image else "ComfyUI 完成但未找到输出视频。")
         _transition(job, status="error", error=error, **finished)
@@ -1282,6 +1323,8 @@ def delete_job(job_id: str, *, forget: bool = False) -> None:
                 raise ValueError("仅无法同步的远端任务可以移除本地记录。")
         elif target["status"] in ACTIVE_STATES:
             raise ValueError("任务仍在进行中，请先中止任务或等待完成。")
+        if target.get("local_file") and target.get("mode") not in ("image", "training"):
+            enhance.check_delete(jobs, "source_job_id", job_id)
         remaining = [j for j in jobs if j["id"] != job_id]
         # A later cut can still use the original's approved prefix.
         files = sequence.segment_files(target)
@@ -1323,6 +1366,8 @@ def _existing_image_asset(job_id: str, label: str, src: Path) -> dict[str, Any] 
 
 def save_output_to_library(job_id: str, *, character: bool = False) -> dict[str, Any]:
     target = _get_job(job_id)
+    if target.get("mode") == "training":
+        raise ValueError("人物 LoRA 是权重文件，请在生图面板使用。")
     is_image = target.get("mode") == "image"
     if character and (not is_image or target.get("status") != "done"):
         raise ValueError("仅已完成的图片任务可用作人物参考。")
@@ -1345,7 +1390,7 @@ def save_output_to_library(job_id: str, *, character: bool = False) -> dict[str,
         # Persist only reproducible settings. Tray entries can contain arbitrary client metadata.
         fields = ("engine", "checkpoint", "lora_name", "lora_strength", "sampler", "scheduler", "steps",
                   "cfg", "denoise", "task", "aspect", "seed", "negative_prompt", "final_prompt", "prompt",
-                  "width", "height")
+                  "width", "height", "view_caption")
         recipe = {key: target[key] for key in fields if isinstance(target.get(key), (str, int, float))}
         if isinstance(target.get("tray"), list):
             recipe["tray"] = [

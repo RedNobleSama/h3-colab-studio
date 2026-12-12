@@ -15,6 +15,22 @@ from pathlib import Path
 COLAB_DIR = Path(__file__).resolve().parent
 FIX_SRC = (COLAB_DIR / "userdata_slash_fix.py").read_text(encoding="utf-8")
 AUTH_SRC = (COLAB_DIR / "worker_auth.py").read_text(encoding="utf-8")
+ENHANCE_FILES = {
+    name: (COLAB_DIR / name).read_text(encoding="utf-8")
+    for name in ("ai_enhance.py", "ai_lipsync.py", "ai_lipsync_install.py")
+}
+WORKER_FILES = {
+    "__init__.py": AUTH_SRC + """
+if _digest:
+    from .lora_inputs import H3LoRAInputs
+    from .lora_export import H3SaveCharacterLoRA
+    from .lora_install import register
+    NODE_CLASS_MAPPINGS.update(H3LoRAInputs=H3LoRAInputs, H3SaveCharacterLoRA=H3SaveCharacterLoRA)
+    register(PromptServer.instance.routes)
+""",
+    **{name: (COLAB_DIR / name).read_text(encoding="utf-8")
+       for name in ("lora_inputs.py", "lora_export.py", "lora_install.py")},
+}
 
 
 def md(text: str) -> dict:
@@ -39,6 +55,7 @@ CELLS = [
 - **推荐选择 L4 GPU**。A100 也可运行。H3 int8 需要 Compute Capability ≥ 8.0 且驱动 ≥ 580，T4 不支持。
 - 默认安装 [SDXL 1.0 Base](https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/blob/main/sd_xl_base_1.0.safetensors)（6.94 GB）。可选 [SD 1.5 镜像](https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5)（4.27 GB）。两个模型均可公开下载。
 - 在本地控制台点 **用 SD 生成人物图**。选好成品后点 **用作人物参考**，填写动作和场景，再提交 H3 视频。每段都会引用这张人物图，开场构图可自由变化。
+- **AI 视频增强** 可单独运行。在 ② 选高清修复、智能补帧或口型同步。只做后期可取消 `INSTALL_H3` 和 `INSTALL_SDXL`，然后在工作台选择本地视频。
 - 模型保存在 Colab，素材库、任务记录和下载的成品保存在本地电脑。
 
 | 步骤 | 操作 |
@@ -52,6 +69,8 @@ CELLS = [
 > ③ 默认启用随机访问令牌。弹窗内复制令牌，在本地控制台分别填写地址和令牌，点击检测并保存。每次重新运行 ③ 都会更换随机令牌。
 > 如需自设令牌，请在 Colab 密钥中添加 `H3_COLAB_TOKEN` 并在 ③ 勾选 `USE_CUSTOM_TOKEN`。请勿把密钥写进代码或网址。
 > 可选 SD LoRA 请在运行 ② 后上传到 `/content/ComfyUI/models/loras/sdxl` 或 `sd15` 子目录，重新检测后选择同系列权重。
+> 在工作台用自有或已获授权的人物图训练 LoRA。使用支持原生 `TrainLoraNode` 的 ComfyUI 版本，并保留 ③ 的令牌保护。训练会占用 GPU，排在同一条队列中。
+> 如需备份，在 ② 勾选 `USE_DRIVE_LORAS` 后授权挂载，再在工作台训练时选择备份。③ 会恢复已有的人物 LoRA，缺少备份时仍可从本机重新安装。
 """
     ),
     code(
@@ -163,8 +182,10 @@ print("✅ ① 安装完成，请继续运行 ② 下载模型")
 """
     ),
     code(
-        """#@title ② 下载 MiniMax H3 和 Stable Diffusion 模型
-#@markdown 默认保留 H3 核心模型（约 37 GB）。按需勾选下列套件，可重复运行以补齐缺失文件。取消勾选不会删除已安装的模型。
+        "#@title ② 下载视频生成、图片与 AI 视频增强模型\n"
+        "ENHANCE_FILES = " + repr(ENHANCE_FILES) + "\n"
+        """#@markdown **H3 核心模型**（约 37 GB）。关闭时同时跳过下方依赖它的增强视频套件和 P-H3-Image。取消勾选不会删除已安装的模型。
+INSTALL_H3 = True  #@param {type:"boolean"}
 #@markdown **增强视频套件**（+约 13 GB）包含 SelfLift 两段放大、语义桥、动作/剧情 LoRA 和视频延伸所需组件。
 INSTALL_ENHANCED = True  #@param {type:"boolean"}
 #@markdown **P-H3-Image 生图/修图**（+约 10 GB）复用 H3 底座，支持文生图与最多 8 张参考图编辑。
@@ -173,10 +194,19 @@ INSTALL_IMAGE = True  #@param {type:"boolean"}
 INSTALL_SDXL = True  #@param {type:"boolean"}
 #@markdown **Stable Diffusion 1.5**（+4.27 GB）使用原 RunwayML 仓库的社区镜像。
 INSTALL_SD15 = False  #@param {type:"boolean"}
-#@markdown **Google Drive 模型缓存**默认关闭。启用后会在 `MyDrive/H3_models` 缓存所选模型，请预留相应空间。
+#@markdown **AI 视频增强** · 下列功能可单独安装，不依赖 H3 或 SD。需要新版 ComfyUI 和 FFmpeg。
+#@markdown **高清修复** · SeedVR2 3B FP8 及 VAE（+约 3.9 GB）。
+INSTALL_SEEDVR2 = False  #@param {type:"boolean"}
+#@markdown **智能补帧** · RIFE 4.26（+约 23 MB）。
+INSTALL_RIFE = False  #@param {type:"boolean"}
+#@markdown **口型同步** · LatentSync 1.6 使用独立 Python 环境，显存 ≥18 GB，预留 18–20 GB 磁盘。含 InsightFace buffalo_l 预训练权重，仅限非商业研究，商用请另核授权。
+INSTALL_LATENTSYNC = False  #@param {type:"boolean"}
+#@markdown **Google Drive 模型缓存**默认关闭。启用后会在 `MyDrive/H3_models` 缓存所选模型（不含 LatentSync 独立环境和权重），请预留相应空间。
 USE_DRIVE_CACHE = False  #@param {type:"boolean"}
+#@markdown **人物 LoRA 备份与恢复**（可选）。独立于大模型缓存。挂载 Drive 后，训练时可将选中的权重备份到 `MyDrive/H3_character_loras`。请勿共享此目录。
+USE_DRIVE_LORAS = False  #@param {type:"boolean"}
 
-import hashlib, shutil, time
+import hashlib, shutil, subprocess, sys, time
 from pathlib import Path
 from huggingface_hub import hf_hub_download
 from safetensors import SafetensorError, safe_open
@@ -188,11 +218,18 @@ if not COMFY.exists():
 for family in ("sdxl", "sd15"):
     (COMFY / "models" / "loras" / family).mkdir(parents=True, exist_ok=True)
 CACHE = None
-if USE_DRIVE_CACHE:
+LORA_DRIVE = None
+if USE_DRIVE_CACHE or USE_DRIVE_LORAS:
     from google.colab import drive
     drive.mount("/content/drive")
+if USE_DRIVE_CACHE:
     CACHE = Path("/content/drive/MyDrive/H3_models")
     CACHE.mkdir(parents=True, exist_ok=True)
+if USE_DRIVE_LORAS:
+    root = Path("/content/drive/MyDrive/H3_character_loras")
+    for family in ("sdxl", "sd15"):
+        (root / family).mkdir(parents=True, exist_ok=True)
+    LORA_DRIVE = root
 
 ASSETS_REPO = "dseditor/minimax-h3-studio-assets"
 
@@ -207,9 +244,9 @@ MODEL_LIST = [
      "vae/minimax_h3_video_vae_int8_convrot.safetensors", "vae"),
     ("Comfy-Org/MiniMax-H3",
      "vae/minimax_h3_audio_vae_fp32.safetensors", "vae"),
-]
+] if INSTALL_H3 else []
 
-if INSTALL_ENHANCED:
+if INSTALL_H3 and INSTALL_ENHANCED:
     MODEL_LIST += [
         ("Comfy-Org/MiniMax-H3", "loras/pika_h3_flex_ref2va_v1_bf16.safetensors", "loras"),
         (ASSETS_REPO, "loras/minimax_h3_turbo_v4_step600_ema_DasiwaREF2VAHybridV1_0_curveproj1025_compat_v001.safetensors", "loras"),
@@ -221,7 +258,7 @@ if INSTALL_ENHANCED:
         (ASSETS_REPO, "latent_upscale_models/minimax_h3_latent_upscaler_3d_fp16_V2.safetensors", "latent_upscale_models"),
     ]
 
-if INSTALL_IMAGE:
+if INSTALL_H3 and INSTALL_IMAGE:
     MODEL_LIST += [
         ("PrunaAI/P-H3-Image-Comfy", "loras/p-h3-image_lora_bf16.safetensors", "loras"),
         ("PrunaAI/P-H3-Image-Comfy", "text_encoders/p-h3-image_text_encoder_int8_convrot.safetensors", "text_encoders"),
@@ -241,12 +278,25 @@ for selected, repo, name, size, digest in SD_MODELS:
         MODEL_LIST.append((repo, name, "checkpoints"))
         SD_CHECKS[name] = size, digest
 
+MODEL_CHECKS = SD_CHECKS.copy()
+for selected, repo, folder, name, size, digest in [
+    (INSTALL_SEEDVR2, "Comfy-Org/SeedVR2", "diffusion_models", "seedvr2_3b_fp8_e4m3fn.safetensors",
+     3392794232, "a0226eaa2c3e6f47ae5ce83225120f16479da890ced1a3bc32b1a14619787914"),
+    (INSTALL_SEEDVR2, "Comfy-Org/SeedVR2", "vae", "seedvr2_ema_vae_fp16.safetensors",
+     501324814, "20678548f420d98d26f11442d3528f8b8c94e57ee046ef93dbb7633da8612ca1"),
+    (INSTALL_RIFE, "Comfy-Org/Frame-Interpolation", "frame_interpolation", "rife_v4.26.safetensors",
+     22674688, "151874592c877740e5db11522f4514df569eeafb0a0fcb2696f16e9e8d317c94"),
+]:
+    if selected:
+        MODEL_LIST.append((repo, f"{folder}/{name}", folder))
+        MODEL_CHECKS[name] = size, digest
+
 
 def valid_model(path, name):
     if not path.is_file():
         return False
-    if name in SD_CHECKS:
-        expected, digest = SD_CHECKS[name]
+    if name in MODEL_CHECKS:
+        expected, digest = MODEL_CHECKS[name]
         if path.stat().st_size != expected:
             return False
         check = hashlib.sha256()
@@ -277,16 +327,16 @@ t0 = time.time()
 files = [(repo, fname, COMFY / "models" / folder / Path(fname).name) for repo, fname, folder in MODEL_LIST]
 ready = {target for _, _, target in files if valid_model(target, target.name)}
 missing = {target for _, _, target in files} - ready
-sd_bytes = sum(SD_CHECKS[p.name][0] for p in missing if p.name in SD_CHECKS)
-needed = sd_bytes
-if any(p.name not in SD_CHECKS for p in missing):
+required_bytes = sum(MODEL_CHECKS[p.name][0] for p in missing if p.name in MODEL_CHECKS)
+needed = required_bytes
+if any(p.name not in MODEL_CHECKS for p in missing):
     h3_gb = 37 + (13 if INSTALL_ENHANCED else 0) + (10 if INSTALL_IMAGE else 0)
-    installed = sum(p.stat().st_size for p in ready if p.name not in SD_CHECKS)
+    installed = sum(p.stat().st_size for p in ready if p.name not in MODEL_CHECKS)
     needed += max(0, h3_gb * 10**9 - installed)
 free = shutil.disk_usage(COMFY).free
 print(f"已就绪 {len(ready)}/{len(files)} 个文件，预计新增 {needed/2**30:.1f} GiB，可用 {free/2**30:.1f} GiB。")
-if free < sd_bytes:
-    raise RuntimeError("剩余空间不足以添加所选 SD 模型，请释放空间或取消勾选后重跑 ②。")
+if free < required_bytes:
+    raise RuntimeError("剩余空间不足以添加所选模型，请释放空间或取消勾选后重跑 ②。")
 if missing and free < needed + 3 * 2**30:
     print("⚠️ 磁盘空间紧张，请为成品和临时文件预留空间，可取消不需要的套件。")
 
@@ -320,12 +370,28 @@ for repo, fname, target in files:
     total_bytes += sz
     print(f"  ✓ {target.parent.name:<26} {target.name[:56]:<56} {sz / 2**30:5.2f} GiB")
 
-print(f"\\n✅ 模型就绪！总计 {total_bytes / 2**30:.1f} GiB，耗时 {(time.time() - t0) / 60:.1f} 分钟。")
+def install_studio_node(name, filename):
+    node_dir = COMFY / "custom_nodes" / name
+    node_dir.mkdir(parents=True, exist_ok=True)
+    (node_dir / "__init__.py").write_text(ENHANCE_FILES[filename], encoding="utf-8")
+
+if INSTALL_SEEDVR2 or INSTALL_RIFE:
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("AI 视频增强需要 FFmpeg，请检查运行环境。")
+    install_studio_node("h3_enhance", "ai_enhance.py")
+if INSTALL_LATENTSYNC:
+    installer = Path("/content/ai_lipsync_install.py")
+    installer.write_text(ENHANCE_FILES["ai_lipsync_install.py"], encoding="utf-8")
+    subprocess.run([sys.executable, str(installer)], check=True)
+    install_studio_node("h3_latentsync", "ai_lipsync.py")
+
+print(f"\\n✅ 模型就绪！ComfyUI 模型共 {total_bytes / 2**30:.1f} GiB，耗时 {(time.time() - t0) / 60:.1f} 分钟。")
+print("请运行 ③ 重启后端，在工作台点击连接检测以查看已安装的功能。")
 """
     ),
     code(
         "#@title ③ 启动 ComfyUI 算力后端 + Cloudflare Tunnel（复制地址和访问令牌）\n"
-        "AUTH_SRC = " + repr(AUTH_SRC) + "\n"
+        "WORKER_FILES = " + repr(WORKER_FILES) + "\n"
         """# 默认保护所有 HTTP 和 WebSocket 请求。关闭后任何知道公网地址的人都可使用此算力。
 ENABLE_TOKEN = True  #@param {type:"boolean"}
 # 勾选后读取 Colab 密钥 H3_COLAB_TOKEN。未勾选时每次随机生成。
@@ -384,10 +450,24 @@ for proc_name in ("tunnel_proc", "comfy_proc"):
 (COMFY / "output").mkdir(exist_ok=True)
 auth_dir = COMFY / "custom_nodes" / "h3_worker_auth"
 auth_dir.mkdir(parents=True, exist_ok=True)
-(auth_dir / "__init__.py").write_text(AUTH_SRC, encoding="utf-8")
+for filename, source in WORKER_FILES.items():
+    (auth_dir / filename).write_text(source, encoding="utf-8")
 worker_env = os.environ.copy()
 worker_env.pop("HF_TOKEN", None)
 worker_env["H3_AUTH_SHA256"] = hashlib.sha256(_worker_token.encode()).hexdigest() if ENABLE_TOKEN else ""
+worker_env.pop("H3_CHARACTER_LORA_DRIVE", None)
+if globals().get("LORA_DRIVE") and globals().get("USE_DRIVE_LORAS"):
+    if ENABLE_TOKEN:
+        import runpy
+        restore_loras = runpy.run_path(str(auth_dir / "lora_export.py"))["restore_from_drive"]
+        try:
+            restored, skipped = restore_loras(LORA_DRIVE, COMFY / "models")
+            worker_env["H3_CHARACTER_LORA_DRIVE"] = str(LORA_DRIVE)
+            print(f"[Drive] 恢复人物 LoRA {restored} 份，跳过 {skipped} 份已存在或无效的文件。")
+        except OSError:
+            print("⚠️ 人物 LoRA 备份目录不可用，请检查挂载后重跑 ②③。")
+    else:
+        print("⚠️ 访问保护已关闭，本次不启用人物 LoRA 训练、Drive 备份、恢复和本机重新安装。")
 
 def local_request(path):
     url = "http://127.0.0.1:8188" + path
@@ -455,7 +535,7 @@ try:
         print("⚠️ 未识别到 " + "、".join(sorted(missing_sd)) + "，请重跑 ② 并检查 models/checkpoints。")
 except Exception as exc:
     print(f"⚠️ 无法读取 checkpoint 清单，请在本地控制台重新检测：{exc}")
-print("SD 生图和 H3 视频共用此 ComfyUI 地址，按队列顺序使用 GPU。")
+print("已安装的生图、视频生成与 AI 视频增强功能共用此 ComfyUI 地址，按队列顺序使用 GPU。")
 
 # 下载并启动 cloudflared（输出写文件，避免 PIPE 缓冲区写满导致通道假死）
 cf_bin = Path("/content/cloudflared")
@@ -536,6 +616,8 @@ def build(output_path: Path | None = None) -> Path:
         "nbformat": 4,
         "nbformat_minor": 0,
     }
+    for name, source in {**WORKER_FILES, **ENHANCE_FILES}.items():
+        compile(source, name, "exec")
     for idx, cell in enumerate(CELLS):
         if cell["cell_type"] == "code":
             compile(cell["source"], f"{dest.name}:cell{idx}", "exec")

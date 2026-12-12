@@ -23,20 +23,11 @@ _TIMING = re.compile(_TIMESTAMP + r"\s*-->\s*" + _TIMESTAMP)
 _CJK = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
 
 
-def _file(root: Path, name: str, extensions: set[str]) -> Path:
-    if not isinstance(name, str) or Path(name).name != name or "\\" in name or Path(name).suffix.lower() not in extensions:
-        raise ValueError("请选择本机已保存的视频或音频。")
-    path = root / name
-    if path.is_symlink() or not path.is_file():
-        raise ValueError("视频或音频文件不存在，请刷新后重试。")
-    return path
-
-
 def _video(job_id: str):
     job = jobs._get_job(job_id)
     if job.get("status") != "done" or job.get("mode") == "image" or not job.get("local_file"):
         raise ValueError("仅已完成且下载到本地的视频可以进行后期处理。")
-    path = _file(config.OUTPUTS_DIR, job["local_file"], config.VIDEO_EXT)
+    path = media.managed_file(config.OUTPUTS_DIR, job["local_file"], config.VIDEO_EXT)
     try:
         info = media.probe_media(path, "video")
     except subprocess.CalledProcessError as exc:
@@ -263,7 +254,7 @@ def _mix(opts: dict, info: dict) -> tuple[list[str], list[str]]:
         asset = jobs.get_asset(asset_id)
         if asset["kind"] != "audio":
             raise ValueError("配乐和配音只能选择音频素材。")
-        path = _file(config.LIBRARY_DIR, asset["file"], config.AUDIO_EXT)
+        path = media.managed_file(config.LIBRARY_DIR, asset["file"], config.AUDIO_EXT)
         if not opts[f"{key}_volume"]:
             continue
         idx += 1

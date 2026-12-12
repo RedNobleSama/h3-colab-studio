@@ -20,14 +20,14 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import sd
+from . import enhance_graph, sd
 from .config import checked_worker_token, load_config, normalize_url, worker_token
 from .workflows import (
     N_IMG_SAMPLER, build_enhanced_video_workflow, build_lite_video_workflow,
     build_ph3_image_workflow, build_sd_image_workflow,
 )
 
-SAMPLER_NODES = {"397", "54", N_IMG_SAMPLER}  # SelfLift, Lite and both image workflows
+SAMPLER_NODES = {"397", "54", N_IMG_SAMPLER, "train", "enhance"}
 
 
 class ComfyError(RuntimeError):
@@ -65,11 +65,12 @@ def _sd_loras(catalog: dict[str, Any]) -> list[str]:
 
 def _advice(capabilities: dict[str, Any], device: dict[str, Any]) -> list[str]:
     advice = []
-    if not capabilities["core_h3"]:
+    standalone = any(capabilities.get(k) for k in ("seedvr2", "rife", "latentsync"))
+    if not capabilities["core_h3"] and not standalone:
         advice.append("H3 核心模型或节点未就绪。请重新运行 Colab ①②③，检查模型下载和自定义节点日志。")
-    elif not capabilities["motion_context"]:
+    elif capabilities["core_h3"] and not capabilities["motion_context"]:
         advice.append("分段与延伸视频需要 H3 增强节点和模型。请检查 ① 的安装日志及 ② 的 INSTALL_ENHANCED。")
-    if not capabilities["sd_image"]:
+    if not capabilities["sd_image"] and not standalone:
         advice.append("SD 尚未就绪。请在 ② 勾选 SDXL 或 SD 1.5，并检查 models/checkpoints。")
     if 0 < (device.get("vram_total") or 0) < 20 * 2**30:
         advice.append("显存较小。建议先用 SD 1.5，视频尝试 Lite、480p 和短时长，或更换大显存 GPU。")
@@ -140,6 +141,7 @@ def _capabilities(catalog: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any
     graphs = {"core_h3": core, "lite": lite, "enhanced": enhanced, "motion_context": motion,
               "ph3_image": ph3, "sd_image": sd_graph}
     missing = {name: missing_items(graph) for name, graph in graphs.items()}
+    missing.update(enhance_graph.missing_features(catalog))
     for engine, filename in sd.DEFAULT_CHECKPOINTS.items():
         missing[engine] = [*missing["sd_image"], *([] if filename in checkpoints else [filename])]
     node_names = {node["class_type"] for graph in graphs.values() for node in graph.values()}
@@ -327,7 +329,42 @@ class ComfyClient:
     def free_memory(self, url: str) -> None:
         self.request_json(url, "/free", {"unload_models": True, "free_memory": True}, timeout=20)
 
-    def download_view(self, url: str, fileinfo: dict[str, Any], dest_path: Path) -> Path:
+    def install_lora(self, url: str, path: Path, job: dict[str, Any]) -> str:
+        """Install a verified local training result, keeping individual HTTP requests small."""
+        base = self._require_url(url)
+        token = worker_token(base)
+        if not token:
+            raise ComfyError("安装 LoRA 前请先连接启用口令的 Colab。")
+        total = path.stat().st_size
+        if not 0 < total <= 1024**3:
+            raise ValueError("LoRA 文件大小无效或超过 1 GiB。")
+        params = {k: job[k] for k in ("engine", "name", "run_id", "sha256")}
+        chunk = 16 * 1024 * 1024
+        with path.open("rb") as stream:
+            for offset in range(0, total, chunk):
+                data = stream.read(min(chunk, total - offset))
+                if len(data) != min(chunk, total - offset):
+                    raise ComfyError("本机 LoRA 文件已变化，请重新下载。")
+                query = urllib.parse.urlencode(dict(params, total=total, offset=offset))
+                req = urllib.request.Request(
+                    base + "/h3/lora/install?" + query, data=data, method="POST",
+                    headers={"Content-Type": "application/octet-stream"},
+                )
+                try:
+                    with _open_worker(base, req, 300, token) as response:
+                        result = json.loads(response.read(8192))
+                except (OSError, ValueError) as exc:
+                    raise ComfyError("上传 LoRA 失败，请检查连接并重试安装。") from exc
+                if not isinstance(result, dict) or result.get("ok") is not True:
+                    raise ComfyError("算力端未确认收到 LoRA，请更新并重启 Colab ③。")
+                if result.get("lora_name") == job["lora_name"]:
+                    return job["lora_name"]
+                if result.get("received") != offset + len(data):
+                    raise ComfyError("LoRA 分片上传未确认，请重试安装。")
+        raise ComfyError("尚未收到 LoRA 安装确认，请重新检测算力端。")
+
+    def download_view(self, url: str, fileinfo: dict[str, Any], dest_path: Path,
+                      *, max_bytes: int | None = None) -> Path:
         base = self._require_url(url)
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         q = urllib.parse.urlencode(
@@ -340,7 +377,13 @@ class ComfyClient:
         req = urllib.request.Request(base + "/view?" + q, headers={"User-Agent": "H3-Colab-Studio/0.1"})
         try:
             with _open_worker(base, req, 600) as resp, open(dest_path, "wb") as fh:
-                shutil.copyfileobj(resp, fh)
+                if max_bytes is None:
+                    shutil.copyfileobj(resp, fh)
+                else:
+                    while data := resp.read(1024 * 1024):
+                        if fh.tell() + len(data) > max_bytes:
+                            raise ValueError("远端 LoRA 文件超过 1 GiB。")
+                        fh.write(data)
                 received = fh.tell()
                 expected = resp.headers.get("Content-Length")
                 if not received:
@@ -561,7 +604,12 @@ class WebSocketMonitor(threading.Thread):
                     if st["started"] is None:
                         # A reconnect or a fast worker can hide execution_start.
                         st["started"] = now
-                    st["max"] = int(data.get("max") or 0)
+                    total = int(data.get("max") or 0)
+                    # The enhancement worker reports the frame total first. Its
+                    # inner samplers also emit short per-window progress bars.
+                    if data.get("node") == "enhance" and st["max"] > total:
+                        return
+                    st["max"] = total
                     val = int(data.get("value") or 0)
                     if not st["steps"] or st["steps"][-1][1] != val:
                         st["steps"].append((now, val))

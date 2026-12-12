@@ -89,6 +89,7 @@ function onColabUrlChanged() {
 
 function renderColabStatus(info, errMsg = "") {
   updateCheckpoints(info?.capabilities);
+  globalThis.studioEnhance?.updateWorker(errMsg);
   $("workerAdvice").classList.toggle("hidden", !info?.advice?.length);
   $("workerAdviceBody").textContent = (info?.advice || []).join(" ");
   if (info?.has_colab_token) $("workerToken").placeholder = "已保存口令";
@@ -122,6 +123,9 @@ function renderColabStatus(info, errMsg = "") {
     ["P-H3 生图/修图", "ph3_image"],
     ["Stable Diffusion", "sd_image"],
   ];
+  if (caps.seedvr2) list.push(["SeedVR2 修复", "seedvr2"]);
+  if (caps.rife) list.push(["RIFE 补帧", "rife"]);
+  if (caps.latentsync) list.push(["口型同步", "latentsync"]);
   for (const [label, key] of list) {
     const ok = caps[key];
     const b = document.createElement("span");
@@ -182,16 +186,21 @@ async function loadAssets() {
   renderFrames();
 }
 
+async function importAsset(file) {
+  const res = await fetch("/api/assets/upload", {
+    method: "POST",
+    headers: { "X-Filename": encodeURIComponent(file.name) },
+    body: file,
+  });
+  const data = await res.json();
+  if (!res.ok || !data.ok) throw new Error(data.error || "上传失败");
+  return data.asset;
+}
+
 async function uploadFiles(files) {
   for (const file of files) {
     try {
-      const res = await fetch("/api/assets/upload", {
-        method: "POST",
-        headers: { "X-Filename": encodeURIComponent(file.name) },
-        body: file,
-      });
-      const data = await res.json();
-      if (!res.ok || !data.ok) throw new Error(data.error || "上传失败");
+      await importAsset(file);
       toast(`已导入本地素材：${file.name}`, "ok");
     } catch (e) {
       toast(`${file.name}: ${e.message}`, "err");
@@ -244,6 +253,7 @@ function renderAssets() {
       card.appendChild(role);
     }
     if (a.kind === "image") globalThis.studioCast?.sceneButton(card, a);
+    if (a.kind === "video") globalThis.studioEnhance?.assetButton(card, a);
     card.querySelector(".asset-del").addEventListener("click", async (ev) => {
       ev.stopPropagation();
       if (!confirm(`永久删除本地素材库中的「${profile?.name || a.name}」及其${profile ? "人物档案和" : ""}缩略图？此操作无法撤销。`)) return;
@@ -1160,12 +1170,24 @@ function renderBatch() {
       ${url ? `<a href="${url}" target="_blank" rel="noopener"><img alt="候选图 ${i}，打开原图" src="${url}" /></a>`
         : `<div class="candidate-state">${message}</div>`}
       <div class="candidate-footer">
-        <span>第 ${i} 张${job ? ` · 种子 ${escapeHtml(String(job.seed))}` : ""}</span>
+        <span>${job?.view_label ? escapeHtml(job.view_label) : `第 ${i} 张`}${job ? ` · 种子 ${escapeHtml(String(job.seed))}` : ""}</span>
         ${url ? '<button class="btn btn-sm btn-primary">用作人物参考</button>' : ""}
       </div>`;
     if (url) {
       const button = card.querySelector("button");
-      button.onclick = () => {
+      if (job.view_caption) {
+        button.textContent = "加入素材库";
+        button.onclick = async () => {
+          button.disabled = true;
+          try {
+            await importOutput(job);
+            button.textContent = "已入库";
+          } catch (e) {
+            button.disabled = false;
+            toast(e.message, "err");
+          }
+        };
+      } else button.onclick = () => {
         $("batchDialog").close();
         return useCharacterOutput(job, button);
       };
@@ -1209,13 +1231,18 @@ function renderJobs() {
     card.dataset.renderKey = key;
 
     const isImg = job.mode === "image";
+    const isTraining = job.mode === "training";
+    const isEnhance = job.mode === "enhance";
+    const description = isEnhance && job.enhancement
+      ? [job.enhancement.source_name, job.enhancement.audio_name].filter(Boolean).join(" · ")
+      : job.prompt || job.final_prompt || segments[0]?.prompt;
     const imageModel = isImg ? IMAGE_ENGINES[job.engine || "ph3"] : null;
     const sd = !!imageModel?.checkpoint;
     const statusMap = {
       preparing: ["准备下一段", "warn"],
       submitting: ["提交中", "warn"],
       queued: ["排队中", "warn"],
-      running: ["生成中", "warn"],
+      running: [isTraining ? "训练中" : isEnhance ? "增强中" : "生成中", "warn"],
       downloading: ["下载中", "warn"],
       joining: ["拼接中", "warn"],
       review: ["待审核", "warn"],
@@ -1233,7 +1260,7 @@ function renderJobs() {
       job.worker_seconds != null ? `<span class="badge">执行 ${fmtTime(job.worker_seconds)}</span>` : "",
       job.batch_id ? `<span class="badge">候选 ${job.batch_index}/${job.batch_count}</span>` : "",
       imageModel ? `<span class="badge">${imageModel.label}</span>` : "",
-      `<span class="badge">${job.width}×${job.height}</span>`,
+      isTraining ? `<span class="badge">${escapeHtml(IMAGE_ENGINES[job.engine]?.label)}</span>` : `<span class="badge">${job.width}×${job.height}</span>`,
       !isImg && job.seconds ? `<span class="badge">${job.seconds}s</span>` : "",
       segments.length ? `<span class="badge">已保存 ${segments.filter((s) => s.file).length}/${segments.length} 段</span>` : "",
       job.extend ? `<span class="badge ok">🧵 延伸</span>` : "",
@@ -1259,7 +1286,7 @@ function renderJobs() {
       `;
     } else if (job.status === "error") {
       bodyHtml = `<div class="job-error">${escapeHtml(job.error || "执行失败")}</div>`;
-    } else if (job.status === "done" && job.local_file) {
+    } else if (!isTraining && job.status === "done" && job.local_file) {
       const url = `/media/outputs/${encodeURIComponent(job.local_file)}`;
       bodyHtml = isImg
         ? `<a href="${url}" target="_blank"><img class="job-media" src="${url}" loading="lazy" /></a>`
@@ -1269,10 +1296,11 @@ function renderJobs() {
     card.innerHTML = `
       <div class="job-top">
         <div class="job-badges">${metaBadges}</div>
-        <span class="muted">seed ${job.seed}</span>
+        ${isEnhance ? "" : `<span class="muted">seed ${job.seed}</span>`}
       </div>
       ${sd ? `<div class="job-model">${escapeHtml(job.checkpoint || imageModel.checkpoint)}</div>` : ""}
-      <div class="job-prompt" title="${escapeHtml(job.prompt || job.final_prompt || segments[0]?.prompt)}">${escapeHtml(job.prompt || job.final_prompt || segments[0]?.prompt)}</div>
+      ${isEnhance ? `<div class="job-model">${escapeHtml(globalThis.studioEnhance?.summary(job.enhancement))}</div>` : ""}
+      <div class="job-prompt" title="${escapeHtml(description)}">${escapeHtml(description)}</div>
       ${bodyHtml}
       ${segmentDownloads(segments)}
       <div class="job-actions"></div>
@@ -1289,7 +1317,9 @@ function renderJobs() {
     }
 
     globalThis.studioReview?.addActions(job, actions);
-    globalThis.studioPost?.addActions(job, actions);
+    globalThis.studioEnhance?.addActions(job, actions);
+    if (isTraining) globalThis.studioTraining?.addActions(job, actions);
+    else globalThis.studioPost?.addActions(job, actions);
     appendRetry(actions, job, disconnected);
 
     if (job.batch_id) {
@@ -1312,7 +1342,7 @@ function renderJobs() {
       actions.appendChild(reuse);
     }
 
-    if (job.status === "done" && job.local_file) {
+    if (!isTraining && job.status === "done" && job.local_file) {
       if (isImg) {
         const character = document.createElement("button");
         character.className = "btn btn-sm btn-primary";
@@ -1341,7 +1371,7 @@ function renderJobs() {
       dl.style.textDecoration = "none";
       actions.appendChild(dl);
     };
-    if (job.status === "done" && job.local_file) {
+    if (!isTraining && job.status === "done" && job.local_file) {
       addDownload(job.local_file, job.clip_file ? "下载完整视频" : "下载");
     }
     if (job.clip_file) {
@@ -1367,7 +1397,7 @@ function renderJobs() {
         : job.final_prompt || job.prompt || "";
       $("promptModal").classList.remove("hidden");
     };
-    actions.appendChild(btnPrompt);
+    if (!isTraining && !isEnhance) actions.appendChild(btnPrompt);
 
     if (disconnected || (!remoteActive && !localActive)) {
       const btnDel = document.createElement("button");
@@ -1402,6 +1432,7 @@ async function loadJobs(poll = false) {
   jobsLoading = true;
   try {
     const data = await api("/api/jobs");
+    globalThis.studioTraining?.syncCompleted(state.jobs, data.jobs || []);
     state.jobs = data.jobs || [];
     renderJobs();
   } catch (e) {
@@ -1514,7 +1545,10 @@ async function testLlm(provider) {
 function init() {
   globalThis.studioReview?.init();
   globalThis.studioPost?.init();
+  globalThis.studioEnhance?.init();
   globalThis.studioCast?.init();
+  globalThis.studioTraining?.init();
+  globalThis.studioPortraits?.init();
   $("forgetToken").addEventListener("click", async () => {
     const url = $("colabUrlInput").value.trim();
     if (!url || !confirm("清除当前地址已保存的口令？使用它的任务可能暂时无法同步。")) return;

@@ -33,13 +33,56 @@ def submit_images(req: dict[str, Any]) -> dict[str, Any]:
     if req.get("engine") not in sd.SD_ENGINES:
         raise ValueError("批量生图仅支持 SDXL 和 SD 1.5。")
 
-    batch_id = uuid.uuid4().hex
-    submitted = []
     params = req.copy()
     params.pop("count")
-    for i, seed in enumerate(_seeds(req.get("seed", -1), count), 1):
+    return _submit_candidates([dict(params, seed=seed) for seed in _seeds(req.get("seed", -1), count)])
+
+
+_VIEWS = {
+    "left": ("左侧脸", "left side profile, facing left, head and shoulders"),
+    "right": ("右侧脸", "right side profile, facing right, head and shoulders"),
+    "three_quarter": ("斜侧半身", "three-quarter view, mid shot, standing"),
+    "full": ("全身", "full body shot, standing, head to toe, shoes in frame"),
+}
+
+
+def submit_views(req: dict[str, Any]) -> dict[str, Any]:
+    """Use the chosen portrait as the sole img2img source for each requested angle."""
+    url = jobs._target_url(req, {})
+    views = req.get("views")
+    if (not isinstance(views, list) or not 1 <= len(views) <= len(_VIEWS)
+            or any(not isinstance(v, str) or v not in _VIEWS for v in views)
+            or len(set(views)) != len(views)):
+        raise ValueError("请勾选 1–4 个不同角度。")
+    source = jobs.get_asset(req.get("character_id"))
+    if not jobs._library_image_path(source):
+        raise ValueError("请先选择有效的人物主图。")
+    prompt = req.get("prompt")
+    if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 1000:
+        raise ValueError("请填写不超过 1000 字的人物外观描述。")
+    base = {key: req[key] for key in ("engine", "checkpoint", "project_id", "denoise") if key in req}
+    base.update(mode="image", colab_url=url, tray=[{"id": source["id"]}],
+                negative_prompt="group photo, multiple people, collage, text, watermark, blurry")
+    base.setdefault("denoise", 0.55)
+    sd.options(base, has_image=True)
+    requests = []
+    for view, seed in zip(views, _seeds(req.get("seed", -1), len(views))):
+        label, caption = _VIEWS[view]
+        requests.append(dict(base, aspect="3:4", seed=seed, view_label=label, view_caption=caption,
+                             prompt=f"{caption}, {prompt.strip()}, single person, plain background, natural light"))
+    return _submit_candidates(requests)
+
+
+def _submit_candidates(requests: list[dict[str, Any]]) -> dict[str, Any]:
+    batch_id = uuid.uuid4().hex
+    count = len(requests)
+    submitted = []
+    for i, params in enumerate(requests, 1):
+        if submitted:
+            # Keep all members of the batch on the first worker.
+            params["colab_url"] = submitted[0]["colab_url"]
         try:
-            job = jobs.submit_image_job(dict(params, seed=seed), batch=(batch_id, i, count))
+            job = jobs.submit_image_job(params, batch=(batch_id, i, count))
         except Exception:
             if not submitted:
                 raise
@@ -50,8 +93,6 @@ def submit_images(req: dict[str, Any]) -> dict[str, Any]:
                      f"请先核对 ComfyUI 队列和历史记录。{pending}未自动重试。")
             return {"job": submitted[0], "jobs": submitted, "batch_error": error}
         submitted.append(job)
-        # The default address can change while the first request is in flight.
-        params["colab_url"] = submitted[0]["colab_url"]
     return {"job": submitted[0], "jobs": submitted}
 
 

@@ -57,7 +57,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ask-token", action="store_true", help="从终端安全输入访问令牌，本次检测后丢弃")
     parser.add_argument("--generate", action="store_true", help="实际消耗 GPU，生成并保存一张 SD 图片和一段 4 秒 480p H3 视频")
     parser.add_argument("--require", choices=("sdxl", "sd15", "sd_image", "ph3_image", "lite", "enhanced",
-                                              "motion_context"), action="append", default=[],
+                                              "motion_context", "seedvr2", "rife", "latentsync"), action="append", default=[],
                         help="要求可用的工作流（可重复指定）")
     args = parser.parse_args(argv)
     try:

@@ -6,8 +6,10 @@
   <title>H3 Colab Studio · 本地控制台</title>
   <link rel="stylesheet" href="/static/style.css" />
   <link rel="stylesheet" href="/static/workspace.css" />
+  <link rel="stylesheet" href="/static/training.css" />
   <link rel="stylesheet" href="/static/review.css" />
   <link rel="stylesheet" href="/static/post.css" />
+  <link rel="stylesheet" href="/static/enhance.css" />
 </head>
 <body>
   <header class="topbar">
@@ -67,6 +69,10 @@
         拖拽图片 / 视频 / 音频到此，自动保存在本地 <code>data/library</code>
       </div>
 
+      <div class="library-tools">
+        <button class="btn btn-sm btn-secondary" id="openTraining">训练人物 LoRA</button>
+        <button class="btn btn-sm btn-secondary" id="openEnhance">AI 视频增强</button>
+      </div>
       <div class="filter-row" id="assetFilters">
         <button class="chip active" data-kind="all">全部</button>
         <button class="chip" data-kind="character">人物</button>
@@ -129,6 +135,8 @@
           </div>
           <div class="character-actions">
             <button class="btn btn-sm btn-secondary" id="btnEditCharacter">保存人物档案</button>
+            <button class="btn-link" id="poseVariants">生成角度图</button>
+            <button class="btn-link" id="trainCharacter">训练 LoRA</button>
             <button class="btn-link" id="btnRemoveCharacter">移除人物</button>
           </div>
         </div>
@@ -364,6 +372,48 @@
     </section>
   </main>
 
+  <dialog id="viewDialog" class="studio-dialog" aria-labelledby="viewTitle">
+    <form id="viewForm">
+      <div class="modal-header">
+        <h3 id="viewTitle">生成人物角度图</h3>
+        <button type="button" class="btn-icon" id="viewClose" aria-label="关闭角度图">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="profile-preview">
+          <img id="viewPhoto" alt="作为底图的当前人物" />
+          <div>
+            <strong id="viewPerson"></strong>
+            <p class="muted">SD 会用此图分别重绘每个角度。生成后请逐张检查五官、体型和视角，再选择要入库的训练图。</p>
+          </div>
+        </div>
+        <div class="view-choices">
+          <label><input type="checkbox" id="view-left" checked /> 左侧脸</label>
+          <label><input type="checkbox" id="view-right" checked /> 右侧脸</label>
+          <label><input type="checkbox" id="view-three_quarter" checked /> 斜侧半身</label>
+          <label><input type="checkbox" id="view-full" checked /> 全身</label>
+        </div>
+        <label class="field-stack">外观提示词（建议英文）
+          <textarea id="viewPrompt" rows="3" maxlength="1000" required placeholder="short black hair, green apron, silver glasses"></textarea>
+          <span class="muted">保留人物特征，删除原提示词中的姿势与角度。每一张都会自动加入所选视角。</span>
+        </label>
+        <div class="profile-refs">
+          <label class="param">图片引擎
+            <select id="viewEngine"><option value="sdxl">SDXL 1.0</option><option value="sd15">SD 1.5</option></select>
+          </label>
+          <label class="param">重绘幅度（0.01–1）
+            <input type="number" min="0.01" max="1" step="0.01" id="viewDenoise" value="0.55" required />
+          </label>
+        </div>
+        <label class="param">基础模型（不加载 LoRA）<select id="viewCheckpoint"></select></label>
+        <div class="muted">画幅 3:4，每张 25 步。重绘幅度越高，视角和人物外貌越容易变化。</div>
+        <div id="viewStatus" role="status"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="submit" class="btn btn-primary" id="viewSubmit">生成所选角度图</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="profileDialog" class="studio-dialog" aria-labelledby="profileTitle">
     <form id="profileForm">
       <div class="modal-header">
@@ -402,6 +452,105 @@
       <button class="btn-icon" id="btnCloseBatch" aria-label="关闭候选图片对比">✕</button>
     </div>
     <div class="candidate-grid" id="batchCandidates"></div>
+  </dialog>
+
+  <dialog id="enhanceDialog" class="studio-dialog" aria-labelledby="enhanceTitle">
+    <form id="enhanceForm">
+      <header class="modal-header">
+        <h3 id="enhanceTitle">AI 视频增强</h3>
+        <button type="button" class="btn-icon" id="enhanceClose" aria-label="关闭视频增强">✕</button>
+      </header>
+      <fieldset id="enhanceControls">
+        <section>
+          <div class="inline-row between">
+            <label for="enhanceSource"><strong>原视频</strong></label>
+            <button type="button" class="btn btn-sm btn-secondary" id="enhanceUpload">导入视频</button>
+            <input type="file" id="enhanceFile" accept=".mp4,.mov,.webm,.mkv,.avi" hidden />
+          </div>
+          <select id="enhanceSource">
+            <option value="">从素材库或已下载的成片中选择…</option>
+            <optgroup label="本地素材库" id="enhanceAssets"></optgroup>
+            <optgroup label="已下载的成片" id="enhanceJobs"></optgroup>
+          </select>
+          <div id="enhancePreview">
+            <video id="enhanceVideo" aria-label="原视频预览" controls playsinline preload="metadata" hidden></video>
+            <button type="button" id="enhanceDrop">拖入视频或点击导入<span class="muted">MP4 · MOV · WebM · MKV · AVI</span></button>
+          </div>
+          <div id="enhanceMeta" class="muted"></div>
+          <p class="muted">建议先试 4–6 秒的短片。导入的文件保存在本地素材库。提交后，所选视频和配音会发送至下方算力端。结果另存为 MP4，可在任务卡对比原片。</p>
+          <p class="muted" id="enhanceTunnel" hidden>通过 trycloudflare.com 隧道上传时，单个文件最大 95 MiB。</p>
+        </section>
+        <section>
+          <div class="inline-row between">
+            <strong>增强选项</strong>
+            <button type="button" class="btn btn-sm btn-ghost" id="enhanceCheck">检测算力端</button>
+          </div>
+          <div class="enhance-effect">
+            <label><input id="latentsync" type="checkbox" />口型同步 <span>LatentSync</span><span id="latentsyncState" class="badge"></span></label>
+            <p class="muted">适合正脸清晰的单人说话镜头，限 30 秒内，最高 4K。</p>
+            <div id="enhanceAudioBox" hidden>
+              <div class="inline-row">
+                <select id="enhanceAudio" aria-label="口型同步音轨"><option value="">使用视频原声</option></select>
+                <button type="button" id="enhanceVoiceUpload" class="btn btn-sm btn-secondary">导入配音</button>
+                <input type="file" id="enhanceVoiceFile" accept=".wav,.mp3,.flac,.ogg,.m4a,.aac" hidden />
+              </div>
+              <audio id="enhanceVoice" controls preload="metadata" aria-label="试听新配音" hidden></audio>
+              <p id="enhanceAudioHint" class="muted">选择新配音会替换原声，按原片时长截断或补静音。</p>
+              <p class="muted">InsightFace 预训练权重仅限非商业研究，商用需另获许可。</p>
+            </div>
+          </div>
+          <div class="enhance-effect">
+            <label><input id="seedvr2" type="checkbox" />高清修复 <span>SeedVR2</span><span id="seedvr2State" class="badge"></span></label>
+            <p class="muted">修复画面细节，按原比例放大。</p>
+            <div id="enhanceSizeBox" hidden>
+              <label class="inline-row">目标短边
+                <select id="enhanceSize"><option value="720">720p</option><option value="1080" selected>1080p</option></select>
+              </label>
+            </div>
+          </div>
+          <div class="enhance-effect">
+            <label><input id="rife" type="checkbox" />智能补帧 <span>RIFE</span><span id="rifeState" class="badge"></span></label>
+            <p class="muted">适用于 60 fps 及以下原片，帧率翻倍，保持原速。快速遮挡时可能出现重影。</p>
+          </div>
+          <details id="enhanceSetup"><summary>如何启用增强模型</summary>
+            <p class="muted">在 Colab ② 按需勾选 INSTALL_LATENTSYNC、INSTALL_SEEDVR2 或 INSTALL_RIFE，完成安装后重新运行 ③ 并连接新地址。</p>
+            <div id="enhanceMissing"></div>
+          </details>
+        </section>
+      </fieldset>
+      <footer class="modal-footer">
+        <div>
+          <div id="enhanceStatus" role="status"></div>
+          <div class="muted" id="enhanceWorker"></div>
+        </div>
+        <button type="submit" class="btn btn-primary" id="enhanceSubmit">提交到 Colab</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog id="enhanceCompare" class="studio-dialog" aria-labelledby="enhanceCompareTitle">
+    <header class="modal-header">
+      <h3 id="enhanceCompareTitle">增强前后对比</h3>
+      <button class="btn-icon" id="enhanceCompareClose" aria-label="关闭视频对比">✕</button>
+    </header>
+    <div class="modal-body">
+      <div class="inline-row between">
+        <span id="enhanceSummary"></span>
+        <label class="inline-row"><input type="checkbox" id="enhanceWipe" />滑动对比</label>
+      </div>
+      <div id="enhancePair">
+        <video id="enhanceBefore" aria-label="原片" muted playsinline preload="metadata"></video>
+        <video id="enhanceAfter" aria-label="增强版" playsinline preload="metadata"></video>
+        <span>原片</span><span>增强后</span>
+        <input type="range" id="enhanceSplit" min="0" max="100" value="50" aria-label="对比分界线位置" hidden />
+      </div>
+      <div class="inline-row">
+        <button class="btn btn-secondary" id="enhancePlay">播放</button>
+        <input type="range" id="enhanceSeek" min="0" step="0.01" value="0" aria-label="同步播放进度" />
+        <output id="enhanceTime"></output>
+      </div>
+      <div class="muted" role="status" id="enhanceCompareHint">两段视频同步播放，仅播放增强版声音。</div>
+    </div>
   </dialog>
 
   <!-- Settings Modal -->
@@ -514,8 +663,11 @@
   <div class="toast-container" id="toasts" role="status"></div>
   <script src="/static/projects.js"></script>
   <script src="/static/cast.js"></script>
+  <script src="/static/training.js"></script>
+  <script src="/static/portraits.js"></script>
   <script src="/static/review.js"></script>
   <script src="/static/post.js"></script>
+  <script src="/static/enhance.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

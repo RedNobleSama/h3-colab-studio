@@ -1,0 +1,86 @@
+.library-tools { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+.library-tools button { padding-inline: 5px; }
+#openEnhance { border-color: #5b8cff66; color: #c3d6ff; }
+#enhanceDialog, #enhanceCompare { width: min(890px, 95vw); font-size: 13px; }
+:is(#enhanceDialog, #enhanceCompare) input { accent-color: var(--primary); margin: 0; }
+:is(#enhanceDialog, #enhanceCompare) .muted { color: #afbbd1; line-height: 1.55; }
+#enhanceDialog .modal-footer {
+  position: sticky; bottom: 0; background: var(--panel); justify-content: space-between;
+  overflow-wrap: anywhere; z-index: 1;
+}
+#enhanceControls {
+  min-width: 0; display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+  gap: 22px; padding: 16px 18px; margin: 0; border: 0;
+}
+#enhanceControls :is(section, select) { min-width: 0; }
+#enhanceControls strong { font-size: 14px; }
+#enhanceControls select { padding: 7px 8px; text-overflow: ellipsis; }
+#enhanceControls p { margin: 7px 0 0; }
+#enhanceSource { margin: 10px 0; }
+#enhancePreview {
+  display: grid; background: var(--bg); border-radius: 10px; overflow: hidden;
+  height: clamp(195px, 32vh, 330px);
+}
+#enhanceVideo { width: 100%; height: 100%; min-height: 0; }
+#enhanceDrop {
+  background: transparent; border: 1px dashed #3e506d; border-radius: inherit; cursor: pointer;
+  color: #c3d6ff; font: inherit; font-weight: 600;
+}
+#enhanceDrop:hover { border-color: var(--primary); }
+#enhanceDrop span { display: block; font-weight: 400; margin-top: 5px; }
+#enhanceMeta { margin-top: 8px; font-variant-numeric: tabular-nums; }
+.enhance-effect {
+  padding: 12px; margin: 10px 0; border: 1px solid var(--border); border-radius: 9px;
+  background: var(--bg);
+}
+.enhance-effect:has(input:checked) { border-color: #5b8cff99; background: #15213a; }
+.enhance-effect > label {
+  display: flex; gap: 8px; align-items: center; cursor: pointer; font-weight: 600;
+}
+.enhance-effect > label span:first-of-type { font-size: 12px; color: #a7bad9; font-weight: 400; }
+.enhance-effect .badge { margin-left: auto; }
+#enhanceAudioBox, #enhanceSizeBox { margin-top: 9px; }
+#enhanceSize { width: 100px; }
+#enhanceVoice { width: 100%; height: 32px; margin-top: 9px; }
+#enhanceSetup { font-size: 12px; overflow-wrap: anywhere; }
+#enhanceSetup summary { cursor: pointer; color: #a9c6ff; }
+#enhanceMissing { color: #f5ca8c; white-space: pre-line; margin-top: 6px; }
+#enhanceStatus { margin-bottom: 3px; max-height: 18vh; overflow-y: auto; }
+.enhance-error { color: #fca5a5; }
+#enhanceCompare { width: min(1100px, 96vw); }
+#enhanceCompare label { white-space: nowrap; }
+#enhancePair {
+  position: relative; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  height: clamp(200px, 54vh, 600px); background: var(--bg); border-radius: 8px; overflow: hidden;
+}
+#enhancePair video { min-height: 0; width: 100%; height: 100%; object-fit: contain; }
+#enhancePair span {
+  position: absolute; z-index: 2; top: 9px; left: 9px; padding: 3px 8px;
+  color: white; background: #070b13bb; border-radius: 5px; pointer-events: none;
+}
+#enhancePair span + span { left: auto; right: 9px; }
+#enhancePair.wipe video { position: absolute; inset: 0; }
+#enhancePair.wipe #enhanceBefore { z-index: 1; clip-path: inset(0 calc(100% - var(--split)) 0 0); }
+#enhancePair.wipe::after {
+  content: ""; position: absolute; left: var(--split); top: 0; bottom: 0; z-index: 2;
+  border-left: 2px solid white; pointer-events: none;
+}
+#enhanceSplit {
+  position: absolute; width: 100%; height: 100%; z-index: 3; background: transparent;
+  appearance: none; cursor: ew-resize;
+}
+#enhanceSplit::-webkit-slider-thumb {
+  appearance: none; width: 20px; height: 38px; border: 2px solid white;
+  background: var(--primary); border-radius: 14px;
+}
+#enhanceSplit::-moz-range-thumb {
+  width: 16px; height: 34px; border: 2px solid white; background: var(--primary); border-radius: 14px;
+}
+#enhanceSeek { flex: 1; min-width: 0; }
+#enhanceTime { font-size: 12px; font-variant-numeric: tabular-nums; }
+@media (max-width: 760px) {
+  #enhanceControls { grid-template-columns: minmax(0, 1fr); padding: 12px; gap: 14px; }
+  #enhanceDialog .modal-footer { padding: 12px; flex-wrap: wrap; }
+  #enhanceCompare .modal-body { padding: 12px; }
+  #enhancePair { height: 35vh; }
+}

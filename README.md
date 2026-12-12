@@ -4,7 +4,8 @@
 
 基于 [dseditor/minimax-h3-colab](https://github.com/dseditor/minimax-h3-colab) 重构的 **「本地 Web 控制台 + CLI + Google Colab GPU 算力后端」** 项目：
 
-- **算力在 Colab**：在 Google Colab（推荐 L4 GPU）运行一个 ComfyUI 实例。MiniMax H3 视频、P-H3-Image 生图/修图、Stable Diffusion XL 和 SD 1.5 共用一个 Cloudflare 地址和一条任务队列，按顺序使用 GPU。
+- **算力在 Colab**。在 Google Colab（推荐 L4 GPU）运行一个 ComfyUI 实例。MiniMax H3 视频、P-H3-Image 生图/修图、Stable Diffusion XL 和 SD 1.5 生图及[人物 LoRA 训练](#训练专属人物-lora)共用一个 Cloudflare 地址和一条任务队列，按顺序使用 GPU。
+- **[AI 视频增强](#ai-视频增强)**。可直接导入视频或选择 H3 成片，在同一算力端按需进行高清修复、二倍补帧和口型同步，下载后可同步对比原片。
 - **本地保存素材、任务历史和已下载的成品**。数据默认位于 `data/`。提交生成时会将所选素材发送到指定的 Colab。使用 AI 改写时，描述、参考图和视频抽帧会发送给配置的 Gemini 或 OpenAI 兼容服务。请妥善保管临时隧道地址。
 
 ---
@@ -17,6 +18,12 @@ h3-colab-studio/
 │   ├── H3_Colab_Worker.ipynb      # 上传到 Google Colab 运行的算力端笔记本
 │   ├── build_notebook.py          # Notebook 生成与语法校验脚本
 │   ├── worker_auth.py             # 保护 HTTP、文件传输和 WebSocket 的 ComfyUI 节点
+│   ├── lora_inputs.py             # 逐图编码人物训练数据和说明
+│   ├── lora_export.py             # 导出、安装与 Google Drive 备份和恢复
+│   ├── lora_install.py            # 从本机分片安装已训练的权重
+│   ├── ai_enhance.py             # 分批执行 SeedVR2 与 RIFE，保留音轨
+│   ├── ai_lipsync.py             # LatentSync 1.6 口型同步节点
+│   ├── ai_lipsync_install.py     # 独立的口型同步推理环境与权重校验
 │   ├── smoke_worker.py            # 默认只读的算力端检查，可选实际生成
 │   └── userdata_slash_fix.py      # Colab 代理路径修复节点
 ├── h3_studio/
@@ -25,9 +32,13 @@ h3-colab-studio/
 │   ├── comfy_client.py            # 远程 ComfyUI HTTP + WSS 客户端与上传去重缓存
 │   ├── workflows.py               # H3 视频、P-H3-Image 与 Stable Diffusion 工作流
 │   ├── sd.py                      # SD 模型选择、画幅和采样参数校验
+│   ├── training.py                # SD 人物 LoRA 训练参数、节点检查与工作流
+│   ├── lora_jobs.py               # 选图预处理、训练任务、权重下载校验和重装
 │   ├── batch.py                   # SD 候选图、独立视频批量提交和部分失败处理
 │   ├── cast.py                    # 人物、附图与声音的引用顺序
 │   ├── projects.py                # 本地项目文件、版本冲突检测和算力用时
+│   ├── enhance.py                # 增强任务的输入、进度、下载与成品检查
+│   ├── enhance_graph.py          # 视频增强模型检测及 ComfyUI 工作流
 │   ├── postprocess.py             # 本地字幕、混音、画幅适配和成片导出
 │   ├── rewriter.py                # Gemini & OpenAI 兼容多模态提示词改写
 │   ├── storyboard.py              # 按帧分配时长、AI 分镜和格式校验
@@ -54,7 +65,7 @@ h3-colab-studio/
 3. （建议）点击左侧栏「🔑 密钥」，添加 Hugging Face 只读令牌 `HF_TOKEN` 并开启笔记本访问权限。
 4. 依次运行单元格 **① → ② → ③**：
    - **①**：校验 GPU/驱动并安装 ComfyUI + 三个增强节点（`SelfLift`、`Semantic Bridge`、`Motion Context`）。
-   - **②**：下载 H3 核心模型（约 37 GB）。默认同时下载增强套件（约 13 GB）、P-H3 生图（约 10 GB）和 SDXL（约 7 GB）。可以按需取消勾选或添加 SD 1.5。
+   - **②**：下载 H3 核心模型（约 37 GB）。默认同时下载增强套件（约 13 GB）、P-H3 生图（约 10 GB）和 SDXL（约 7 GB）。可以按需取消勾选或添加 SD 1.5。只处理已有视频时，可取消勾选 `INSTALL_H3` 和 `INSTALL_SDXL`，再勾选下文所需的增强模型。
    - **③** 启动 ComfyUI，默认生成随机访问口令。先复制弹窗里的口令，再复制输出的 `https://xxxx.trycloudflare.com` 地址。忘记复制时，可在当前 Colab 运行时的新单元格执行 `show_colab_token()` 再次查看随机口令。
 
 ### 第 2 步：启动本地 Web 控制台
@@ -125,6 +136,25 @@ python3 -m pip install -e .  # 首次使用时安装依赖
 
 ---
 
+## 训练专属人物 LoRA
+
+如果只想把一张照片做成视频，直接点击 **用作人物参考** 即可。需要让同一人物在不同服装、场景里反复出镜时，可以先训练一份 SD 人物 LoRA，再用它生成各场景的人物图。H3 接收你挑选的图片，LoRA 只参与 SD 生图。换角度、服装或构图后，仍需检查五官和体型。
+
+1. **准备算力端**。使用随项目提供的[新版笔记本](colab/H3_Colab_Worker.ipynb)，依次运行 ①②③。② 选择 `INSTALL_SDXL` 或 `INSTALL_SD15`，③ 保持 `ENABLE_TOKEN=True`。本机运行 `./h3 serve`，填写地址和口令，点击 **连接检测**。打开训练窗口时会自动检测底模和节点，也可用 `./h3 lora check` 做只读检查。训练依赖实验性的 [ComfyUI 原生 TrainLoraNode](https://github.com/Comfy-Org/ComfyUI/blob/master/comfy_extras/nodes_train.py)。若版本缺少该节点或参数不兼容，检查 ① 的安装日志和固定版本设置，在兼容的运行时重试。
+2. **准备同一人物的不同照片**。可以先用 SD 生成主图，点 **用作人物参考**。缺少角度时，在主角卡点 **生成角度图**，选左侧脸、右侧脸、斜侧半身、全身中的 1–4 项。保留外观描述，删掉原提示词中的姿势。每项都会用主图单独提交一次 SD 图生图，默认 3:4、25 步、重绘幅度 0.55。逐张检查结果，满意后点 **加入素材库**。也可直接导入已有的授权照片。
+3. **选图与说明**。在人物卡点 **训练 LoRA**，或在素材库点 **训练人物 LoRA**。从档案选人会预选主图、已绑定的侧脸和全身照。保留主图，补选入库的候选图，共选 2–32 张清晰、不同的单人图。逐图修改说明，写出实际视角、服装和背景，例如 `left profile, blue shirt, outdoor market`。系统会为每张图自动加入触发词和 `person`。
+4. **提交训练**。选择对应的 SD 底模，填写名称（如 `florist`）和独特的触发词（如 `lan001`，以英文字母开头，2–32 位英文字母、数字或下划线）。默认 300 步、Rank 8、学习率 0.0001。确认图片使用权、接收地址和 GPU 开销后提交。首次可先用 10 步验证训练、下载及生图流程，短测试无法评估最终相似度。每次提交都会新建训练任务。
+5. **生图并制作视频**。在任务区查看进度。完成后点 **用于 SD 生图**，工作台会载入原底模、LoRA、0.7 强度和带触发词的提示词草稿。保留 `lan001 person`，修改服装和场景后提交。选择满意的成品，点击 **用作人物参考**，填写动作和镜头，再提交 H3 视频。
+
+### 保存、备份和更换运行时
+
+- **训练素材**。本机纠正方向、去除图片元数据、检查重复内容，按 SDXL 768×768 或 SD 1.5 512×512 等比缩放，非方图用模糊背景补边。仅将选中的处理图与训练说明发到指定的 Colab。图片和任务记录可能留在该运行时的 ComfyUI 输入目录和历史中。请保护访问口令，结束使用后及时清理运行时。
+- **默认保存**。训练完成后在当前 Colab 的 `models/loras/sdxl/` 或 `models/loras/sd15/` 安装权重。本机下载到 `data/outputs/`，核对训练参数和 SHA-256 后才标记完成。若下载中断，在原运行时仍可用时点 **重试下载** 或运行 `./h3 resume JOB_ID --retry`，无需重训。删除本地任务前请另存需要保留的权重。
+- **可选 Drive 备份**。在 ② 勾选 `USE_DRIVE_LORAS` 并授权挂载，再在训练窗口勾选 **将 LoRA 备份到 Google Drive**。这项设置与大模型缓存独立，仅备份权重文件（包含触发词、底模等训练元数据）到 `MyDrive/H3_character_loras/sdxl/` 或 `sd15/`。备份失败时请保留本机副本。下次使用同一 Drive 时重新启用 ② 的选项，③ 启动时会恢复可用的权重。
+- **更换算力端**。用新的地址和口令完成连接检测。如果没有从 Drive 恢复，在已完成的训练任务点 **安装到当前 Colab**，从本机分片上传并校验权重。再点 **用于 SD 生图**。训练、备份恢复和重新安装都需要启用 ③ 的口令保护。
+
+---
+
 ## 项目与批量视频
 
 1. 在顶部输入项目名称，点 **保存项目**，之后提交的生图、视频和分段任务会记录项目。使用 **只看本项目任务** 筛选。另存为会创建一份独立的编辑草稿，既有任务留在原项目。
@@ -173,6 +203,38 @@ python3 -m pip install -e .  # 首次使用时安装依赖
 
 
 ---
+
+## AI 视频增强
+
+**第一次使用**。上传本项目新版 [Colab 笔记本](colab/H3_Colab_Worker.ipynb)，运行 ① 更新 ComfyUI。② 中的三项视频增强默认关闭，按需勾选并运行。等现有队列空闲后重跑 ③，在工作台填写新地址和口令，点 **连接检测**。仅增强已有视频时可关闭 `INSTALL_H3` 和两个 SD 模型开关。关闭 H3 会一并跳过 SelfLift 套件和 P-H3-Image 的下载，现有文件会保留。
+
+| ② 的选项 | 用途 | 安装与限制 |
+|---|---|---|
+| `INSTALL_SEEDVR2` | [SeedVR2](https://docs.comfy.org/tutorials/utility/seedvr2) 修复细节，按原比例将短边调整到 720 或 1080 像素 | 3B FP8 和 VAE 共约 3.9 GB。目标短边不能小于原片。放大时可能改变细纹或文字 |
+| `INSTALL_RIFE` | [RIFE 4.26](https://huggingface.co/Comfy-Org/Frame-Interpolation) 将帧率翻倍，例如 24 → 48 fps | 约 23 MB，支持最高 60 fps 输入。快速遮挡及切镜处可能出现重影 |
+| `INSTALL_LATENTSYNC` | [LatentSync 1.6](https://github.com/bytedance/LatentSync#-inference) 让单人说话镜头与原声或新配音同步 | 作者标注至少 18 GB 显存。独立安装 Python 3.10 环境，建议预留 18–20 GB 磁盘。限 30 秒、长边 ≤4096 且短边 ≤2160，实际可处理时长还受内存限制 |
+
+口型同步包含 [InsightFace buffalo_l 预训练权重](https://github.com/deepinsight/insightface/blob/master/python-package/docs/model_zoo.md#model-licenses)，仅供非商业研究，商用需另行取得许可。建议使用有权处理的单人正脸素材，避免脸部被遮挡。选择新配音会替换整条原声，过长部分裁掉，过短部分补静音。纯背景音乐或多人声通常不适合口型同步。
+
+1. 点素材库上方的 **AI 视频增强**，拖入视频、选择已有素材或已下载的成片。也可直接从视频任务卡进入。导入文件只会存到本地素材库。
+2. 先试一段 4–6 秒的视频。三个功能可单独开启或组合，执行顺序为口型同步 → 高清修复 → 智能补帧。点 **提交到 Colab** 后，工作台重新检查目标节点和模型，再将这次选中的视频和配音上传到该算力端。原片帧率须在 1–120 fps 内，使用 trycloudflare.com 时单个上传文件限 95 MiB。手机拍摄的旋转视频、奇数尺寸和可识别的变帧率视频会先在本机转换。
+3. 结果作为独立的 MP4 任务保存。下载时核对尺寸、帧率、时长和音轨，失败可重试下载。点击 **增强前后对比**，用同一进度条播放或拖动，勾选 **滑动对比** 可查看局部细节。只播放增强版声音。要继续对比，请保留原始素材或来源任务。增强版也可以继续做本地后期。
+4. 如显存不足，先试 720p 或单独补帧。口型同步的独立环境和权重不会随 Drive 模型缓存恢复。关闭 Colab 后，已下载的成片仍可播放和对比。
+
+```bash
+# 只读检查两种已选能力，不提交 GPU 任务
+python3 colab/smoke_worker.py --require seedvr2 --require rife
+
+# 对已下载的视频任务执行高清修复和补帧
+./h3 enhance --job-id JOB_ID --upscale 1080 --rife --out enhanced.mp4
+
+# 本地文件导入素材库后只做补帧，打印任务 ID 后退出
+./h3 enhance --video original.mp4 --rife --no-wait
+./h3 resume JOB_ID
+
+# 单独同步口型，去掉 --audio 即使用原声
+./h3 enhance --video-id VIDEO_ASSET_ID --latentsync --audio voice.wav --out synced.mp4
+```
 
 ## 本地后期成片
 
@@ -257,6 +319,31 @@ python3 -m pip install -e .  # 首次使用时安装依赖
 ```bash
 ./h3 image --engine sdxl --lora-name sdxl/style.safetensors --lora-strength 0.7 \
   --prompt "A coastal lighthouse in watercolor, pale morning sky" --out styled.png
+```
+
+### 从素材库训练 SD 人物 LoRA
+
+先运行 `./h3 lora check` 和 `./h3 characters --all --json`。在 `portraits.json` 中用真实的本地图片素材 ID 替换示例 ID。
+
+```json
+[
+  {"id": "FRONT_ASSET_ID", "caption": "front view, green apron, flower shop"},
+  {"id": "LEFT_ASSET_ID", "caption": "left profile, blue shirt, outdoor market"}
+]
+```
+
+以下命令会上传图片和说明、使用 GPU 训练。确认有权使用所选图片后再传入 `--consent`。指定 `--character-id` 时，数据集必须包含该人物的主图。启用 Drive 后可加 `--backup`。自定义底模可用 `--checkpoint` 指定。
+
+```bash
+./h3 lora train --dataset portraits.json --engine sdxl --name florist \
+  --trigger lan001 --steps 300 --rank 8 --learning-rate 0.0001 --consent
+```
+
+默认等待训练并下载权重。加 `--no-wait` 可在提交后退出，用 `./h3 resume JOB_ID` 继续跟踪。更换运行时后可用 `./h3 lora install JOB_ID` 安装本地权重。把下例的文件名替换为实际返回的 LoRA 相对路径，底模和触发词与训练时保持一致。
+
+```bash
+./h3 image --engine sdxl --lora-name sdxl/florist_RUN_ID.safetensors --lora-strength 0.7 \
+  --prompt "lan001 person, wearing a blue jacket, walking through a flower market" --out lan.png
 ```
 
 ### 从本地人物档案生成视频
