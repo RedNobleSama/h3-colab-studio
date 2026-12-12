@@ -50,7 +50,7 @@ globalThis.studioEnhance = (() => {
   }
 
   function problem() {
-    if (!worker()) return "请先在工作台顶部填写 Colab 地址。";
+    if (!worker()) return "请先在「连接 Colab」中填写算力地址。";
     if ($("workerToken").value.trim()) return "请先检测算力端，验证新口令。";
     const available = caps();
     if (!available) return "请先检测当前算力端。";

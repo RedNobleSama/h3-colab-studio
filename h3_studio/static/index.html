@@ -10,69 +10,80 @@
   <link rel="stylesheet" href="/static/review.css" />
   <link rel="stylesheet" href="/static/post.css" />
   <link rel="stylesheet" href="/static/enhance.css" />
+  <link rel="stylesheet" href="/static/studio.css" />
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">
-      <div class="brand-mark">H3</div>
-      <div>
-        <div class="brand-title">H3 Colab Studio</div>
-        <div class="brand-sub">本地素材与控制台 · Colab GPU 云端算力</div>
-      </div>
-    </div>
-
-    <div class="colab-bar">
-      <div class="status-dot" id="connDot" title="未连接"></div>
-      <input
-        id="colabUrlInput"
-        type="text"
-        aria-label="Colab 算力地址"
-        placeholder="粘贴 Colab ③ 输出的 https://xxxx.trycloudflare.com 链接"
-        autocomplete="off"
-      />
-      <input id="workerToken" type="password" placeholder="Colab 口令" aria-label="Colab 访问口令" autocomplete="off" title="粘贴第 ③ 步生成的口令后点连接检测。留空复用本地址已存口令。" />
-      <button class="btn btn-primary" id="btnCheckColab">连接检测</button>
-      <button class="btn btn-ghost" id="btnFreeMem" title="卸载 Colab ComfyUI 显存缓存">释放显存</button>
-      <button class="btn btn-ghost" id="btnOpenSettings">⚙ 设置</button>
+    <div class="brand"><div class="brand-mark">H3</div><div class="brand-title">Colab Studio</div></div>
+    <button class="header-action project-open" id="projectOpen"><svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5a1 1 0 0 1 1-1h5l3 3h8a1 1 0 0 1 1 1v11H3V7Zm0 3h18"/></svg><span id="currentProjectName">我的项目</span><span aria-hidden="true">⌄</span></button>
+    <div class="header-tools">
+      <button class="header-action" id="guideOpen" aria-label="使用指南"><svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 9a3 3 0 1 1 4 2.9c-1 .3-1 1.1-1 2.1m0 3h.01"/><circle cx="12" cy="12" r="9.5"/></svg><span>使用指南</span></button>
+      <button class="header-action" id="btnOpenSettings" aria-label="设置"><svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h3m4 0h11M3 17h11m4 0h3"/><circle cx="8" cy="7" r="2"/><circle cx="16" cy="17" r="2"/></svg><span>设置</span></button>
+      <button class="header-action worker-open" id="workerOpen"><span class="status-dot" id="connDot"></span><span id="workerLabel">连接 Colab</span></button>
     </div>
   </header>
-
-  <div class="cap-strip" id="capStrip">
-    <span class="cap-hint" id="gpuSummary" role="status">请运行 <code>colab/H3_Colab_Worker.ipynb</code> 并将链接贴到上方。</span>
-    <div class="cap-badges" id="capBadges"></div>
-  </div>
-
-  <details id="workerAdvice" class="hidden worker-advice"><summary>算力配置建议</summary><div id="workerAdviceBody"></div></details>
-  <section class="project-bar" aria-label="项目管理">
-    <strong>项目</strong>
-    <select id="projectSelect" aria-label="打开已保存的项目"><option value="">打开项目…</option></select>
-    <input type="text" id="projectName" maxlength="80" placeholder="未命名草稿" aria-label="当前项目名称" />
-    <button id="saveProject" class="btn btn-sm btn-secondary">保存项目</button>
-    <button id="copyProject" class="btn-link hidden">另存为</button>
-    <button id="newProject" class="btn-link">新建</button>
-    <button id="removeProject" class="btn-link hidden">删除项目</button>
-    <span class="muted" role="status" id="projectStatus"></span>
-    <label class="project-scope hidden" id="projectScope"><input type="checkbox" id="projectOnly" />只看本项目任务</label>
-  </section>
-  <main class="studio-grid">
+  <dialog class="studio-dialog help-dialog" id="projectDialog" aria-labelledby="projectTitle">
+    <div class="modal-header"><h3 id="projectTitle">我的项目</h3><button class="btn-icon" data-dismiss aria-label="关闭项目管理">×</button></div>
+    <p>保存当前的人物、素材和分镜，方便下次接着做。成品仍在任务记录中。</p>
+    <section class="project-bar" aria-label="项目管理">
+      <label for="projectSelect">打开已有项目</label>
+      <select id="projectSelect" aria-label="打开已保存的项目"><option value="">打开项目…</option></select>
+      <label for="projectName">项目名称</label>
+      <input type="text" id="projectName" maxlength="80" placeholder="未命名草稿" aria-label="当前项目名称" />
+      <button id="saveProject" class="btn btn-sm btn-secondary">保存项目</button>
+      <button id="copyProject" class="btn-link hidden">另存为</button>
+      <button id="newProject" class="btn-link">新建</button>
+      <button id="removeProject" class="btn-link hidden">删除项目</button>
+      <span class="muted" role="status" id="projectStatus"></span>
+      <label class="project-scope hidden" id="projectScope"><input type="checkbox" id="projectOnly" />只看本项目任务</label>
+    </section>
+    <div class="dialog-toasts" role="status"></div>
+  </dialog>
+  <dialog class="studio-dialog help-dialog" id="workerDialog" aria-labelledby="workerTitle">
+    <div class="modal-header"><h3 id="workerTitle">连接 Colab 算力</h3><button class="btn-icon" data-dismiss aria-label="关闭算力设置">×</button></div>
+    <div class="help-body">
+      <div class="step-title"><i>1</i>启动 GPU</div>
+      <p>打开 <a href="https://colab.research.google.com/github/RedNobleSama/h3-colab-studio/blob/main/colab/H3_Quick_Start.ipynb" target="_blank" rel="noopener noreferrer">一键启动笔记本 ↗</a>，选择 L4 或 A100，运行代码单元。使用分步版时运行到第 ③ 步。</p>
+      <div class="step-title"><i>2</i>粘贴本次运行的地址和口令</div>
+      <label>算力地址<input id="colabUrlInput" type="text" placeholder="https://xxxx.trycloudflare.com" autocomplete="off" spellcheck="false" /></label>
+      <label>访问口令<input id="workerToken" type="password" placeholder="Colab 口令" aria-label="Colab 访问口令" autocomplete="off" /></label>
+      <p>地址没变时可以留空，沿用已保存的口令。随机口令可在 Colab 运行 <code>show_colab_token()</code> 再查看。</p>
+      <div class="cap-strip" id="capStrip"><span id="gpuSummary" role="status">尚未连接。连接前可以先准备素材和分镜。</span><div class="cap-badges" id="capBadges"></div></div>
+      <details id="workerAdvice" class="hidden worker-advice"><summary>算力配置建议</summary><div id="workerAdviceBody"></div></details>
+    </div>
+    <div class="dialog-toasts" role="status"></div>
+    <div class="modal-footer">
+      <button class="btn btn-ghost" id="btnFreeMem" title="队列空闲时可卸载已加载的模型">释放显存</button>
+      <button class="btn btn-primary" id="btnCheckColab">连接检测</button>
+      <button class="btn btn-primary hidden" id="workerDone" data-dismiss>返回创作</button>
+    </div>
+  </dialog>
+  <dialog class="studio-dialog help-dialog" id="guideDialog" aria-labelledby="guideTitle">
+    <div class="modal-header"><h3 id="guideTitle">从哪里开始？</h3><button class="btn-icon" data-dismiss aria-label="关闭指南">×</button></div>
+    <div class="help-body">
+      <p>选择下面的入口会切换创作方式。你可以先编辑，再连接 Colab 生成。</p>
+      <button data-route="text"><strong>只有想法，先拍一段</strong><span>选「文字视频」，描述谁在什么地方做什么。先试 10 秒，加入素材会切到参考视频。</span></button>
+      <button data-route="ref"><strong>让同一个人物出镜</strong><span>在人像上点「设为人物」，添加场景图或声音，描述动作。要接着拍已有视频，选中它并勾选「延伸」。</span></button>
+      <button data-route="frames"><strong>指定开头或结尾的画面</strong><span>点击首帧或尾帧位置，再去素材库选图。只选一张也可以生成。</span></button>
+      <button data-route="image"><strong>先用 SD 画人物</strong><span>描述人物长相和服装，提交生图。在满意的成品上点「用作人物参考」，再写动作。</span></button>
+      <button data-route="long"><strong>试试 30 秒连续故事</strong><span>加载一份可编辑的三段示例。先写开头，再推进动作，最后收尾。无需调用外部 AI。</span></button>
+      <p>AI 改写和分镜是可选功能，会把描述及相关图片发往设置中的服务。自行填写分镜只会在提交生成时使用 Colab。</p>
+    </div>
+  </dialog>
+  <nav class="compact-nav" aria-label="工作区"><button data-pane="library">素材库</button><button data-pane="composer" class="active">创作</button><button data-pane="jobs">任务</button></nav>
+  <main class="studio-grid" id="studioGrid" data-pane="composer">
     <!-- Left: Local Asset Library -->
     <section class="panel library-panel">
       <div class="panel-header">
-        <h2>本地素材库</h2>
+        <h2><svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zm-10 9 10 5 10-5M2 16l10 5 10-5"/></svg>素材库</h2>
         <label class="btn btn-sm btn-secondary upload-btn">
-          + 上传素材
+          + 导入
           <input type="file" id="assetFileInput" multiple accept="image/*,video/*,audio/*" hidden />
         </label>
       </div>
 
-      <div class="dropzone" id="dropZone">
-        拖拽图片 / 视频 / 音频到此，自动保存在本地 <code>data/library</code>
-      </div>
+      <button class="dropzone" id="dropZone"><svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5"/></svg><strong>点击或拖入素材</strong><span>图片、视频、音频 · 保存到本机</span></button>
 
-      <div class="library-tools">
-        <button class="btn btn-sm btn-secondary" id="openTraining">训练人物 LoRA</button>
-        <button class="btn btn-sm btn-secondary" id="openEnhance">AI 视频增强</button>
-      </div>
       <div class="filter-row" id="assetFilters">
         <button class="chip active" data-kind="all">全部</button>
         <button class="chip" data-kind="character">人物</button>
@@ -82,286 +93,313 @@
         <button class="chip" data-kind="audio">音频</button>
       </div>
 
+      <div class="hidden pick-hint" id="pickHint" role="status"></div>
       <div class="asset-list" id="assetList"></div>
+      <div class="library-tools">
+        <button class="btn btn-sm btn-secondary" id="openTraining" title="用多张人物图训练可复用的形象"><svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h18v16H3zm0 13 5-5 4 4 4-5 5 6"/><circle cx="9" cy="9" r="1.2"/></svg>训练人物 LoRA</button>
+        <button class="btn btn-sm btn-secondary" id="openEnhance" title="修复、补帧或口型同步"><svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 4 2.5 6.5L18 13l-6.5 2.5L9 22l-2.5-6.5L0 13l6.5-2.5zM18 2v6m-3-3h6"/></svg>视频增强</button>
+      </div>
+
     </section>
 
     <!-- Center: Composer Workspace -->
     <section class="panel composer-panel">
-      <div class="mode-tabs" id="modeTabs">
-        <button class="tab active" data-mode="ref">参考生视频 / 数字人</button>
-        <button class="tab" data-mode="frames">首尾帧生视频</button>
-        <button class="tab" data-mode="text">纯文生视频</button>
-        <button class="tab" data-mode="image" title="P-H3 Image、SDXL 1.0、SD 1.5">生图 / 修图</button>
-      </div>
+      <div class="editor-body" id="editorBody">
+        <div class="panel-header composer-title"><h2>创作台</h2><button id="exampleStory" class="btn-link"><svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 5l11 7-11 7z"/></svg>试用 30 秒示例</button></div>
+        <div class="mode-tabs" id="modeTabs" role="group" aria-label="选择创作方式">
+          <button class="tab active" data-mode="ref" title="参考生视频 / 数字人"><svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h12v14H3zM15 10l6-3v10l-6-3z"/></svg>参考视频</button>
+          <button class="tab" data-mode="frames"><svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h8v14H2zm12 0h8v14h-8z"/></svg>首尾帧</button>
+          <button class="tab" data-mode="text"><svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7V4h16v3M12 4v16m-4 0h8"/></svg>文字视频</button>
+          <button class="tab" data-mode="image"><svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h18v16H3zm0 13 5-5 4 4 4-5 5 6"/><circle cx="9" cy="9" r="1.2"/></svg>生图 / 修图</button>
+        </div>
+        <div class="mode-note" id="modeNote">选一张人物图或场景图，再描述你希望发生的动作。</div>
 
-      <div class="image-engine hidden" id="imgEnginePanel">
-        <label class="param">
-          <span>图片引擎</span>
-          <select id="imgEngineInput">
-            <option value="ph3" selected>P-H3 Image</option>
-            <option value="sdxl">SDXL 1.0</option>
-            <option value="sd15">SD 1.5</option>
-          </select>
-        </label>
-        <label class="param hidden" id="sdCheckpointParam">
-          <span>模型文件（Checkpoint）</span>
-          <select id="sdCheckpointInput" aria-describedby="sdCheckpointHint"></select>
-        </label>
-        <div class="muted" id="sdCheckpointHint" role="status"></div>
-        <label class="param hidden" id="sdLoraParam">SD LoRA（可选）
-          <select id="sdLora"><option value="">不加载</option></select>
-        </label>
-        <label class="param hidden" id="sdLoraWeightParam">LoRA 强度（−2 到 2）
-          <input type="number" min="-2" max="2" step="0.05" value="1" id="sdLoraWeight" />
-        </label>
-      </div>
-
-      <!-- Mode-specific reference area -->
-      <div class="tray-box" id="trayBox">
-        <div class="tray-header">
-          <span id="trayTitle">当前引用素材（点击左侧素材加入；点击标签插入提示词）</span>
-          <button class="btn-link" id="btnClearTray">清空</button>
-        </div>
-        <div class="character-start" id="characterStart">
-          <button class="btn btn-sm btn-secondary" id="btnCreateCharacter">用 SD 生成人物图</button>
-          <span class="muted">选好人物后，点「用作人物参考」回来编排视频。</span>
-        </div>
-        <div class="character-ref hidden" id="characterReference">
-          <img id="characterThumb" alt="人物参考图" />
-          <div class="character-info">
-            <strong id="characterTitle">人物参考</strong>
-            <button class="tag-btn" id="btnCharacterTag" title="在描述中插入人物标签">@图片1</button>
-            <div class="muted" id="characterDescription"></div>
-          </div>
-          <div class="character-actions">
-            <button class="btn btn-sm btn-secondary" id="btnEditCharacter">保存人物档案</button>
-            <button class="btn-link" id="poseVariants">生成角度图</button>
-            <button class="btn-link" id="trainCharacter">训练 LoRA</button>
-            <button class="btn-link" id="btnRemoveCharacter">移除人物</button>
-          </div>
-        </div>
-        <div id="castPanel" class="hidden">
-          <div id="castExtras"></div>
-          <div class="cast-controls">
-            <select id="costarSelect" aria-label="选择配角"></select>
-            <button class="btn btn-sm btn-secondary" id="addCostar">加入配角</button>
-          </div>
-          <div class="muted" id="castSummary"></div>
-        </div>
-        <div class="tray-items" id="trayItems">
-          <div class="empty-hint">暂未选择素材。Ref2VA 支持最多 9 图 / 3 视频 / 3 音频；勾选视频「延伸」可无缝续写原片。</div>
-        </div>
-        <div class="param-warn hidden" role="alert" id="sdTrayWarning">SD 图生图仅支持一张底图。请移除多余的图片，或切换至 P-H3 Image 进行多图编辑。</div>
-      </div>
-
-      <div class="frames-box hidden" id="framesBox">
-        <div class="frame-slot" id="firstSlot">
-          <div class="slot-label">首帧 (First Frame · 0.0s)</div>
-          <div class="slot-body" id="firstSlotBody">从左侧点击图片设为首帧</div>
-        </div>
-        <div class="frame-slot" id="lastSlot">
-          <div class="slot-label">尾帧 (Last Frame · 结束帧)</div>
-          <div class="slot-body" id="lastSlotBody">从左侧点击图片设为尾帧（可选）</div>
-        </div>
-      </div>
-
-      <!-- Prompt Box -->
-      <div class="field">
-        <div class="field-head">
-          <label for="promptInput">创意描述 / 提示词</label>
-          <span class="muted" id="promptHint">支持中文描述 + @图片1 / @视频1 / @音频1 引用，可一键用外部 LLM 改写为 H3 规范英文</span>
-        </div>
-        <textarea
-          id="promptInput"
-          rows="5"
-          placeholder="例如：@图片1 中的女孩坐在午后阳光洒进的咖啡馆窗边，微笑着面向镜头，用温柔的语气说中文台词：「你好呀，今天过得开心吗？」镜头缓缓推进，背景有轻柔的爵士吉他。"
-        ></textarea>
-      </div>
-
-      <label class="field hidden" id="sdNegativeField">
-        <span>负面提示词 <span class="muted">可选</span></span>
-        <textarea id="sdNegativeInput" rows="2" placeholder="描述想避免的内容，例如 blurry, watermark"></textarea>
-      </label>
-
-      <!-- Rewrite action + Final Prompt -->
-      <div class="rewrite-bar">
-        <button class="btn btn-accent" id="btnRewrite">✨ AI 改写为 H3 规范提示词</button>
-        <button class="btn btn-secondary hidden" id="btnManualStoryboard">手动分镜</button>
-        <span class="muted" id="rewriteStatus" role="status">使用设置中的 Gemini / OpenAI 接口，不占用 Colab 显存</span>
-      </div>
-
-      <details class="final-prompt-details" id="finalPromptDetails">
-        <summary>
-          <span id="finalPromptLabel">最终送出提示词（可手动微调，留空则使用上方描述）</span>
-          <span class="badge-count" id="finalWordCount">0 words</span>
-        </summary>
-        <textarea
-          id="finalPromptInput"
-          rows="7"
-          placeholder="点击「AI 改写」后会填充完整 H3 规范提示词，也可直接粘贴现成的英文 H3 提示词..."
-        ></textarea>
-        <div class="details-actions">
-          <button class="btn-link" id="btnClearFinalPrompt">清空最终提示词</button>
-        </div>
-      </details>
-
-      <div id="storyboard" class="storyboard hidden">
-        <div class="field-head">
-          <strong id="storyboardTitle">分镜提示词</strong>
-          <button class="btn-link" id="btnClearStoryboard">清除分镜，恢复共用描述</button>
-        </div>
-        <div id="storyboardRefs" class="muted">分镜内请用 &lt;Picture 1&gt;、&lt;Video 1&gt;、&lt;Audio 1&gt; 引用素材。选定的人物固定为 &lt;Picture 1&gt;，其余素材按描述中 @ 首次出现的顺序编号，无 @ 时按素材槽顺序编号。</div>
-        <div class="param-warn hidden" id="storyboardWarning" role="status">描述、时长或素材已变化。请重新分镜或清除分镜后提交。</div>
-        <div id="storyboardList" class="storyboard-list"></div>
-      </div>
-
-      <!-- Video Params -->
-      <div class="params-grid" id="videoParams">
-        <div class="param param-duration">
-          <div class="param-head">
-            <label for="secondsNumberInput">时长 (<b id="secVal">10</b> 秒)</label>
-            <input type="number" id="secondsNumberInput" class="param-num" min="4" max="150" step="1" value="10" aria-label="视频时长（秒）" />
-          </div>
-          <input type="range" id="secondsInput" min="4" max="150" step="1" value="10" />
-        </div>
-        <label class="param">
-          <span>画幅比例</span>
-          <select id="aspectInput">
-            <option value="16:9">16:9 横屏</option>
-            <option value="9:16">9:16 竖屏</option>
-            <option value="1:1">1:1 方形</option>
-            <option value="4:3">4:3</option>
-            <option value="3:4">3:4</option>
-            <option value="21:9">21:9 电影宽幅</option>
-            <option value="auto">跟随参考/首帧</option>
-          </select>
-        </label>
-        <label class="param">
-          <span>短边分辨率</span>
-          <select id="resInput">
-            <option value="480p">480p（更快）</option>
-            <option value="540p" selected>540p（L4 推荐）</option>
-            <option value="720p">720p（高清较慢）</option>
-          </select>
-        </label>
-        <label class="param">
-          <span>生成引擎</span>
-          <select id="engineInput">
-            <option value="enhanced" selected>SelfLift 增强（放大+语义桥）</option>
-            <option value="lite">Lite 6步原生（仅需 37GB 核心）</option>
-          </select>
-        </label>
-        <label class="param" id="speedParam">
-          <span>采样步数</span>
-          <select id="fastInput">
-            <option value="true" selected>快速模式（8 步：4低+4高）</option>
-            <option value="false">精细模式（12 步：6低+6高）</option>
-          </select>
-        </label>
-        <label class="param" id="intensityParam">
-          <span>动作增强 LoRA</span>
-          <select id="intensityInput">
-            <option value="off" selected>关闭（对话/剧情推荐）</option>
-            <option value="low">低强度 (0.6x)</option>
-            <option value="mid">中强度 (1.0x)</option>
-            <option value="high">高强度 (1.3x 动作/打斗)</option>
-          </select>
-        </label>
-        <label class="param">
-          <span>随机种子 (-1 随机)</span>
-          <input type="number" id="seedInput" value="-1" />
-        </label>
-        <div class="segment-option hidden" id="segmentOption">
-          <label class="segment-toggle">
-            <input type="checkbox" id="segmentedInput" aria-describedby="segmentHint" />
-            <strong>自动分段</strong>
-            <span id="segmentCount" class="badge"></span>
+        <div class="image-engine hidden" id="imgEnginePanel">
+          <label class="param">
+            <span>图片引擎</span>
+            <select id="imgEngineInput">
+              <option value="ph3" selected>P-H3 Image</option>
+              <option value="sdxl">SDXL 1.0</option>
+              <option value="sd15">SD 1.5</option>
+            </select>
           </label>
-          <div id="segmentHint" class="muted">
-            使用 Motion Context 逐段续写，每段单独消耗 GPU 算力，完成后在本地自动拼接。请保持控制台服务和 Colab 运行。
-            <span id="segmentRefHint">分段模式最多使用 8 张参考图。</span>
-            <span id="extendDurationHint" class="hidden">勾选延伸后，所选时长为新增时长，成片包含原片。</span>
+          <span id="imageEngineNote" class="muted"></span>
+        </div>
+
+        <!-- Mode-specific reference area -->
+        <div class="tray-box" id="trayBox">
+          <div class="tray-header">
+            <span id="trayTitle">已选素材</span>
+            <button class="btn-link" id="btnClearTray">清空</button>
           </div>
-          <label id="reviewOption" class="segment-toggle hidden">
-            <input id="reviewInput" type="checkbox" />
-            <strong>逐段审核</strong> 每段完成后暂停，可预览、重拍或确认继续
+          <div class="character-start" id="characterStart">
+            <button class="btn btn-sm btn-secondary" id="chooseMaterial">＋ 选择素材</button>
+            <button class="btn btn-sm btn-secondary" id="btnCreateCharacter">用 SD 生成人物图</button>
+          </div>
+          <div class="character-ref hidden" id="characterReference">
+            <img id="characterThumb" alt="人物参考图" />
+            <div class="character-info">
+              <strong id="characterTitle">人物参考</strong>
+              <button class="tag-btn" id="btnCharacterTag" title="在描述中插入人物标签">@图片1</button>
+              <div class="muted" id="characterDescription"></div>
+            </div>
+            <div class="character-actions">
+              <button class="btn btn-sm btn-secondary" id="btnEditCharacter">保存人物档案</button>
+              <button class="btn-link" id="poseVariants">生成角度图</button>
+              <button class="btn-link" id="trainCharacter">训练 LoRA</button>
+              <button class="btn-link" id="btnRemoveCharacter">移除人物</button>
+            </div>
+          </div>
+          <div id="castPanel" class="hidden">
+            <div id="castExtras"></div>
+            <div class="cast-controls">
+              <select id="costarSelect" aria-label="选择配角"></select>
+              <button class="btn btn-sm btn-secondary" id="addCostar">加入配角</button>
+            </div>
+            <div class="muted" id="castSummary"></div>
+          </div>
+          <div class="tray-items" id="trayItems"></div>
+          <div class="param-warn hidden" role="alert" id="sdTrayWarning">SD 图生图仅支持一张底图。请移除多余的图片，或切换至 P-H3 Image 进行多图编辑。</div>
+        </div>
+
+        <div class="frames-box hidden" id="framesBox">
+          <div class="frame-slot" id="firstSlot"><button class="btn-link pick-slot" aria-label="选择首帧" id="chooseFirst">选图</button>
+            <div class="slot-label">首帧 · 开场画面</div>
+            <div class="slot-body" id="firstSlotBody">从左侧点击图片设为首帧</div>
+          </div>
+          <div class="frame-slot" id="lastSlot"><button class="btn-link pick-slot" aria-label="选择尾帧" id="chooseLast">选图</button>
+            <div class="slot-label">尾帧 · 结束画面</div>
+            <div class="slot-body" id="lastSlotBody">从左侧点击图片设为尾帧（可选）</div>
+          </div>
+        </div>
+
+        <!-- Prompt Box -->
+        <div class="field">
+          <div class="field-head">
+            <label for="promptInput" id="promptTitle">描述画面</label><button class="btn-link" id="useExample">填入示例</button>
+            <span class="muted" id="promptHint">可写中文，点击已选素材的标签插入引用。</span>
+          </div>
+          <textarea
+            id="promptInput"
+            rows="4"
+            placeholder="例如：她推开咖啡馆的门，走到窗边坐下。镜头从身后跟随，阳光照在她的侧脸。"
+          ></textarea>
+        </div>
+
+        <!-- Video Params -->
+        <div id="videoParams">
+          <div class="params-grid basic-video">
+            <div class="param param-duration">
+              <div class="param-head">
+                <label for="secondsNumberInput">时长<span hidden id="secVal">10</span></label>
+                <input type="number" id="secondsNumberInput" class="param-num" min="4" max="150" step="1" value="10" aria-label="视频时长（秒）" /><span>秒</span>
+              </div>
+              <div class="duration-choices"><button type="button" data-duration="10">10s</button><button type="button" data-duration="15">15s</button><button type="button" data-duration="30">30s</button><button type="button" data-duration="60">60s</button></div>
+              <input type="range" aria-label="拖动选择时长" id="secondsInput" min="4" max="150" step="1" value="10" />
+            </div>
+            <label class="param">
+              <span>画幅比例</span>
+              <select id="aspectInput">
+                <option value="16:9">16:9 横屏</option>
+                <option value="9:16">9:16 竖屏</option>
+                <option value="1:1">1:1 方形</option>
+                <option value="4:3">4:3</option>
+                <option value="3:4">3:4</option>
+                <option value="21:9">21:9 电影宽幅</option>
+                <option value="auto">跟随参考/首帧</option>
+              </select>
+            </label>
+            <label class="param">
+              <span>清晰度</span>
+              <select id="resInput">
+                <option value="480p">480p 快速</option>
+                <option value="540p" selected>540p 推荐</option>
+                <option value="720p">720p 高清</option>
+              </select>
+            </label>
+            <label class="param">
+              <span>生成引擎</span>
+              <select id="engineInput">
+                <option value="enhanced" selected>SelfLift 增强</option>
+                <option value="lite">Lite 轻量</option>
+              </select>
+            </label>
+          </div>
+          <div class="segment-option hidden" id="segmentOption">
+            <label class="segment-toggle">
+              <input type="checkbox" id="segmentedInput" aria-describedby="segmentHint" />
+              <strong>自动分段</strong>
+              <span id="segmentCount" class="badge"></span>
+            </label>
+            <div id="segmentHint" class="muted">
+              <span id="segmentExplain">每段接着上一段的结尾拍，完成后自动拼接。</span>
+              <span id="segmentRefHint">最多 8 张参考图。</span>
+              <span id="extendDurationHint" class="hidden">勾选延伸后，所选时长为新增时长，成片包含原片。</span>
+            </div>
+            <div id="timeline" class="timeline"></div>
+            <label id="reviewOption" class="segment-toggle hidden">
+              <input id="reviewInput" type="checkbox" />
+              <strong>逐段审核</strong> 每段完成后暂停，可预览、重拍或确认继续
+            </label>
+          </div>
+          <div class="muted hidden" id="beatHint" role="status"></div>
+          <div class="param-warn hidden" id="secondsWarn">
+            超过 15 秒只生成一个镜头容易重复，建议用增强引擎并开启自动分段。
+          </div>
+        </div>
+
+
+        <!-- Image Params -->
+        <div class="params-grid hidden" id="imageParams">
+          <label class="param" id="imgSizeParam">
+            <span>长边尺寸</span>
+            <select id="imgSizeInput">
+              <option value="1K">1K (1024)</option>
+              <option value="1.3K" selected>1.3K (1344)</option>
+              <option value="1.6K">1.6K (1664)</option>
+              <option value="2K">2K (2048 · P-H3 推荐)</option>
+              <option value="2.7K">2.7K (2720)</option>
+            </select>
           </label>
+          <label class="param">
+            <span>画幅比例</span>
+            <select id="imgAspectInput">
+              <option value="auto" selected>自动（跟随主图 / 1:1）</option>
+              <option value="16:9">16:9</option>
+              <option value="9:16">9:16</option>
+              <option value="1:1">1:1</option>
+              <option value="4:3">4:3</option>
+              <option value="3:4">3:4</option>
+              <option value="21:9">21:9</option>
+            </select>
+          </label>
+          <label class="param hidden" id="sdCountParam">
+            <span>候选图片数量</span>
+            <select id="sdCountInput" aria-describedby="sdCountHint">
+              <option value="1" selected>1 张</option>
+              <option value="2">2 张</option>
+              <option value="3">3 张</option>
+              <option value="4">4 张</option>
+            </select>
+          </label>
+          <label class="param hidden" id="sdDenoiseParam">
+            <span>降噪强度（0.01–1）</span>
+            <input type="number" id="sdDenoiseInput" min="0.01" max="1" step="0.01" value="0.7" />
+            <span>值越小，越接近原图</span>
+          </label>
+          <div class="param-warn hidden" id="sdCountHint">每张图单独排队并使用 GPU。固定种子会逐张加 1，随机种子每张不同。可在任务卡点击「对比本组」选人。</div>
+          <div class="param-warn hidden" id="sdBatchNotice" role="alert"></div>
         </div>
-        <div class="param-warn hidden" id="secondsWarn">
-          ⚠ 单次生成超过 15 秒可能耗尽显存或出现画面漂移。可降低分辨率，或在增强引擎的纯文生视频、参考生视频模式下启用自动分段。
+
+        <!-- Rewrite action + Final Prompt -->
+        <div class="rewrite-bar">
+          <button class="btn btn-accent" id="btnRewrite">AI 改写</button>
+          <button class="btn btn-secondary hidden" id="btnManualStoryboard">手动分镜</button>
+          <span class="muted" id="rewriteStatus" role="status">选用外部 AI 优化描述，也可以直接生成。</span>
         </div>
-      </div>
 
-      <!-- Image Params -->
-      <div class="params-grid hidden" id="imageParams">
-        <label class="param" id="imgSizeParam">
-          <span>长边尺寸</span>
-          <select id="imgSizeInput">
-            <option value="1K">1K (1024)</option>
-            <option value="1.3K" selected>1.3K (1344)</option>
-            <option value="1.6K">1.6K (1664)</option>
-            <option value="2K">2K (2048 · P-H3 推荐)</option>
-            <option value="2.7K">2.7K (2720)</option>
-          </select>
-        </label>
-        <label class="param">
-          <span>画幅比例</span>
-          <select id="imgAspectInput">
-            <option value="auto" selected>自动（跟随主图 / 1:1）</option>
-            <option value="16:9">16:9</option>
-            <option value="9:16">9:16</option>
-            <option value="1:1">1:1</option>
-            <option value="4:3">4:3</option>
-            <option value="3:4">3:4</option>
-            <option value="21:9">21:9</option>
-          </select>
-        </label>
-        <label class="param">
-          <span>随机种子 (-1 随机)</span>
-          <input type="number" id="imgSeedInput" value="-1" />
-        </label>
-        <label class="param hidden" id="sdStepsParam">
-          <span>采样步数（1–100）</span>
-          <input type="number" id="sdStepsInput" min="1" max="100" step="1" value="25" />
-        </label>
-        <label class="param hidden" id="sdCfgParam">
-          <span>提示词引导强度 CFG（0–30）</span>
-          <input type="number" id="sdCfgInput" min="0" max="30" step="any" value="7" />
-        </label>
-        <label class="param hidden" id="sdCountParam">
-          <span>候选图片数量</span>
-          <select id="sdCountInput" aria-describedby="sdCountHint">
-            <option value="1" selected>1 张</option>
-            <option value="2">2 张</option>
-            <option value="3">3 张</option>
-            <option value="4">4 张</option>
-          </select>
-        </label>
-        <label class="param hidden" id="sdDenoiseParam">
-          <span>降噪强度（0.01–1）</span>
-          <input type="number" id="sdDenoiseInput" min="0.01" max="1" step="0.01" value="0.7" />
-          <span>值越小，越接近原图</span>
-        </label>
-        <div class="param-warn hidden" id="sdCountHint">每张图单独排队并使用 GPU。固定种子会逐张加 1，随机种子每张不同。可在任务卡点击「对比本组」选人。</div>
-        <div class="param-warn hidden" id="sdBatchNotice" role="alert"></div>
-      </div>
+        <details class="final-prompt-details" id="finalPromptDetails">
+          <summary>
+            <span id="finalPromptLabel">最终送出提示词（可手动微调，留空则使用上方描述）</span>
+            <span class="badge-count" id="finalWordCount">0 字</span>
+          </summary>
+          <textarea
+            id="finalPromptInput"
+            rows="7"
+            placeholder="点击「AI 改写」后会填充完整 H3 规范提示词，也可直接粘贴现成的英文 H3 提示词..."
+          ></textarea>
+          <div class="details-actions">
+            <button class="btn-link" id="btnClearFinalPrompt">清空最终提示词</button>
+          </div>
+        </details>
 
-      <details class="batch-video" id="videoBatch">
-        <summary>批量生成独立视频</summary>
-        <p class="muted">沿用当前素材、画幅、时长与引擎。每行一条视频描述，单独排队和计费。不会使用上方描述、最终提示词或 AI 改写。</p>
-        <textarea id="videoTakes" rows="4" placeholder="她面向镜头微笑&#10;她走进花店，拿起一束花"></textarea>
-        <button class="btn btn-secondary btn-sm" id="queueVideos">按行提交 2–8 条视频</button>
-        <div id="videoBatchStatus" role="status" class="muted"></div>
-      </details>
+        <div id="storyboard" class="storyboard hidden">
+          <div class="field-head">
+            <strong id="storyboardTitle">分镜提示词</strong>
+            <button class="btn-link" id="btnClearStoryboard">清除分镜</button>
+          </div>
+          <div id="storyboardRefs" class="muted">分镜内请用 &lt;Picture 1&gt;、&lt;Video 1&gt;、&lt;Audio 1&gt; 引用素材。选定的人物固定为 &lt;Picture 1&gt;，其余素材按描述中 @ 首次出现的顺序编号，无 @ 时按素材槽顺序编号。</div>
+          <div class="param-warn hidden" id="storyboardWarning" role="status">描述、时长或素材已变化，请先核对分镜。时长改变后需要重新分镜。
+            <button id="keepStoryboard" class="btn-link">保留这些分镜并更新素材</button>
+          </div>
+          <div id="storyboardList" class="storyboard-list"></div>
+        </div>
+
+        <details id="videoAdvanced" class="panel-drawer">
+          <summary>高级设置<span>画质、动作强度、种子</span></summary>
+          <div class="params-grid">
+            <label class="param" id="speedParam">
+              <span>采样步数</span>
+              <select id="fastInput">
+                <option value="true" selected>快速模式（8 步：4低+4高）</option>
+                <option value="false">精细模式（12 步：6低+6高）</option>
+              </select>
+            </label>
+            <label class="param" id="intensityParam">
+              <span>动作增强 LoRA</span>
+              <select id="intensityInput">
+                <option value="off" selected>关闭（对话/剧情推荐）</option>
+                <option value="low">低强度 (0.6x)</option>
+                <option value="mid">中强度 (1.0x)</option>
+                <option value="high">高强度 (1.3x 动作/打斗)</option>
+              </select>
+            </label>
+            <label class="param">
+              <span>随机种子 (-1 随机)</span>
+              <input type="number" id="seedInput" value="-1" />
+            </label>
+          </div>
+        </details>
+        <details class="panel-drawer hidden" id="imageAdvanced">
+          <summary>图片高级设置<span id="imageAdvancedInfo">随机种子</span></summary>
+          <div class="params-grid">
+            <label class="param hidden" id="sdCheckpointParam">
+              <span>模型文件（Checkpoint）</span>
+              <select id="sdCheckpointInput" aria-describedby="sdCheckpointHint"></select>
+            </label>
+            <div class="muted" id="sdCheckpointHint" role="status"></div>
+            <label class="param hidden" id="sdLoraParam">SD LoRA（可选）
+              <select id="sdLora"><option value="">不加载</option></select>
+            </label>
+            <label class="param hidden" id="sdLoraWeightParam">LoRA 强度（−2 到 2）
+              <input type="number" min="-2" max="2" step="0.05" value="1" id="sdLoraWeight" />
+            </label>
+            <label class="param">
+              <span>随机种子 (-1 随机)</span>
+              <input type="number" id="imgSeedInput" value="-1" />
+            </label>
+            <label class="param hidden" id="sdStepsParam">
+              <span>采样步数（1–100）</span>
+              <input type="number" id="sdStepsInput" min="1" max="100" step="1" value="25" />
+            </label>
+            <label class="param hidden" id="sdCfgParam">
+              <span>提示词引导强度 CFG（0–30）</span>
+              <input type="number" id="sdCfgInput" min="0" max="30" step="any" value="7" />
+            </label>
+          </div>
+          <label class="field hidden" id="sdNegativeField">
+            <span>负面提示词 <span class="muted">可选</span></span>
+            <textarea id="sdNegativeInput" rows="2" placeholder="描述想避免的内容，例如 blurry, watermark"></textarea>
+          </label>
+        </details>
+        <details class="batch-video" id="videoBatch">
+          <summary>批量生成独立视频</summary>
+          <p class="muted">沿用当前素材、画幅、时长与引擎。每行一条视频描述，单独排队和计费。不会使用上方描述、最终提示词或 AI 改写。</p>
+          <textarea id="videoTakes" rows="4" placeholder="她面向镜头微笑&#10;她走进花店，拿起一束花"></textarea>
+          <button class="btn btn-secondary btn-sm" id="queueVideos">按行提交 2–8 条视频</button>
+          <div id="videoBatchStatus" role="status" class="muted"></div>
+        </details>
+      </div>
       <div class="submit-row">
-        <button class="btn btn-primary btn-lg" id="btnGenerate">🚀 提交到 Colab GPU 生成</button>
+        <div class="summary-line" id="submitSummary"></div>
+        <button class="btn btn-primary btn-lg" id="btnGenerate">生成视频</button>
       </div>
     </section>
 
     <!-- Right: Jobs & Local Outputs -->
     <section class="panel jobs-panel">
       <div class="panel-header">
-        <h2>任务与本地成品</h2>
+        <h2><svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 6v6l4 2"/><circle cx="12" cy="12" r="9"/></svg>任务与成品</h2>
         <span class="muted" id="jobsCount">0 条记录</span>
       </div>
       <details id="runSummary"><summary id="usageLabel">运行用时</summary>
@@ -564,24 +602,27 @@
         <div class="settings-section">
           <h4>Colab 算力</h4>
           <label class="segment-toggle"><input type="checkbox" id="autoFree" />切换模型且队列空闲时自动释放显存</label>
-          <p class="muted">在顶部输入第 ③ 步的访问口令，连接成功后只保存到本地密钥文件。换地址时请使用新地址的口令。</p>
+          <p class="muted">在「连接 Colab」中输入访问口令，连接成功后只保存到本地。换地址时请使用新地址的口令。</p>
           <button class="btn-link" id="forgetToken">清除当前地址的口令</button>
-          <h4>1. 外部 LLM 提示词改写（Gemini / OpenAI 兼容）</h4>
+        </div>
+        <div class="settings-section">
+          <h4>1. AI 改写与分镜（选填）</h4>
+          <button type="button" class="btn btn-sm btn-secondary" id="useDeepSeek">填入 DeepSeek 配置</button>
           <label class="field-inline">
             <span>默认改写服务</span>
             <select id="setProvider">
               <option value="gemini">Google Gemini API</option>
-              <option value="openai">OpenAI 兼容接口（OpenAI / DeepSeek / OpenRouter / 本地）</option>
+              <option value="openai">OpenAI 兼容接口（含 DeepSeek）</option>
             </select>
           </label>
 
-          <div class="subcard">
+          <div class="subcard" id="geminiOptions">
             <div class="subcard-head">
               <strong>Gemini</strong>
               <span class="key-pill" id="geminiKeyPill">未设置 Key</span>
             </div>
             <label class="field-stack">
-              <span>API Key（留空保持已存密钥；仅保存在本地 <code>data/secrets.json</code>）</span>
+              <span>API Key（留空沿用本机密钥）</span>
               <div class="inline-row">
                 <input type="password" id="setGeminiKey" placeholder="AIza..." autocomplete="off" />
                 <button class="btn btn-sm btn-ghost" id="btnClearGeminiKey">清除</button>
@@ -598,9 +639,9 @@
             <div class="test-msg" id="geminiTestMsg"></div>
           </div>
 
-          <div class="subcard">
+          <div class="subcard" id="openaiOptions">
             <div class="subcard-head">
-              <strong>OpenAI 兼容端點</strong>
+              <strong>OpenAI 兼容接口</strong>
               <span class="key-pill" id="openaiKeyPill">未设置 Key</span>
             </div>
             <label class="field-stack">
@@ -622,7 +663,7 @@
                 <button class="btn btn-sm btn-secondary" id="btnTestOpenai">验证并拉取模型</button>
               </div>
             </label>
-            <div class="test-msg" id="openaiTestMsg"></div>
+            <p class="muted">选择 DeepSeek 时使用自己的 DeepSeek API Key。验证会发送一条短消息，可能计费。</p><div class="test-msg" id="openaiTestMsg"></div>
           </div>
         </div>
 
@@ -668,6 +709,7 @@
   <script src="/static/review.js"></script>
   <script src="/static/post.js"></script>
   <script src="/static/enhance.js"></script>
+  <script src="/static/studio.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

@@ -11,7 +11,7 @@ from typing import Any
 
 from PIL import Image
 
-from . import cast, enhance, lora_jobs, projects, sd, sequence, storyboard
+from . import cast, continuity, direction, enhance, lora_jobs, projects, sd, sequence, storyboard
 from .comfy_client import COMFY, MONITOR
 from .config import (
     ASSETS_PATH,
@@ -311,6 +311,8 @@ def resolve_video_inputs(req: dict[str, Any], *, include_tail: bool = True) -> t
 
     chosen = {"image": [], "video": [], "audio": []}
     if mode == "frames":
+        if req.get("segmented") and req.get("tray"):
+            raise ValueError("首尾帧分段只使用指定的首图、尾图。要同时添加其他素材，请切换到参考生视频。")
         first_id = req.get("first_id")
         last_id = req.get("last_id")
         if not first_id and not last_id:
@@ -381,6 +383,12 @@ def _segmented(req: dict[str, Any]) -> bool:
 
 def run_rewrite(req: dict[str, Any]) -> dict[str, Any]:
     cfg = load_config()
+    rw = cfg["rewriter"]
+    if "expected_provider" in req and (
+        req["expected_provider"] != rw["provider"]
+        or (rw["provider"] == "openai" and req.get("expected_url") != rw["openai"]["base_url"])
+    ):
+        raise ValueError("改写服务已改变，请刷新页面并重新确认。")
     mode = req.get("mode", "ref")
     if _segmented(req):
         seconds = sequence.duration(req)
@@ -496,6 +504,8 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
 
     if segmented:
         job = sequence.create_job(req, cfg, colab_url, tagged, chosen, task, extend_src, seconds, size)
+        if mode == "frames" and req.get("last_id"):
+            COMFY.ensure_end_guide(colab_url)
         job.update(cast.job_metadata(chosen))
         job.update(project)
         with file_lock(TMP_DIR / f".transfer-{job['id']}.lock"):
@@ -943,6 +953,15 @@ def _run_sequence(job: dict[str, Any]) -> None:
             output = OUTPUTS_DIR / f"{job['id']}_{idx + 1:02d}{suffix}.mp4"
             _download_file(job, output)
             parts[idx]["file"] = output.name
+            # A diagnostic must never interrupt a paid render, replay the job,
+            # or make an otherwise valid clip unavailable to the user.
+            try:
+                previous = [(OUTPUTS_DIR / part["file"], part["frames"]) for part in parts[:idx]]
+                check = continuity.inspect_segment(output, parts[idx]["frames"], previous)
+                if check.get("available"):
+                    parts[idx]["continuity"] = check
+            except Exception:
+                logger.warning("第 %d 段未能完成画面检查，本次生成继续。", idx + 1)
             updates = {"segments": parts, "remote_output": None, "stop_after_segment": None}
             if job.get("review"):
                 updates.update(status="review")
@@ -1030,6 +1049,31 @@ def recover_jobs() -> None:
             _start_transfer(job)
 
 
+def suggest_segment(job_id: str, req: dict[str, Any]) -> dict[str, Any]:
+    """Suggest a continuation of the chosen take, without mutating the job."""
+    if not isinstance(req, dict) or req.get("consent") is not True:
+        raise ValueError("请先确认发送本段末尾画面和分镜文字。")
+    job = _get_job(job_id)
+    index, revision = req.get("segment_index"), req.get("revision")
+    if (not job.get("segmented") or job.get("status") != "review"
+            or type(index) is not int or index != job["segment_index"]
+            or type(revision) is not int or revision != job.get("review_revision", 0)
+            or not 0 <= index < len(job["segments"]) - 1):
+        raise ValueError("仅可在审核时为下一段生成建议，请刷新任务。")
+    config = load_config()
+    rw = config["rewriter"]
+    if (req.get("provider") != rw["provider"]
+            or (rw["provider"] == "openai" and req.get("base_url") != rw["openai"]["base_url"])):
+        raise ValueError("改写服务已改变，请刷新页面并重新确认。")
+    assets = {a["id"]: a for a in list_assets()}
+    parts = job["segments"]
+    parts[index] = sequence.select_take(parts[index], req.get("file"))
+    parts[index+1]["prompt"] = sequence.validate_part_prompt(job, index+1, req.get("next_prompt"), assets)
+    result = direction.suggest_next(job, config)
+    result["prompt"] = sequence.validate_part_prompt(job, index+1, result["prompt"], assets)
+    return result
+
+
 def review_segment(job_id: str, req: dict[str, Any]) -> dict[str, Any]:
     """Commit the decision before starting any transfer or remote submission."""
     if not isinstance(req, dict) or req.get("action") not in ("approve", "retake", "restore"):
@@ -1051,6 +1095,11 @@ def review_segment(job_id: str, req: dict[str, Any]) -> dict[str, Any]:
         assets = {a["id"]: a for a in load_json(ASSETS_PATH, [])}
         current = job["segments"][index]
         final = index == len(job["segments"]) - 1
+        if "next_prompt" in req:
+            if action != "approve" or final:
+                raise ValueError("只能在通过当前段时修改下一段。")
+            job["segments"][index+1]["prompt"] = sequence.validate_part_prompt(
+                job, index+1, req["next_prompt"], assets)
         if action == "retake":
             updated = sequence.retake(job, index, req, assets)
         else:

@@ -1,0 +1,214 @@
+/* View helpers for the same draft on desktop and compact displays. */
+globalThis.studioUI = (() => {
+  const example = [
+    "清晨的咖啡馆，穿绿色围裙的短发店员推开玻璃门，走到吧台，拿起一只白瓷杯。镜头从身后跟随。",
+    "店员把白瓷杯放在咖啡机下，按下开关。镜头靠近杯口，浓缩咖啡缓缓流入杯中。",
+    "咖啡停止流出，店员拿起白瓷杯，走到窗边，把咖啡放在客人面前，微笑着说「早上好」。镜头停在升起的热气上。",
+  ];
+  const notes = {
+    ref: "从素材库选图片、视频或声音，再描述你想拍的动作。",
+    frames: "选一张开场图或结束图，也可以两张都选。用文字描述中间的变化。",
+    text: "只写描述就能生成。点素材会自动切到「参考视频」，保留这段文字。",
+    image: "直接描述想画的内容，或先选底图再写修改要求。成品可用作视频人物。",
+  };
+  function pane(name) {
+    $("studioGrid").dataset.pane = name;
+    document.querySelectorAll(".compact-nav button").forEach(button => {
+      const active = button.dataset.pane === name;
+      button.classList.toggle("active", active);
+      button.setAttribute("aria-pressed", active);
+    });
+  }
+
+  function project() {
+    $("currentProjectName").textContent = $("projectName").value.trim() || "我的项目";
+  }
+
+  function connect(message) {
+    if (!$("workerDialog").open) $("workerDialog").showModal();
+    if (message) toast(message, "err");
+  }
+
+  function connection(info, error) {
+    $("workerLabel").textContent = info ? "Colab 已连接" : error ? "重新连接" : "连接 Colab";
+    $("workerDone").classList.toggle("hidden", !info);
+    $("workerOpen").title = info?.gpu || error || "设置算力地址和口令";
+  }
+
+  function storyHint() {
+    const hint = $("beatHint");
+    hint.classList.toggle("hidden", !state.segmented);
+    if (!state.segmented) return;
+    const count = segmentCount(clampSeconds($("secondsNumberInput").value || $("secondsInput").value));
+    const segments = state.storyboard?.segments;
+    const shared = !state.rewriteSource && $("finalPromptInput").value.trim();
+    const beats = segments ? segments.map(s => s.prompt.trim()) : shared ? [] : storyBeats($("promptInput").value, count);
+    const duplicate = beats.some((s, i) => s && s === beats[i - 1]);
+    const missing = beats.filter(Boolean).length < count;
+    hint.classList.toggle("caution", duplicate || (missing && !!segments));
+    hint.textContent = duplicate ? "相邻两段描述相同，动作可能重复。建议让下一段接着前一段推进。"
+      : segments ? (missing ? "还有空白分镜，请在下方补充每段动作。" : "将使用下方分镜，可逐段修改。")
+      : !missing ? `将按行分成 ${count} 段。点「手动分镜」预览和修改。`
+      : `当前各段共用描述，动作可能重复。${shared ? "点「手动分镜」分别写动作。" : `建议分 ${count} 行写清动作进展，或用 AI 分镜。`}`;
+  }
+
+  function refresh(seconds = clampSeconds($("secondsNumberInput").value || $("secondsInput").value)) {
+    const mode = state.mode;
+    const img = mode === "image";
+    $("modeNote").textContent = usingCharacter() ? "已选主角。直接写动作和对白，想换场景可再加一张背景图。" : notes[mode];
+    $("promptTitle").textContent = img ? "描述图片" : state.segmented ? "写下故事" : "描述画面";
+    $("trayTitle").textContent = img ? (usingSD() ? "底图（可选，限 1 张）" : "参考图（可选）") : usingCharacter() || state.tray.length ? "已选素材" : "添加参考素材";
+    $("btnClearTray").classList.toggle("hidden", !usingCharacter() && !state.tray.length);
+    $("pickHint").classList.toggle("hidden", !state.frameTarget);
+    $("pickHint").textContent = state.frameTarget === "lastId" ? "选一张图作为尾帧" : "选一张图作为首帧";
+    $("firstSlot").classList.toggle("picking", state.frameTarget === "firstId");
+    $("lastSlot").classList.toggle("picking", state.frameTarget === "lastId");
+    const aspect = $(img ? "imgAspectInput" : "aspectInput").value;
+    const format = aspect === "auto" ? "自动画幅" : aspect;
+    const count = segmentCount(seconds);
+    $("submitSummary").textContent = img
+      ? [IMAGE_ENGINES[imageEngine()].label, format, usingSD() ? `${$("sdCountInput").value || 1} 张` : $("imgSizeInput").value].join(" · ")
+      : [`${seconds} 秒`, format, $("resInput").value, state.segmented && $("reviewInput").checked ? "逐段审核" : ""].filter(Boolean).join(" · ");
+    document.querySelectorAll("[data-duration]").forEach(button => {
+      const active = +button.dataset.duration === seconds;
+      button.classList.toggle("active", active);
+      button.setAttribute("aria-pressed", active);
+    });
+    document.querySelectorAll("#modeTabs .tab").forEach(tab => tab.setAttribute("aria-pressed", tab.dataset.mode === mode));
+    $("segmentExplain").textContent = !state.segmented ? "关闭后将一次生成整段，容易重复。"
+      : mode === "frames" && state.lastId ? "每段延续上一段，最后一段向尾帧画面靠近。"
+      : "每段延续上一段的结尾，完成后自动拼接。";
+    const timeline = $("timeline");
+    timeline.classList.toggle("hidden", !state.segmented);
+    if (state.segmented && timeline.dataset.seconds !== String(seconds)) {
+      timeline.dataset.seconds = String(seconds);
+      const frames = Math.round(seconds * 24);
+      let start = 0;
+      timeline.innerHTML = Array.from({length: count}, (_, i) => {
+        const end = start + Math.floor(frames / count) + (i < frames % count ? 1 : 0);
+        const range = `${+(start / 24).toFixed(2)}–${+(end / 24).toFixed(2)} 秒`;
+        start = end;
+        return `<span title="第 ${i+1} 段 · ${range}">${count <= 4 ? range : i + 1}</span>`;
+      }).join("");
+    }
+  }
+
+  function examplePrompt() {
+    if (state.mode === "image") return usingSD()
+      ? "portrait of an adult barista, short black hair, green apron, soft window light, neutral background"
+      : "一位短发咖啡师，穿绿色围裙，面对镜头微笑。简洁背景，柔和的自然光，半身人像。";
+    if (!state.segmented) return state.mode === "ref"
+      ? "主角走到窗边，拿起白瓷杯，望向街道。镜头缓缓推近，阳光落在侧脸上。" : example[0];
+    const count = segmentCount(clampSeconds($("secondsNumberInput").value || $("secondsInput").value));
+    if (count === 3) return example.join("\n");
+    const actions = [
+      "清晨的咖啡馆，穿绿色围裙的短发店员推开玻璃门，风铃轻响。",
+      "镜头跟随店员走到吧台，她拉开窗帘，让阳光照进屋里。",
+      "店员看向窗边的客人，听到点单后微笑点头。",
+      "店员转身取出咖啡豆，倒入磨豆机。",
+      "磨好的咖啡粉落进手柄，店员用压粉器轻轻压实。",
+      "她把手柄旋入咖啡机，镜头随手腕的转动向上抬。",
+      "她拿起白瓷杯，放在咖啡机出液口下方，按下开关。",
+      "镜头移近，深褐色的咖啡流入杯中，金色油脂浮上表面。",
+      "咖啡停止流出。她把杯子放到托盘上，添上一块饼干。",
+      "她端着托盘穿过咖啡馆，镜头退到窗边，客人抬起头。",
+      "她把咖啡放在客人面前，微笑着说「早上好」。镜头停在升起的热气上。",
+    ];
+    return storyBeats(actions.join("\n"), count).map(beat => beat.replaceAll("\n", "")).join("\n");
+  }
+
+  function fillExample(long) {
+    const img = state.mode === "image";
+    const switching = long && img;
+    const previous = switching ? mediaDrafts.get("video")?.prompt : $("promptInput").value;
+    const final = switching ? promptDrafts.get("video")?.text : $("finalPromptInput").value;
+    const board = (long || !img) && state.storyboard;
+    if ((previous || final || board) && !confirm("示例会替换当前描述、最终提示词和相关分镜。确定继续吗？")) return;
+    if (long && $("btnRewrite").disabled) return toast("请等本次 AI 请求结束再试。");
+    if (long) {
+      setMode("text");
+      $("engineInput").value = "enhanced";
+      state.segmentPreference = true;
+      syncSecondsUI(30);
+      updateEngineUI();
+    }
+    if (board) setStoryboard(null);
+    $("btnClearFinalPrompt").click();
+    $("promptInput").value = examplePrompt();
+    if (long) createManualStoryboard();
+    else {
+      updateStoryboardWarning();
+      $("promptInput").focus();
+    }
+  }
+
+  function pick(target) {
+    state.frameTarget = target;
+    if (target) {
+      document.querySelector('#assetFilters [data-kind="image"]').click();
+      renderFrames();
+    }
+    pane("library");
+    $("dropZone").focus();
+    if (!state.assets.some(asset => !target || asset.kind === "image")) $("assetFileInput").click();
+    else if (!target) {
+      document.querySelector('#assetFilters [data-kind="all"]').click();
+      toast("在素材库点击图片、视频或音频即可选用。");
+    }
+  }
+
+  function settings() {
+    const compatible = $("setProvider").value === "openai";
+    $("geminiOptions").classList.toggle("hidden", compatible);
+    $("openaiOptions").classList.toggle("hidden", !compatible);
+  }
+
+  function init() {
+    for (const id of ["project", "guide"]) $(id + "Open").onclick = () => $(id + "Dialog").showModal();
+    $("projectName").oninput = project;
+    $("workerOpen").onclick = () => connect();
+    $("dropZone").onclick = () => $("assetFileInput").click();
+    $("chooseFirst").onclick = () => pick("firstId");
+    $("chooseLast").onclick = () => pick("lastId");
+    $("chooseMaterial").onclick = () => pick(null);
+    $("exampleStory").onclick = () => fillExample(true);
+    $("useExample").onclick = () => fillExample(false);
+    document.querySelectorAll("[data-dismiss]").forEach(btn => btn.onclick = () => btn.closest("dialog").close());
+    document.querySelectorAll(".compact-nav button").forEach(btn => btn.onclick = () => pane(btn.dataset.pane));
+    document.querySelectorAll("[data-duration]").forEach(btn => btn.onclick = () => syncSecondsUI(btn.dataset.duration));
+    document.querySelectorAll("[data-route]").forEach(btn => btn.onclick = () => {
+      $("guideDialog").close();
+      if (btn.dataset.route === "long") return fillExample(true);
+      if (btn.dataset.route === "image") $("btnCreateCharacter").click();
+      else setMode(btn.dataset.route);
+      $("editorBody").scrollTop = 0;
+    });
+    for (const id of ["aspectInput", "resInput", "imgAspectInput", "imgSizeInput"]) {
+      $(id).addEventListener("change", () => refresh());
+    }
+    $("setProvider").onchange = settings;
+    for (const key of ["Gemini", "Openai"]) {
+      $("set" + key + "Key").oninput = () => {
+        if (!$("set" + key + "Key").value) return;
+        state["clear" + key + "Key"] = false;
+        $(key.toLowerCase() + "KeyPill").textContent = "保存后更新";
+      };
+    }
+    $("setOpenaiBase").oninput = () => {
+      $("setOpenaiKey").value = "";
+      $("openaiKeyPill").textContent = "新地址请重新填写 Key";
+      $("openaiTestMsg").textContent = "";
+    };
+    $("useDeepSeek").onclick = () => {
+      $("setProvider").value = "openai";
+      settings();
+      const base = $("setOpenaiBase");
+      if (base.value.trim().replace(/\/+$/, "") !== "https://api.deepseek.com") base.oninput();
+      base.value = "https://api.deepseek.com";
+      $("setOpenaiModel").value = "deepseek-flash";
+      $("setOpenaiKey").focus();
+    };
+    pane("composer");
+  }
+  return {init, refresh, connection, project, settings, pane, connect, storyHint};
+})();

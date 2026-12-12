@@ -88,6 +88,7 @@ def build_enhanced_video_workflow(
     intensity: str = "off",
     seed: Any = -1,
     extend_tail_remote: str | None = None,
+    last_frame_remote: str | None = None,
 ) -> tuple[dict[str, Any], int, int, int]:
     """Build full MiniMax H3 workflow (SelfLift + Semantic Bridge + LoRAs + optional Motion Context).
 
@@ -190,6 +191,24 @@ def build_enhanced_video_workflow(
             },
         }
         images_out, audio_out = ["mt", 0], ["mt", 1]
+
+    if last_frame_remote:
+        # H3 rounds length up to 17k+5. The stock last_frame input would
+        # anchor a discarded frame whenever the final cut has grid padding.
+        # AddGuide takes a zero-based pixel frame index *before* context trim.
+        # Append it after Motion Context, retaining both the head and the refs.
+        wf["end_image"] = {"class_type": "LoadImage", "inputs": {"image": last_frame_remote}}
+        wf["end_guide"] = {
+            "class_type": "MiniMaxH3AddGuide",
+            "inputs": {
+                "positive": wf[N_SAMPLER]["inputs"]["positive"],
+                "latent": [N_COND, 1],
+                "vae": [N_VAE, 0],
+                "image": ["end_image", 0],
+                "frame_idx": round(seconds * FPS) - 1,
+            },
+        }
+        wf[N_SAMPLER]["inputs"]["positive"] = ["end_guide", 0]
 
     wf["cv"] = {"class_type": "CreateVideo", "inputs": {"images": images_out, "audio": audio_out, "fps": float(FPS)}}
     wf["sv"] = {

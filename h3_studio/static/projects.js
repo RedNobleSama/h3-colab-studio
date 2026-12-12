@@ -43,6 +43,7 @@ globalThis.studioProjects = (() => {
   function bind(id, rev) {
     state.projectId = id || null;
     revision = rev || null;
+    globalThis.studioUI?.project();
     for (const key of ["copyProject", "removeProject", "projectScope"]) $(key).classList.toggle("hidden", !id);
     if (!id) $("projectOnly").checked = false;
     renderJobs();
@@ -93,7 +94,9 @@ globalThis.studioProjects = (() => {
     state.rewriteSource = final?.source || null;
     state.storyboard = null;
     $("reviewInput").checked = !!data.review;
-    $("segmentedInput").checked = !!data.segmented;
+    const video = media.get("video");
+    const enabled = data.mode === "image" ? video?.segmented : data.segmented;
+    state.segmentPreference = values.engineInput === "enhanced" && values.secondsNumberInput > 15 ? enabled ?? null : null;
     syncSecondsUI(values.secondsNumberInput);
     updateEngineUI();
     setMode(data.mode);

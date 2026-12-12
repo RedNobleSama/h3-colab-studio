@@ -17,6 +17,8 @@ const state = {
   colabInfo: null,
   rewriteSource: null,
   segmented: false,
+  segmentPreference: null,
+  frameTarget: null,
   storyboard: null,
 };
 
@@ -40,7 +42,7 @@ function toast(msg, kind = "") {
   const el = document.createElement("div");
   el.className = `toast ${kind}`;
   el.textContent = msg;
-  $("toasts").appendChild(el);
+  (document.querySelector?.("dialog[open] .dialog-toasts") || $("toasts")).appendChild(el);
   setTimeout(() => el.remove(), 4200);
 }
 
@@ -88,6 +90,7 @@ function onColabUrlChanged() {
 }
 
 function renderColabStatus(info, errMsg = "") {
+  globalThis.studioUI?.connection(info, errMsg);
   updateCheckpoints(info?.capabilities);
   globalThis.studioEnhance?.updateWorker(errMsg);
   $("workerAdvice").classList.toggle("hidden", !info?.advice?.length);
@@ -106,7 +109,7 @@ function renderColabStatus(info, errMsg = "") {
     } else if ($("colabUrlInput").value.trim()) {
       summary.textContent = "当前地址尚未检测。提交成功后会自动保存该地址。";
     } else {
-      summary.innerHTML = '请运行 <code>colab/H3_Colab_Worker.ipynb</code> 并将链接贴到上方。';
+      summary.textContent = "尚未连接。连接前可以先准备素材和分镜。";
     }
     return;
   }
@@ -123,6 +126,7 @@ function renderColabStatus(info, errMsg = "") {
     ["P-H3 生图/修图", "ph3_image"],
     ["Stable Diffusion", "sd_image"],
   ];
+  if ("end_guide" in caps) list.push(["分段尾帧引导", "end_guide"]);
   if (caps.seedvr2) list.push(["SeedVR2 修复", "seedvr2"]);
   if (caps.rife) list.push(["RIFE 补帧", "rife"]);
   if (caps.latentsync) list.push(["口型同步", "latentsync"]);
@@ -198,15 +202,23 @@ async function importAsset(file) {
 }
 
 async function uploadFiles(files) {
+  const chosen = state.frameTarget && state.mode === "frames" && files.length === 1
+    ? {project: state.projectId, slot: state.frameTarget, before: state[state.frameTarget]} : null;
+  let imported;
   for (const file of files) {
     try {
-      await importAsset(file);
+      imported = await importAsset(file);
       toast(`已导入本地素材：${file.name}`, "ok");
     } catch (e) {
       toast(`${file.name}: ${e.message}`, "err");
     }
   }
   await loadAssets().catch((e) => toast(e.message, "err"));
+  if (chosen && state.mode === "frames" && chosen.project === state.projectId &&
+      chosen.slot === state.frameTarget && chosen.before === state[chosen.slot] &&
+      imported?.kind === "image" && state.assets.some(a => a.id === imported.id)) {
+    onAssetClick(imported);
+  }
 }
 
 function renderAssets() {
@@ -215,9 +227,9 @@ function renderAssets() {
   const scenes = state.assetFilter === "scene";
   const filtered = state.assets.filter((a) => characters ? !!a.character_profile : scenes ? !!a.scene_name : state.assetFilter === "all" || a.kind === state.assetFilter);
   if (!filtered.length) {
-    const hint = characters ? "还没有人物档案。在参考生视频中选好人物，点击「保存人物档案」即可在这里复用。"
+    const hint = characters ? "还没有人物档案。在参考视频中选好人物，点击「保存人物档案」即可在这里复用。"
       : scenes ? "在图片卡下点「存为场景」，即可在这里选择场景图。"
-      : "暂无素材，点击上方按钮或直接拖拽文件导入。";
+      : state.assets.length ? "当前分类暂无素材，试试切回「全部」。" : "素材库还是空的。暂时没有素材？试试「文字视频」。";
     list.innerHTML = `<div class="empty-hint" style="grid-column:1/-1;text-align:center;padding:24px 8px;">${hint}</div>`;
     return;
   }
@@ -226,7 +238,14 @@ function renderAssets() {
     const card = document.createElement("div");
     card.className = "asset-card";
     const profile = a.character_profile;
-    card.title = characters ? profile.description || "点击用作视频人物参考" : "点击添加到当前创作槽";
+    card.tabIndex = 0;
+    card.title = characters ? profile.description || "点击用作视频人物参考" : "点击添加到当前创作";
+    card.addEventListener("keydown", ev => {
+      if (ev.target === card && (ev.key === "Enter" || ev.key === " ")) {
+        ev.preventDefault();
+        card.click();
+      }
+    });
     const thumbHtml = a.thumb
       ? `<img class="asset-thumb" src="/media/thumbs/${encodeURIComponent(a.thumb)}" loading="lazy" />`
       : `<div class="asset-audio-thumb">${a.kind === "audio" ? "🎵" : "🎬"}</div>`;
@@ -244,7 +263,7 @@ function renderAssets() {
         <div class="asset-info">${escapeHtml(subInfo)}</div>
       </div>
     `;
-    if ((state.mode === "ref" || characters) && a.kind === "image") {
+    if ((state.mode === "ref" || state.mode === "text") && a.kind === "image") {
       const role = document.createElement("button");
       role.className = "asset-character";
       role.disabled = usingCharacter() && a.id === state.characterId;
@@ -272,22 +291,26 @@ function renderAssets() {
         toast(e.message, "err");
       }
     });
-    card.addEventListener("click", () => characters ? selectCharacter(a) : onAssetClick(a));
+    card.addEventListener("click", () => characters && state.mode !== "frames" && state.mode !== "image" ? selectCharacter(a) : onAssetClick(a));
     list.appendChild(card);
   }
 }
 
 function onAssetClick(asset) {
   if (state.mode === "text") {
-    toast("纯文生视频模式不需要素材，可切换到「参考生视频」或「首尾帧」", "");
-    return;
+    const restore = state.tray.length || state.characterId;
+    setMode("ref");
+    toast(restore ? "已恢复之前选好的参考素材，请核对后生成。" : "已切换到参考视频，原描述已保留。", "ok");
   }
   if (state.mode === "frames") {
     if (asset.kind !== "image") {
       toast("首尾帧模式仅支持图片素材", "err");
       return;
     }
-    if (!state.firstId) {
+    if (state.frameTarget) {
+      state[state.frameTarget] = asset.id;
+      state.frameTarget = null;
+    } else if (!state.firstId) {
       state.firstId = asset.id;
     } else if (!state.lastId && state.firstId !== asset.id) {
       state.lastId = asset.id;
@@ -295,6 +318,7 @@ function onAssetClick(asset) {
       state.firstId = asset.id;
     }
     renderFrames();
+    globalThis.studioUI?.pane("composer");
     return;
   }
   if (state.mode === "image" && asset.kind !== "image") {
@@ -310,6 +334,7 @@ function onAssetClick(asset) {
     return;
   }
   state.tray.push({ id: asset.id, extend: false, use_audio: true });
+  globalThis.studioUI?.pane("composer");
   renderTray();
 }
 
@@ -339,6 +364,7 @@ function castIds() {
 }
 
 function videoReferences() {
+  if (state.mode !== "ref") return { tray: [] };
   if (!usingCharacter()) return { tray: state.tray };
   const character = state.assets.find((a) => a.id === state.characterId);
   return {
@@ -433,6 +459,7 @@ async function updateProfile(remove = false) {
 }
 
 function renderTray() {
+  globalThis.studioUI?.refresh();
   updateStoryboardWarning();
   $("segmentRefHint").classList.toggle("hidden", state.mode !== "ref");
   $("extendDurationHint").classList.toggle("hidden", state.mode !== "ref" || !state.tray.some((t) => t.extend));
@@ -460,10 +487,10 @@ function renderTray() {
     box.innerHTML = character
       ? `<div class="empty-hint">可继续添加场景图（@图片${castIds().length + 1}）、动作视频或声音参考。</div>`
       : usingSD()
-      ? '<div class="empty-hint">当前为文生图。点击左侧的一张图片可切换为图生图。</div>'
+      ? '<div class="empty-hint">留空可直接生图。选择一张底图可修改现有画面。</div>'
       : state.mode === "image"
-        ? '<div class="empty-hint">留空为文生图 (T2I)；从左侧添加图片可修图/融合（第 1 张为待编辑主图，最多 8 张）。</div>'
-        : '<div class="empty-hint">暂未选择素材。Ref2VA 支持最多 9 图 / 3 视频 / 3 音频；勾选视频「延伸」可无缝续写原片。</div>';
+        ? '<div class="empty-hint">添加图片可修图或融合。第一张为主图，最多 8 张。</div>'
+        : '<div class="empty-hint">点图片上的「设为人物」固定主角。选视频后勾选「延伸」可续拍。</div>';
     return;
   }
 
@@ -515,16 +542,18 @@ function renderTray() {
 }
 
 function renderFrames() {
+  updateStoryboardWarning();
+  globalThis.studioUI?.refresh();
   const map = Object.fromEntries(state.assets.map((a) => [a.id, a]));
   const renderSlot = (elId, aid, clearFn) => {
     const el = $(elId);
     const a = aid ? map[aid] : null;
     if (!a) {
-      el.textContent = elId === "firstSlotBody" ? "从左侧点击图片设为首帧" : "从左侧点击图片设为尾帧（可选）";
+      el.textContent = state.frameTarget === (elId === "firstSlotBody" ? "firstId" : "lastId") ? "请在素材库中点击图片" : "未选图片";
       return;
     }
     el.innerHTML = `
-      <img src="/media/thumbs/${encodeURIComponent(a.thumb || "")}" />
+      <img alt="" src="${a.thumb ? "/media/thumbs/" + encodeURIComponent(a.thumb) : "/media/library/" + encodeURIComponent(a.file)}" />
       <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(a.name)}</span>
       <button class="btn-link">清除</button>
     `;
@@ -560,6 +589,8 @@ function updateCheckpoints(caps) {
   if (previous && !choices.has(previous)) globalThis.studioCast?.modelOption(select, previous);
   const hint = $("sdCheckpointHint");
   const missing = caps?.sd_image === false;
+  $("imageEngineNote").textContent = missing ? "算力端缺少 SD 模型，请检查连接和模型配置。" : "画人物可先用默认参数。自定义模型和 LoRA 在图片高级设置中。";
+  $("imageEngineNote").classList.toggle("caution", missing);
   hint.classList.toggle("param-warn", missing);
   hint.textContent = missing
     ? "未检测到可用的 SD 环境。请在 Colab 第 ② 步下载模型，再启动后端并重新检测。"
@@ -573,13 +604,13 @@ const defaultHint = $("promptHint").textContent;
 const defaultPlaceholder = $("promptInput").placeholder;
 
 function updateImageCount() {
+  globalThis.studioUI?.refresh();
   const count = Number($("sdCountInput").value || 1);
   const batch = usingSD() && count > 1;
   $("sdCountHint").classList.toggle("hidden", !batch);
   $("sdBatchNotice").classList.toggle("hidden", !usingSD() || !$("sdBatchNotice").textContent);
   if (state.mode === "image" && !$("btnGenerate").disabled) {
-    const label = IMAGE_ENGINES[imageEngine()].label;
-    $("btnGenerate").textContent = batch ? `提交到 Colab ${label} 生成 ${count} 张候选图` : `🎨 提交到 Colab ${label} 生成图片`;
+    $("btnGenerate").textContent = batch ? `生成 ${count} 张候选图` : "生成图片";
   }
 }
 
@@ -598,9 +629,11 @@ function updateImageUI() {
     $("finalPromptDetails").open = !!field.value;
     updateWordCount();
     promptContext = context;
-    $("rewriteStatus").textContent = "使用设置中的 Gemini / OpenAI 接口，不占用 Colab 显存";
+    $("rewriteStatus").textContent = "可选，使用设置中的外部 AI 服务。";
   }
   $("imgEnginePanel").classList.toggle("hidden", !image);
+  $("imageAdvanced").classList.toggle("hidden", !image);
+  $("imageAdvancedInfo").textContent = sd ? "模型、LoRA、负面提示词、种子" : "随机种子";
   $("imgSizeParam").classList.toggle("hidden", sd);
   $("sdLoraWeightParam").classList.toggle("hidden", !sd || !$("sdLora").value);
   for (const id of ["sdCheckpointParam", "sdCheckpointHint", "sdLoraParam", "sdStepsParam", "sdCfgParam", "sdCountParam", "sdNegativeField"]) {
@@ -611,9 +644,13 @@ function updateImageUI() {
   $("promptInput").placeholder = usingCharacter() ? "例如：她推开花店的玻璃门，转身向镜头微笑，用中文说「早上好」。镜头从中景缓缓推近。"
     : sd ? "例如：portrait of an adult florist, short black hair, green apron, plain background, soft daylight" : defaultPlaceholder;
   $("finalPromptInput").placeholder = sd ? "可直接粘贴 SD 英文提示词，留空则使用上方描述" : "点击「AI 改写」或粘贴 H3 规范提示词";
-  if (!state.segmented) $("btnRewrite").textContent = sd ? "✨ AI 改写为 SD 英文提示词" : "✨ AI 改写为 H3 规范提示词";
+  if (!state.segmented) $("btnRewrite").textContent = sd ? "AI 改写为英文" : "AI 改写";
   if (image) {
-    $("trayTitle").textContent = sd ? "底图（可选，限 1 张）" : "参考图（留空=文生图，第 1 张为待编辑主图，最多 8 张）";
+    $("trayTitle").textContent = sd ? "底图（可选，限 1 张）" : "参考图（可选）";
+    if (!sd) {
+      $("imageEngineNote").textContent = "适合多图融合和修图。要用 SD 画人物，请选 SDXL 或 SD 1.5。";
+      $("imageEngineNote").classList.remove("caution");
+    }
     updateImageCount();
     updateCheckpoints(state.colabInfo?.capabilities);
   }
@@ -624,7 +661,8 @@ function updateImageUI() {
 const mediaDrafts = new Map();
 
 function setMode(mode, characterId = state.characterId, others) {
-  if (mode !== state.mode) $("segmentedInput").checked = false;
+  globalThis.studioUI?.pane("composer");
+  state.frameTarget = null;
   if ((state.mode === "image") !== (mode === "image")) {
     const input = $("promptInput");
     const target = mode === "image" ? "image" : "video";
@@ -632,12 +670,10 @@ function setMode(mode, characterId = state.characterId, others) {
       prompt: input.value, tray: state.tray, mode: state.mode, segmented: state.segmented,
     });
     const draft = mediaDrafts.get(target);
-    // A detour to paint another portrait must not turn a reviewed storyboard into a single long shot.
-    if (target === "video" && draft?.mode === mode) $("segmentedInput").checked = !!draft.segmented;
-    // The first image edit can start with images already selected in the video editor.
+    // Only carry images that were actually visible when the user switched editors.
     input.value = draft?.prompt ?? "";
     state.tray = draft ? draft.tray.filter((t) => state.assets.some((a) => a.id === t.id))
-      : usingCharacter() ? [] : imageTray();
+      : state.mode === "ref" && !usingCharacter() ? imageTray() : [];
   }
   state.mode = mode;
   if (mode === "ref" && (state.characterId !== characterId || others)) changeCharacter(characterId, others);
@@ -647,11 +683,12 @@ function setMode(mode, characterId = state.characterId, others) {
   $("trayBox").classList.toggle("hidden", mode === "frames" || mode === "text");
   $("framesBox").classList.toggle("hidden", mode !== "frames");
   $("videoParams").classList.toggle("hidden", mode === "image");
+  $("videoAdvanced").classList.toggle("hidden", mode === "image");
   $("imageParams").classList.toggle("hidden", mode !== "image");
 
   if (mode !== "image") {
-    $("trayTitle").textContent = "当前引用素材（点击左侧素材加入；点击标签插入提示词）";
-    $("btnGenerate").textContent = "🚀 提交到 Colab GPU 生成音视频";
+    $("trayTitle").textContent = "已选素材";
+    if (!$("btnGenerate").disabled) $("btnGenerate").textContent = "生成视频";
   }
   renderAssets();
   renderFrames();
@@ -668,8 +705,7 @@ function updateEngineUI() {
 
 function updateWordCount() {
   const txt = $("finalPromptInput").value.trim();
-  const n = txt ? txt.split(/\s+/).length : 0;
-  $("finalWordCount").textContent = `${n} words`;
+  $("finalWordCount").textContent = txt ? `${Array.from(txt).length} 字` : "";
 }
 
 // ------------------------------------------------------------------ Rewrite & Generate
@@ -699,43 +735,57 @@ function segmentCount(seconds) {
 }
 
 function updateStoryboardWarning() {
+  globalThis.studioUI?.storyHint();
   if (!state.segmented || !state.storyboard) return;
   const source = rewriteSource({
     mode: state.mode, ...videoReferences(), prompt: $("promptInput").value, segmented: true,
+    first_id: state.firstId, last_id: state.lastId,
     seconds: clampSeconds($("secondsNumberInput").value || $("secondsInput").value),
   });
   $("storyboardWarning").classList.toggle("hidden", state.storyboard.source === source);
+  $("storyboardRefs").classList.toggle("hidden", state.mode !== "ref");
+  const frames = state.storyboard.segments.reduce((n, segment) => n + Math.round(segment.seconds * 24), 0);
+  const seconds = clampSeconds($("secondsNumberInput").value || $("secondsInput").value);
+  $("keepStoryboard").classList.toggle("hidden", frames !== Math.round(seconds * 24) ||
+    state.storyboard.segments.length !== segmentCount(seconds));
+  if (state.storyboard.source !== source) {
+    $("beatHint").textContent = "分镜与当前设置不一致，请在下方核对或重新分镜。";
+    $("beatHint").classList.add("caution");
+  }
 }
 
 function updateSegmentUI(seconds = clampSeconds($("secondsNumberInput").value || $("secondsInput").value)) {
   const eligible = seconds > NATIVE_MAX_SECONDS && $("engineInput").value === "enhanced" &&
-    ["text", "ref"].includes(state.mode);
+    ["text", "ref", "frames"].includes(state.mode);
   const toggle = $("segmentedInput");
-  if (!eligible) toggle.checked = false;
+  if (seconds <= NATIVE_MAX_SECONDS) state.segmentPreference = null;
+  toggle.checked = eligible && (state.segmentPreference ?? true);
   const enabled = !!toggle.checked;
   const count = segmentCount(seconds);
   $("segmentOption").classList.toggle("hidden", !eligible);
   $("reviewOption").classList.toggle("hidden", !enabled);
   $("videoBatch").classList.toggle("hidden", enabled || state.mode === "image");
   $("btnManualStoryboard").classList.toggle("hidden", !enabled);
-  $("segmentCount").textContent = `${count} 段 · 每段约 ${(seconds / count).toFixed(2)} 秒`;
+  $("segmentCount").textContent = `${count} 段 · 每段约 ${Number((seconds / count).toFixed(2))} 秒`;
   $("secondsWarn").classList.toggle("hidden", enabled || seconds <= NATIVE_MAX_SECONDS);
   $("storyboard").classList.toggle("hidden", !enabled || !state.storyboard);
   // A previous single-shot AI rewrite must not become the shared long-video description.
   $("finalPromptDetails").classList.toggle("hidden", enabled && !!(state.storyboard || state.rewriteSource));
   $("finalPromptLabel").textContent = enabled
     ? "各段共用提示词（留空则使用上方描述）"
-    : "最终送出提示词（可手动微调，留空则使用上方描述）";
+    : "最终提示词（选填）";
   if (state.segmented !== enabled) {
     state.segmented = enabled;
-    $("btnRewrite").textContent = enabled ? "✨ AI 分镜" : "✨ AI 改写为 H3 规范提示词";
-    $("rewriteStatus").textContent = !enabled ? "使用设置中的 Gemini / OpenAI 接口，不占用 Colab 显存"
+    $("btnRewrite").textContent = enabled ? "AI 分镜" : "AI 改写";
+    $("rewriteStatus").textContent = !enabled ? "可选，使用设置中的外部 AI 服务。"
       : state.storyboard ? "已恢复分镜草稿，请检查后提交。"
-      : "可选。直接提交会让各段共用描述，无需调用外部模型。";
+      : "手动分镜免费，AI 分镜会调用外部服务。";
   }
+  globalThis.studioUI?.refresh(seconds);
   updateStoryboardWarning();
   if (!$("btnGenerate").disabled && state.mode !== "image") {
-    $("btnGenerate").textContent = enabled ? `生成 ${count} 段并自动拼接` : "🚀 提交到 Colab GPU 生成音视频";
+    $("btnGenerate").textContent = !enabled ? "生成视频" : $("reviewInput").checked
+      ? `生成第 1 段，共 ${count} 段` : `生成 ${count} 段并自动拼接`;
   }
 }
 
@@ -744,17 +794,21 @@ function setStoryboard(segments, source) {
   const list = $("storyboardList");
   list.innerHTML = "";
   if (segments) {
-    $("storyboardTitle").textContent = `分镜提示词 · ${segments.length} 段（可逐段编辑）`;
+    $("storyboardTitle").textContent = `分镜 · ${segments.length} 段（可编辑）`;
     $("storyboardRefs").classList.toggle("hidden", state.mode !== "ref");
+    let start = 0;
     segments.forEach((segment, i) => {
       const label = document.createElement("label");
       label.className = "field-stack";
-      label.textContent = `第 ${i + 1} 段 · ${Number(segment.seconds).toFixed(2)} 秒`;
+      const end = start + Number(segment.seconds);
+      label.textContent = `第 ${i + 1} 段 · ${+start.toFixed(2)}–${+end.toFixed(2)} 秒`;
+      start = end;
       const input = document.createElement("textarea");
-      input.rows = 4;
+      input.rows = 3;
       input.value = segment.prompt;
-      input.placeholder = "填写本段的动作、镜头和对白。各段可独立填写。";
-      input.addEventListener("input", () => { segment.prompt = input.value; });
+      input.placeholder = !i ? "开场在哪里？人物正在做什么？" : i === segments.length - 1 ?
+        "接着上一个动作，写出故事如何收尾。" : "接着上一段，镜头跟随人物发生什么新变化？";
+      input.addEventListener("input", () => { segment.prompt = input.value; updateStoryboardWarning(); });
       label.appendChild(input);
       list.appendChild(label);
     });
@@ -783,6 +837,18 @@ function manualPrompt(description, shared) {
   return shared ? shared.replace(MENTION, convert(false)) : tagged;
 }
 
+// Preserve dialogue inside a sentence. Only explicit line breaks are used for auto-submission.
+function storyBeats(text, count, sentences = false) {
+  let parts = text.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  if (sentences && parts.length === 1) {
+    parts = parts[0].split(/(?<=[。！？；])(?=[^」』”’])|(?<=[.!?;])\s+/u).map(s => s.trim()).filter(Boolean);
+  }
+  if (parts.length <= count) return parts;
+  return Array.from({length: count}, (_, i) => parts.slice(
+    Math.floor(i * parts.length / count), Math.floor((i + 1) * parts.length / count)
+  ).join("\n"));
+}
+
 function createManualStoryboard() {
   const payload = collectRequestPayload();
   if (!payload.segmented || $("btnRewrite").disabled) return;
@@ -799,12 +865,13 @@ function createManualStoryboard() {
   }
   const total = Math.round(payload.seconds * 24);
   const count = segmentCount(payload.seconds);
+  const beats = storyBeats(prompt, count, !shared);
   const segments = Array.from({ length: count }, (_, i) => ({
     seconds: (Math.floor(total / count) + (i < total % count ? 1 : 0)) / 24,
-    prompt,
+    prompt: beats[i] || "",
   }));
   setStoryboard(segments, rewriteSource(payload));
-  $("rewriteStatus").textContent = "手动分镜无需调用外部模型，可直接逐段填写。";
+  $("rewriteStatus").textContent = "已在本地分镜，请检查每段动作是否连贯。";
   $("storyboardList").children[0].querySelector("textarea").focus();
 }
 
@@ -878,7 +945,11 @@ function rewriteSource({ mode, engine, prompt, seconds, tray, character_id, expe
 }
 
 async function doRewrite() {
-  if (state.segmented && state.storyboard && !confirm("AI 分镜成功后将替换现有分镜，确定继续吗？")) return;
+  const replace = state.segmented && state.storyboard;
+  const rw = state.config?.rewriter;
+  const destination = rw?.provider === "openai" ? rw.openai?.base_url : "Google Gemini";
+  const disclosure = rw ? `将把描述和相关参考图、视频抽帧发送给 ${destination}，可能产生费用。` : "";
+  if ((rw || replace) && !confirm(disclosure + (replace ? "成功后将替换现有分镜。" : "") + "确定继续吗？")) return;
   const btn = $("btnRewrite");
   const status = $("rewriteStatus");
   btn.disabled = true;
@@ -892,7 +963,8 @@ async function doRewrite() {
     const project = state.projectId;
     const previous = JSON.stringify(state.storyboard);
     const text = $("finalPromptInput").value;
-    const res = await api("/api/rewrite", { method: "POST", body: JSON.stringify(payload) });
+    const recipient = rw ? {expected_provider: rw.provider, expected_url: rw.openai?.base_url} : {};
+    const res = await api("/api/rewrite", { method: "POST", body: JSON.stringify({...payload, ...recipient}) });
     if (project !== state.projectId || source !== rewriteSource(collectRequestPayload()) || text !== $("finalPromptInput").value ||
         previous !== JSON.stringify(state.storyboard)) {
       status.textContent = "创作内容已变化，已保留你的修改。请重新请求改写或分镜。";
@@ -925,8 +997,8 @@ async function doRewrite() {
 async function doGenerate() {
   const topUrl = $("colabUrlInput").value.trim();
   if (!topUrl) {
+    globalThis.studioUI?.connect();
     $("colabUrlInput").focus();
-    toast("请先在 Google Colab 运行 ①②③，把 ③ 输出的 https://xxxx.trycloudflare.com 链接粘贴到页面最上方输入框！", "err");
     return;
   }
   const payload = collectRequestPayload();
@@ -944,15 +1016,20 @@ async function doGenerate() {
     toast("当前算力端缺少分段生成所需的节点或模型，请安装后重新检测。" + missing.slice(0, 3).join("、"), "err");
     return;
   }
+  if (payload.segmented && payload.last_id && state.colabInfo?.capabilities?.end_guide === false) {
+    return toast("当前算力端缺少尾帧引导节点 MiniMaxH3AddGuide，请更新 ComfyUI 或移除尾帧。", "err");
+  }
   if (payload.segmented && state.storyboard) {
     if (state.storyboard.source !== rewriteSource(payload)) {
-      toast("描述、时长或素材与分镜不一致，请重新分镜或清除分镜后提交。", "err");
+      $("storyboardWarning").scrollIntoView?.({block:"center"});
+      toast("描述、时长或素材与分镜不一致，请核对后重新分镜或更新素材。", "err");
       return;
     }
     const prompts = state.storyboard.segments.map((s) => s.prompt.trim());
     const empty = prompts.indexOf("");
     if (empty >= 0) {
-      toast(`请补充第 ${empty + 1} 段的提示词。也可以清除分镜后使用共用描述。`, "err");
+      $("storyboardList").children[empty].querySelector("textarea").focus();
+      toast(`请补充第 ${empty + 1} 段的动作，或清除分镜后使用上方描述。`, "err");
       return;
     }
     const mention = prompts.findIndex((p) => p.search(MENTION) !== -1);
@@ -961,13 +1038,18 @@ async function doGenerate() {
       return;
     }
     payload.segment_prompts = prompts;
+  } else if (payload.segmented && !payload.final_prompt.trim()) {
+    const count = segmentCount(payload.seconds);
+    const prompt = payload.mode === "ref" ? manualPrompt(payload.prompt) : payload.prompt;
+    const beats = storyBeats(prompt, count);
+    if (beats.length === count) payload.segment_prompts = beats;
   }
   if (state.rewriteSource && payload.final_prompt.trim() && state.rewriteSource !== rewriteSource(payload)) {
     $("finalPromptDetails").open = true;
     if (!confirm("创作内容已变化，仍要使用上次改写的最终提示词吗？选择取消可重新改写或清空最终提示词。")) return;
   }
   // 每次生成都绑定点击时的地址，避免检测、其他标签页或 CLI 改变上传目标。
-  if ($("workerToken").value) return toast("请先点击连接检测，验证并保存刚输入的访问口令。", "err");
+  if ($("workerToken").value) return globalThis.studioUI?.connect("请先点击连接检测，验证刚输入的口令。");
   if (state.projectId) payload.project_id = state.projectId;
   payload.colab_url = topUrl;
   const btn = $("btnGenerate");
@@ -984,6 +1066,7 @@ async function doGenerate() {
     } else {
       toast(`任务已提交 Colab GPU（${res.job.task} · ${res.job.width}×${res.job.height}）`, "ok");
     }
+    globalThis.studioUI?.pane("jobs");
     await loadJobs();
   } catch (e) {
     toast(e.message, "err");
@@ -1100,7 +1183,7 @@ async function useCharacterOutput(job, button) {
   try {
     const asset = await importOutput(job, true);
     if (state.projectId !== project || state.mode !== mode || previous !== state.characterId || description !== $("promptInput").value) {
-      toast("已加入素材库，当前编辑内容已保留。可在参考生视频中点击「设为人物」。");
+      toast("已加入素材库，当前编辑内容已保留。可在参考视频中点击「设为人物」。");
       return;
     }
     selectCharacter(asset);
@@ -1202,7 +1285,10 @@ function renderJobs() {
   const visibleJobs = globalThis.studioProjects?.visibleJobs() || state.jobs;
   $("jobsCount").textContent = `${visibleJobs.length} 条记录`;
   if (!visibleJobs.length) {
-    list.innerHTML = '<div class="empty-hint" style="text-align:center;padding:30px 10px;">还没有生成任务。连接 Colab 后在中间填写描述即可开始创作。</div>';
+    list.innerHTML = `<div class="jobs-empty">
+      <div class="film-art" aria-hidden="true"><i></i><b></b></div>
+      <strong>还没有生成任务</strong>
+      <span>提交后，在这里查看进度、<br>预览和下载成品。</span></div>`;
     return;
   }
 
@@ -1217,7 +1303,7 @@ function renderJobs() {
     const segments = job.segments || [];
     const key = JSON.stringify([
       job.status, job.local_file, job.clip_file, job.error, job.sync_error, job.sync_error ? null : job.progress,
-      job.cancel_requested, !!job.remote_output, job.segment_index, segments.map((s) => s.file),
+      job.cancel_requested, !!job.remote_output, job.segment_index, segments.map((s) => [s.file, s.continuity?.warning]),
       job.retry_stage, job.submission_uncertain, job.colab_url, job.stop_after_segment, job.review_revision,
     ]);
     if (old?.dataset.renderKey === key) {
@@ -1251,9 +1337,12 @@ function renderJobs() {
       error: ["失败", ""],
     };
     const [stLabel, stCls] = statusMap[job.status] || [job.status, ""];
+    const taskLabel = ({text: "文字视频", frames: "首尾帧", ref: "参考视频", image: "图片", training: "训练", enhance: "视频增强"})[job.mode];
+    const warnings = segments.map((s, i) => s.continuity?.warning
+      ? `<div class="param-warn">第 ${i + 1} 段 · ${escapeHtml(s.continuity.warning)}</div>` : "").join("");
     const metaBadges = [
       `<span class="badge ${stCls}">${escapeHtml(stLabel)}</span>`,
-      `<span class="badge">${escapeHtml(job.task || job.mode)}</span>`,
+      `<span class="badge">${escapeHtml(taskLabel || job.task || job.mode)}</span>`,
       job.character_id ? `<span class="badge ok">${escapeHtml(job.character_name || "人物参考")}</span>` : "",
       job.video_batch_id ? `<span class="badge">视频 ${job.video_index}/${job.video_count}</span>` : "",
       job.project_name ? `<span class="badge">${escapeHtml(job.project_name)}</span>` : "",
@@ -1302,6 +1391,7 @@ function renderJobs() {
       ${isEnhance ? `<div class="job-model">${escapeHtml(globalThis.studioEnhance?.summary(job.enhancement))}</div>` : ""}
       <div class="job-prompt" title="${escapeHtml(description)}">${escapeHtml(description)}</div>
       ${bodyHtml}
+      ${warnings}
       ${segmentDownloads(segments)}
       <div class="job-actions"></div>
     `;
@@ -1491,6 +1581,7 @@ function openSettings() {
   $("openaiKeyPill").className = `key-pill ${rw.openai?.has_key ? "saved" : ""}`;
   $("openaiTestMsg").textContent = "";
 
+  globalThis.studioUI?.settings();
   $("settingsModal").classList.remove("hidden");
 }
 
@@ -1523,10 +1614,10 @@ async function testLlm(provider) {
   try {
     const conf =
       provider === "gemini"
-        ? { api_key: $("setGeminiKey").value, model: $("setGeminiModel").value.trim() }
+        ? { api_key: state.clearGeminiKey ? "__CLEAR__" : $("setGeminiKey").value, model: $("setGeminiModel").value.trim() }
         : {
             base_url: $("setOpenaiBase").value.trim(),
-            api_key: $("setOpenaiKey").value,
+            api_key: state.clearOpenaiKey ? "__CLEAR__" : $("setOpenaiKey").value,
             model: $("setOpenaiModel").value.trim(),
           };
     const res = await api("/api/rewriter/test", { method: "POST", body: JSON.stringify({ provider, conf }) });
@@ -1543,6 +1634,7 @@ async function testLlm(provider) {
 // ------------------------------------------------------------------ Wiring
 
 function init() {
+  globalThis.studioUI?.init();
   globalThis.studioReview?.init();
   globalThis.studioPost?.init();
   globalThis.studioEnhance?.init();
@@ -1643,22 +1735,36 @@ function init() {
     syncSecondsUI($("secondsNumberInput").value);
   });
   $("engineInput").addEventListener("change", updateEngineUI);
+  $("reviewInput").addEventListener("change", () => updateSegmentUI());
   $("aspectInput").addEventListener("change", () => { state.videoAspectSelected = true; });
   $("imgEngineInput").addEventListener("change", updateImageUI);
   $("sdCountInput").addEventListener("change", updateImageCount);
-  $("segmentedInput").addEventListener("change", () => updateSegmentUI());
+  $("segmentedInput").addEventListener("change", () => {
+    state.segmentPreference = $("segmentedInput").checked;
+    updateSegmentUI();
+  });
   $("promptInput").addEventListener("input", updateStoryboardWarning);
+  $("keepStoryboard").addEventListener("click", () => {
+    const payload = collectRequestPayload();
+    if (!payload.segmented || !state.storyboard || $("keepStoryboard").classList.contains("hidden")) return;
+    if (!confirm("将保留每段文字，按当前素材和描述重新关联。请确认人物、图片和声音编号仍然正确。")) return;
+    state.storyboard.source = rewriteSource(payload);
+    updateStoryboardWarning();
+    $("rewriteStatus").textContent = "已保留原分镜并重新关联，请检查每段内容。";
+  });
   $("btnClearStoryboard").addEventListener("click", () => {
     setStoryboard(null);
-    $("rewriteStatus").textContent = "已恢复各段共用描述，可直接提交或重新分镜。";
+    $("rewriteStatus").textContent = "已清除分镜，将根据上方描述生成。";
   });
   $("finalPromptInput").addEventListener("input", () => {
     state.rewriteSource = null;
+    updateStoryboardWarning();
     updateWordCount();
   });
   $("btnClearFinalPrompt").addEventListener("click", () => {
     $("finalPromptInput").value = "";
     state.rewriteSource = null;
+    updateStoryboardWarning();
     updateWordCount();
   });
 
@@ -1697,6 +1803,7 @@ function init() {
 
   syncSecondsUI($("secondsInput").value);
   updateEngineUI();
+  updateWordCount();
   loadConfig().catch((e) => toast(e.message, "err"));
   loadAssets().then(() => globalThis.studioProjects?.init()).catch((e) => toast(e.message, "err"));
   loadJobs();

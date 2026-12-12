@@ -94,3 +94,154 @@ test("最后一段本地拼接和恢复审核均不发送算力地址", async ()
   paused.button.onclick();
   assert.deepEqual(paused.calls, [{ id: "sample", action: "retry" }]);
 });
+
+function configure(ctx, rw = {
+  provider: "openai", openai: { model: "vision-test", base_url: "http://localhost:8000/v1/", has_key: false },
+}) {
+  ctx.state = { config: { rewriter: rw } };
+}
+
+test("随版本显示画面提醒，保留本段重拍编辑和下一段草稿，审批才写入", async () => {
+  const warning = "<b>约 3 秒画面重复</b>";
+  const { button, field, calls } = setup({ segments: [
+    { seconds: 8, prompt: "start", file: "new.mp4", seed: 7, continuity: { warning },
+      versions: [{ prompt: "earlier", file: "old.mp4", seed: 4 }] },
+    { seconds: 7, prompt: "sunset" },
+  ] });
+  button.onclick();
+  assert.equal(field("warning").textContent, warning);
+  assert.equal(field("warning").innerHTML, undefined);
+  assert.equal(field("nextBox").hidden, false);
+  assert.equal(field("next").value, "sunset");
+  field("next").value = "  dusk  ";
+  field("next").oninput();
+  field("prompt").value = "different start";
+  field("seed").value = "99";
+  field("version").value = "1";
+  field("version").onchange();
+  assert.equal(field("warning").hidden, true);
+  assert.equal(field("next").value, "  dusk  ");
+  assert.match(field("draft").textContent, /保留/);
+  field("version").value = "0";
+  field("version").onchange();
+  assert.equal(field("prompt").value, "different start");
+  assert.equal(field("seed").value, "99");
+  assert.equal(field("warning").hidden, false);
+  assert.equal(calls.length, 0);
+  await field("approve").onclick();
+  assert.deepEqual(calls, [{ url: "/api/jobs/sample/review", action: "approve", file: "new.mp4",
+    revision: 7, segment_index: 0, colab_url: "https://worker.invalid", next_prompt: "dusk" }]);
+});
+
+test("续写前列明端点、发送内容及费用，可取消；调用只指定所选版本和草稿，结果可以撤销", async () => {
+  const { button, field, calls, ctx, dialog } = setup();
+  configure(ctx);
+  button.onclick();
+  field("version").value = "1";
+  field("version").onchange();
+  field("next").value = "keep the light low";
+  field("next").oninput();
+  let message;
+  ctx.confirm = text => { message = text; return false; };
+  await field("suggest").onclick();
+  for (const part of ["OpenAI 兼容接口", "vision-test", "http://localhost:8000/v1/chat/completions",
+    "3 帧", "本段原提示词", "下一段草稿", "可能收费"]) assert.ok(message.includes(part));
+  assert.equal(calls.length, 0);
+  assert.equal(field("next").value, "keep the light low");
+
+  ctx.confirm = () => true;
+  const api = ctx.api;
+  const suggestion = "<script>bad()</script> Keep the last pose";
+  ctx.api = async (url, opts) => {
+    assert.equal(opts.method, "POST");
+    await api(url, opts);
+    return { prompt: suggestion };
+  };
+  const pending = field("suggest").onclick();
+  assert.equal(field("version").disabled, true);
+  assert.equal(field("next").disabled, true);
+  assert.equal(field("approve").disabled, true);
+  await Promise.all([pending, field("suggest").onclick(), field("approve").onclick()]);
+  assert.equal(dialog.open, true);
+  assert.deepEqual(calls, [{
+    url: "/api/jobs/sample/suggest-next", provider: "openai", base_url: "http://localhost:8000/v1/",
+    consent: true, file: "旧版 1.mp4", segment_index: 0, revision: 7, next_prompt: "keep the light low",
+  }]);
+  assert.equal(field("next").value, suggestion);
+  assert.equal(field("next").innerHTML, undefined);
+  assert.equal(field("next").disabled, false);
+  assert.equal(field("version").disabled, false);
+  assert.equal(field("undo").hidden, false);
+  field("undo").onclick();
+  assert.equal(field("next").value, "keep the light low");
+  field("reset").onclick();
+  assert.equal(field("next").value, "sunset");
+  assert.equal(field("undo").hidden, true);
+  assert.equal(field("reset").disabled, true);
+});
+
+test("Gemini 续写草稿可再手改，通过时仅提交最终文字", async () => {
+  const { button, field, calls, ctx } = setup();
+  configure(ctx, { provider: "gemini", gemini: { has_key: true, model: "gemini-test" } });
+  button.onclick();
+  const prompts = [];
+  ctx.confirm = text => { prompts.push(text); return true; };
+  const api = ctx.api;
+  ctx.api = async (url, opts) => { await api(url, opts); return { prompt: "sunset shot" }; };
+  await field("suggest").onclick();
+  assert.match(prompts[0], /Google Gemini.*gemini-test/);
+  assert.match(prompts[0], /https:\/\/generativelanguage\.googleapis\.com/);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].provider, "gemini");
+  assert.equal(calls[0].base_url, undefined);
+  assert.equal(field("next").value, "sunset shot");
+  field("next").value += " from behind";
+  field("next").oninput();
+  await field("approve").onclick();
+  assert.equal(calls[1].next_prompt, "sunset shot from behind");
+  assert.equal(calls[1].action, "approve");
+});
+
+test("续写失败可继续手改，空稿不会通过，关闭和重拍提醒放弃草稿", async () => {
+  const { button, field, ctx, calls, dialog } = setup();
+  configure(ctx);
+  button.onclick();
+  const api = ctx.api;
+  field("next").value = "  ";
+  await field("approve").onclick();
+  await field("suggest").onclick();
+  assert.equal(calls.length, 0);
+  field("next").value = "draft";
+  ctx.api = async () => { throw new Error("model unavailable"); };
+  await field("suggest").onclick();
+  assert.equal(field("error").textContent, "model unavailable");
+  assert.equal(field("next").disabled, false);
+  assert.equal(field("next").value, "draft");
+  field("next").value += " retry";
+  field("next").oninput();
+  assert.equal(field("error").textContent, "");
+  ctx.api = api;
+  ctx.confirm = message => { assert.match(message, /草稿/); return false; };
+  field("close").onclick();
+  assert.equal(dialog.open, true);
+  await field("retake").onclick();
+  assert.equal(calls.length, 0);
+  ctx.confirm = () => true;
+  await field("retake").onclick();
+  assert.equal(calls[0].next_prompt, undefined);
+  assert.equal(calls[0].action, "retake");
+});
+
+test("最后一段、成片重拍、恢复旧版均隐藏下一段编辑且不调用续写", async () => {
+  for (const opts of [{ segment_index: 1 }, { status: "done" }, { status: "cancelled", segments: [
+    { seconds: 8, versions: [{ prompt: "previous", file: "old.mp4", seed: 42 }] },
+    { seconds: 8, prompt: "end" },
+  ] }]) {
+    const { button, field, calls, ctx } = setup(opts);
+    configure(ctx);
+    button.onclick();
+    assert.equal(field("nextBox").hidden, true);
+    await field("suggest").onclick();
+    assert.equal(calls.length, 0);
+  }
+});

@@ -40,6 +40,7 @@ from .jobs import (
     remove_character_profile,
     retry_job,
     review_segment,
+    suggest_segment,
     run_rewrite,
     save_output_to_library,
     set_character_profile,
@@ -341,6 +342,11 @@ class StudioHandler(BaseHTTPRequestHandler):
                     except OSError:
                         LOG.exception("任务已提交，保存默认 Colab 地址失败")
                 self._send_json({"ok": True, **result})
+                return
+
+            m = re.fullmatch(r"/api/jobs/([^/]+)/suggest-next", path)
+            if m:
+                self._send_json({"ok": True, **suggest_segment(urllib.parse.unquote(m.group(1)), body)})
                 return
 
             m = re.fullmatch(r"/api/jobs/([^/]+)/review", path)

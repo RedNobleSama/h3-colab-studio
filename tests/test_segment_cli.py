@@ -80,6 +80,46 @@ class TestSegmentCLI(StudioTestCase):
         self.assertEqual(req["segment_prompts"], self.prompts)
         self.run_rewrite.assert_not_called()
 
+    def test_frames_storyboard_round_trip_keeps_both_endpoints_out_of_tray(self):
+        common = ("--mode", "frames", "--seconds", "30", "--first", "opening.png", "--last", "end.png")
+        text = self.invoke("rewrite", "--segmented", "--prompt", "Cross the river", *common)
+        self.file.write_text(text, encoding="utf-8")
+        self.invoke("video", "--segment-prompts", str(self.file), *common)
+        self.run_rewrite.assert_called_once()
+        self.submit_video_job.assert_called_once()
+        for call in (self.run_rewrite.call_args, self.submit_video_job.call_args):
+            req = call.args[0]
+            self.assertTrue(req["segmented"])
+            self.assertEqual(req["mode"], "frames")
+            self.assertEqual((req["first_id"], req["last_id"]), ("opening.png", "end.png"))
+            self.assertEqual(req["tray"], [])
+        submitted = self.submit_video_job.call_args.args[0]
+        self.assertEqual(submitted["engine"], "enhanced")
+        self.assertEqual(submitted["segment_prompts"], self.prompts)
+
+    def test_frames_can_use_a_single_endpoint_with_inline_rewrite(self):
+        for flag, key, absent in (("--first", "first_id", "last_id"), ("--last", "last_id", "first_id")):
+            with self.subTest(flag=flag):
+                self.invoke("video", "--mode", "frames", "--seconds", "30", "--segmented",
+                            flag, "frame.png", "--rewrite", "--prompt", "Cross the river")
+                req = self.submit_video_job.call_args.args[0]
+                self.assertTrue(req["segmented"])
+                self.assertEqual(req[key], "frame.png")
+                self.assertNotIn(absent, req)
+                self.assertEqual(req["segment_prompts"], self.prompts)
+
+    def test_segmented_frames_reject_incompatible_inputs_before_import(self):
+        for options in ((), ("--last", "last.png", "--lite"), ("--first", "first.png", "--image", "ref.png"),
+                        ("--last", "last.png", "--extend", "source.mp4"), ("--first", "first.png", "--audio", "voice.wav"),
+                        ("--first", "first.png", "--video", "source.mp4")):
+            with self.subTest(options=options):
+                self.invoke("video", "--seconds", "30", "--segmented", "--mode", "frames", *options, expected=1)
+        self.invoke("rewrite", "--seconds", "30", "--segmented", "--mode", "ref", "--last", "end.png",
+                    "--prompt", "Cross the river", expected=1)
+        self.add_asset_file.assert_not_called()
+        self.run_rewrite.assert_not_called()
+        self.submit_video_job.assert_not_called()
+
     def test_invalid_settings_and_files_fail_before_import_or_submission(self):
         for options in (("--seconds", "15"), ("--seconds", "151"), ("--lite",), ("--mode", "frames"),
                         ("--mode", "text"), ("--rewrite", "--segment-prompts", str(self.file))):

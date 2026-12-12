@@ -9,12 +9,12 @@ from typing import Any
 
 from . import config, media, storyboard, workflows
 from .config import FPS
-from .rewriter import LABEL, continuation_prompt, with_character_reference
+from .rewriter import LABEL, alignment_line, continuation_prompt, with_character_reference
 
 
 def duration(req: dict[str, Any]) -> float:
-    if req.get("mode", "ref") not in ("ref", "text") or req.get("engine", "enhanced") != "enhanced":
-        raise ValueError("分段生成仅支持 Enhanced 引擎的参考生视频和纯文生视频。")
+    if req.get("mode", "ref") not in ("ref", "text", "frames") or req.get("engine", "enhanced") != "enhanced":
+        raise ValueError("分段生成仅支持 Enhanced 引擎的参考生视频、首尾帧和纯文生视频。")
     try:
         seconds = float(req.get("seconds", 0))
     except (TypeError, ValueError):
@@ -56,7 +56,7 @@ def create_job(
         raise ValueError("分段生成最多支持 8 张参考图，需预留一张用于上一段尾帧。")
     frames = storyboard.plan_frames(seconds)
     prompts = [with_character_reference(p, chosen) for p in _prompts(req, tagged, frames)]
-    counts = {label: len(chosen[kind]) for kind, label in LABEL.items()}
+    counts = storyboard.numbered_references(task, {label: len(chosen[kind]) for kind, label in LABEL.items()})
     for i, prompt in enumerate(prompts, 1):
         storyboard.validate_references(prompt, i, counts, continuing=i > 1 or source is not None)
     # Fail before using a GPU if this host cannot prepare or assemble the clips.
@@ -83,6 +83,9 @@ def create_job(
             for i, count in enumerate(frames)
         ],
     }
+    if task in storyboard.FRAME_TASKS:
+        job.update(first_id=req.get("first_id") or None, last_id=req.get("last_id") or None)
+        _validate_keyframes(job, {item["id"]: item for item in chosen["image"]})
     if req.get("character_id"):
         job["character_id"] = req["character_id"]
         job["cast_guidance"] = [
@@ -108,7 +111,7 @@ def segment_files(job: dict[str, Any]) -> set[str]:
 
 
 def _take(part: dict[str, Any]) -> dict[str, Any]:
-    return {k: part[k] for k in ("prompt", "seed", "file", "prompt_id", "take_id") if k in part}
+    return {k: part[k] for k in ("prompt", "seed", "file", "prompt_id", "take_id", "continuity") if k in part}
 
 
 def select_take(part: dict[str, Any], filename: str | None) -> dict[str, Any]:
@@ -126,26 +129,36 @@ def select_take(part: dict[str, Any], filename: str | None) -> dict[str, Any]:
     return {"frames": part["frames"], "seconds": part["seconds"], **chosen, "versions": versions}
 
 
+def validate_part_prompt(job: dict[str, Any], index: int, prompt: Any, assets: dict[str, dict[str, Any]]) -> str:
+    """Apply frozen cast guidance and validate against this clip's actual numbered references."""
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("分镜提示词不能为空。")
+    prompt = prompt.strip()
+    counts = {label: 0 for label in LABEL.values()}
+    for ref in job["references"]:
+        kind = assets.get(ref["id"], {}).get("kind")
+        if kind not in LABEL:
+            raise ValueError(f"参考素材已不在素材库中：{ref['id']}")
+        counts[LABEL[kind]] += 1
+    counts = storyboard.numbered_references(job["task"], counts)
+    if job.get("character_id") and prompt != job["segments"][index]["prompt"]:
+        # Keep the identity from the original shoot despite later edits to the library profile.
+        people = job.get("cast_guidance") or [dict(assets[job["character_id"]], character=True)]
+        prompt = with_character_reference(prompt, {"image": people})
+    storyboard.validate_references(prompt, index + 1, counts, continuing=index > 0 or bool(job.get("extend")))
+    return prompt.strip()
+
+
 def retake(job: dict[str, Any], index: int, req: dict[str, Any],
            assets: dict[str, dict[str, Any]]) -> dict[str, Any]:
     """Fork a completed film or keep the current review's takes in the same series."""
     original = job["segments"][index]
-    prompt = req.get("prompt", original["prompt"])
-    if not isinstance(prompt, str) or not prompt.strip():
-        raise ValueError("重拍提示词不能为空。")
+    prompt = validate_part_prompt(job, index, req.get("prompt", original["prompt"]), assets)
     seed = req.get("seed", -1)
     if type(seed) is not int or not -1 <= seed < 2**64:
         raise ValueError("重拍种子须为 -1 或无符号 64 位整数。")
     seed = workflows.resolve_seed(seed)
     validate_inputs(dict(job, segment_index=index), assets)
-    counts = {label: 0 for label in LABEL.values()}
-    for ref in job["references"]:
-        counts[LABEL[assets[ref["id"]]["kind"]]] += 1
-    if job.get("character_id") and prompt != original["prompt"]:
-        # Keep the identity from the original shoot despite later edits to the library profile.
-        people = job.get("cast_guidance") or [dict(assets[job["character_id"]], character=True)]
-        prompt = with_character_reference(prompt.strip(), {"image": people})
-    storyboard.validate_references(prompt, index + 1, counts, continuing=index > 0 or bool(job.get("extend")))
 
     parts = list(job["segments"])
     if job["status"] == "done":
@@ -154,7 +167,7 @@ def retake(job: dict[str, Any], index: int, req: dict[str, Any],
         keys = ("colab_url", "mode", "task", "engine", "prompt", "final_prompt", "aspect", "resolution",
                 "width", "height", "seconds", "seed", "fast", "intensity", "tray", "references", "settings",
                 "segmented", "extend", "project_id", "project_name", "character_id", "character_name",
-                "co_star_ids", "cast_guidance")
+                "co_star_ids", "cast_guidance", "first_id", "last_id")
         updated = {k: job[k] for k in keys if k in job}
         updated.update(id=f"series_{uuid.uuid4().hex}", created=time.time(), parent_id=job["id"],
                        retake_from=index, review_revision=0)
@@ -165,7 +178,7 @@ def retake(job: dict[str, Any], index: int, req: dict[str, Any],
         parts[index] = {"frames": original["frames"], "seconds": original["seconds"],
                         "versions": [*original.get("versions", []), _take(original)],
                         "take_id": uuid.uuid4().hex[:12]}
-    parts[index].update(prompt=prompt.strip(), seed=seed)
+    parts[index].update(prompt=prompt, seed=seed)
     if index == 0:
         updated["seed"] = seed
     updated.update(segments=parts, segment_index=index, review=True, status="preparing", force_reupload=True)
@@ -179,6 +192,22 @@ def _source_path(job: dict[str, Any], assets: dict[str, dict[str, Any]]) -> Path
     return config.LIBRARY_DIR / item["file"]
 
 
+def _validate_keyframes(job: dict[str, Any], assets: dict[str, dict[str, Any]]) -> None:
+    first, last = job.get("first_id"), job.get("last_id")
+    expected = [key for key in (first, last) if key]
+    task = "FL2VA" if first and last else "I2VA" if first else "L2VA"
+    if (not expected or task != job["task"] or job.get("extend")
+            or [ref["id"] for ref in job["references"]] != expected):
+        raise ValueError("首尾帧素材与分镜不匹配，请重新选择图片。")
+    for key in expected:
+        item = assets.get(key, {})
+        name = item.get("file") or ""
+        path = config.LIBRARY_DIR / name
+        if (item.get("kind") != "image" or not item.get("remote_name") or path.name != name
+                or path.is_symlink() or not path.is_file() or not path.stat().st_size):
+            raise ValueError(f"首尾帧图片缺失，请恢复素材：{key}")
+
+
 def validate_inputs(job: dict[str, Any], assets: dict[str, dict[str, Any]]) -> None:
     """Check the whole timeline before spending GPU time on a later clip."""
     if job.get("extend"):
@@ -187,6 +216,9 @@ def validate_inputs(job: dict[str, Any], assets: dict[str, dict[str, Any]]) -> N
         path = config.OUTPUTS_DIR / part["file"]
         if not path.is_file() or not path.stat().st_size:
             raise ValueError(f"已保存的第 {i} 段缺失，请先恢复文件 {path.name}。")
+    if job.get("mode") == "frames":
+        _validate_keyframes(job, assets)
+        return
     for ref in job["references"]:
         item = assets.get(ref["id"])
         if not item or not (config.LIBRARY_DIR / item["file"]).is_file():
@@ -199,18 +231,39 @@ def build_workflow(job: dict[str, Any], assets: dict[str, dict[str, Any]], clien
     part = job["segments"][index]
     url, cfg = job["colab_url"], job["settings"]
     size = job["width"], job["height"]
-    chosen: dict[str, list[dict[str, Any]]] = {"image": [], "video": [], "audio": []}
-    for ref in job["references"]:
-        item = assets[ref["id"]]
-        name = client.upload_file(url, config.LIBRARY_DIR / item["file"], remote_name=item["remote_name"],
-                                  force=bool(job.get("force_reupload")))
-        chosen[item["kind"]].append(dict(item, use_audio=ref["use_audio"], remote_name=name))
 
-    task, prompt = job["task"], part["prompt"]
+    def upload(item: dict[str, Any]) -> str:
+        return client.upload_file(url, config.LIBRARY_DIR / item["file"], remote_name=item["remote_name"],
+                                  force=bool(job.get("force_reupload")))
+
+    chosen: dict[str, list[dict[str, Any]]] = {"image": [], "video": [], "audio": []}
+    references = job["references"]
+    keyed = job["mode"] == "frames"
+    if keyed:
+        # Keep the opening portrait (or the only image) as the identity reference.
+        # The separate endpoint guide never changes the continuity image number.
+        references = references[:1]
+    for ref in references:
+        item = assets[ref["id"]]
+        chosen[item["kind"]].append(dict(item, use_audio=ref["use_audio"], remote_name=upload(item)))
+
+    task, prompt = storyboard.clip_task(job["task"], index), part["prompt"]
+    last_remote = None
+    if keyed:
+        if task == "I2VA":
+            prompt = alignment_line(task, part["seconds"]) + "\n\n" + prompt
+        else:
+            prompt += "\nKeep the subject's appearance from <Picture 1> while advancing the action."
+        if job["last_id"] and index == len(job["segments"]) - 1:
+            if job["last_id"] == references[0]["id"]:
+                last_remote = chosen["image"][0]["remote_name"]
+                prompt += "\nReach the composition of <Picture 1> at the final visible frame."
+            else:
+                last_remote = upload(assets[job["last_id"]])
+                prompt += "\nReach the supplied ending composition at the final visible frame."
     tail_remote = None
     frames = part["frames"]
     if index or job.get("extend"):
-        task = "Ref2VA"
         if index:
             prev = job["segments"][index - 1]
             path, count = config.OUTPUTS_DIR / prev["file"], prev["frames"]
@@ -231,7 +284,7 @@ def build_workflow(job: dict[str, Any], assets: dict[str, dict[str, Any]], clien
         frames += int(cfg["extend"]["context_length"])
     return workflows.build_enhanced_video_workflow(
         cfg, prompt, task, chosen, seconds=frames / FPS, size=size, fast=job["fast"],
-        intensity=job["intensity"], seed=part["seed"], extend_tail_remote=tail_remote,
+        intensity=job["intensity"], seed=part["seed"], extend_tail_remote=tail_remote, last_frame_remote=last_remote,
     )
 
 

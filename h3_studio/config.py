@@ -193,6 +193,14 @@ def _worker_key(url: str) -> str:
     return hashlib.sha256(normalize_url(url).encode()).hexdigest()
 
 
+def openai_binding(base_url: str) -> str:
+    """Identify the exact API root, including scheme, port and path."""
+    if not isinstance(base_url, str):
+        raise ValueError("OpenAI 兼容接口地址应为文本。")
+    root = base_url.strip().rstrip("/").removesuffix("/chat/completions")
+    return hashlib.sha256(root.encode()).hexdigest()
+
+
 def checked_worker_token(url: str, token: str) -> str:
     if not isinstance(token, str):
         raise ValueError("Colab 访问令牌应为文本。")
@@ -252,6 +260,10 @@ def _read_config() -> dict[str, Any]:
     cfg["has_colab_token"] = bool(secrets.get("colab_tokens", {}).get(_worker_key(cfg["colab_url"])))
     for sec_a, sec_b in _SECRET_PATHS:
         if secrets.get(sec_b):
+            if sec_b == "openai" and "openai_binding" in secrets:
+                if secrets["openai_binding"] != openai_binding(cfg[sec_a][sec_b]["base_url"]):
+                    cfg[sec_a][sec_b]["api_key"] = ""
+                    continue
             cfg[sec_a][sec_b]["api_key"] = secrets[sec_b]
     return cfg
 
@@ -274,7 +286,7 @@ def public_config(cfg: dict[str, Any]) -> dict[str, Any]:
 
 
 def save_config(patch: dict[str, Any]) -> dict[str, Any]:
-    """Update config; empty api_key preserves stored key, '__CLEAR__' deletes it."""
+    """An empty api_key preserves the key only at the same endpoint. '__CLEAR__' deletes it."""
     with storage_transaction():
         ensure_dirs()
         old = _read_config()
@@ -299,18 +311,29 @@ def save_config(patch: dict[str, Any]) -> dict[str, Any]:
             if isinstance(sect, dict):
                 sect.pop("has_key", None)
                 incoming = sect.pop("api_key", None)
-                if incoming == "__CLEAR__":
+                key = incoming.strip() if isinstance(incoming, str) else ""
+                if sec_b == "openai":
+                    previous = old[sec_a][sec_b]
+                    binding = openai_binding(sect.get("base_url", previous["base_url"]))
+                    if key == "__CLEAR__":
+                        secrets.pop("openai_binding", None)
+                    elif key or previous.get("api_key"):
+                        if not key and binding != openai_binding(previous["base_url"]):
+                            raise ValueError("改写接口地址已变更，请填写新地址的 API Key，或明确清除原 Key 后保存。")
+                        secrets["openai_binding"] = binding
+                if key == "__CLEAR__":
                     secrets.pop(sec_b, None)
-                elif isinstance(incoming, str) and incoming.strip():
-                    secrets[sec_b] = incoming.strip()
+                elif key:
+                    secrets[sec_b] = key
                 elif old[sec_a][sec_b].get("api_key"):
                     secrets[sec_b] = old[sec_a][sec_b]["api_key"]
 
         stored = deep_merge(load_json(CONFIG_PATH, {}), filtered)
         for sec_a, sec_b in _SECRET_PATHS:
             stored.get(sec_a, {}).get(sec_b, {}).pop("api_key", None)
-        save_json(CONFIG_PATH, stored)
-
+        # Publish the key and its binding together before the new URL. A crash
+        # between the two writes must never pair a new URL with a legacy key.
         if secrets or SECRETS_PATH.exists():
             save_json(SECRETS_PATH, secrets)
+        save_json(CONFIG_PATH, stored)
         return _read_config()

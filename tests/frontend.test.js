@@ -16,11 +16,13 @@ class Element {
   dataset = {};
   style = {};
   classList = {
+    contains(name) { return !!this[name]; },
     add(name) { this[name] = true; },
     remove(name) { this[name] = false; },
     toggle(name, value) { this[name] = !!value; },
   };
   focus() { this.focused = true; }
+  click() { this.onclick?.(); }
   showModal() { this.open = true; }
   close() { this.open = false; this.onclose?.(); }
   addEventListener(event, handler) { this["on" + event] = handler; }
@@ -100,6 +102,7 @@ async function studio({workspace = false, assets = [], cache = new Map()} = {}) 
       vm.runInContext(fs.readFileSync(path.join(__dirname, "../h3_studio/static", file), "utf8"), ctx);
     }
   }
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "../h3_studio/static/studio.js"), "utf8"), ctx);
   vm.runInContext(source, ctx);
   await new Promise(setImmediate);
   calls.length = 0;
@@ -262,10 +265,13 @@ function enableSegments(ctx, $, seconds) {
   $("segmentedInput").onchange();
 }
 
-test("长视频默认单次提交，增强模式可分段并随引擎、时长和模式回退", async () => {
+test("长视频在增强模式默认分段，可主动关闭，首尾帧也支持分段", async () => {
   const { ctx, $, calls, responses, setUrl } = await studio();
   setUrl("https://worker.invalid");
   ctx.syncSecondsUI(150);
+  assert.equal(ctx.collectRequestPayload().segmented, true);
+  $("segmentedInput").checked = false;
+  $("segmentedInput").onchange();
   assert.equal(ctx.collectRequestPayload().segmented, undefined);
   assert.equal($("segmentOption").classList.hidden, false);
   enableSegments(ctx, $, 150);
@@ -287,8 +293,8 @@ test("长视频默认单次提交，增强模式可分段并随引擎、时长�
   assert.equal($("segmentedInput").checked, false);
   enableSegments(ctx, $, 16);
   ctx.setMode("frames");
-  assert.equal($("segmentOption").classList.hidden, true);
-  assert.equal(ctx.collectRequestPayload().segmented, undefined);
+  assert.equal($("segmentOption").classList.hidden, false);
+  assert.equal(ctx.collectRequestPayload().segmented, true);
 });
 
 test("分镜可逐段编辑，旧改写不混入，描述变化或空分镜时阻止提交", async () => {
@@ -970,6 +976,10 @@ test("项目存取还原图像和视频草稿、分镜及逐段审核，连接�
   const middle = $("storyboardList").children[1].querySelector("textarea");
   middle.value = "The two sit down.";
   middle.oninput();
+  const ending = $("storyboardList").children[2].querySelector("textarea");
+  assert.equal(ending.value, "");
+  ending.value = "They take a sip.";
+  ending.oninput();
   await $("saveProject").onclick();
   assert.equal(state.projectId, "abc");
   assert.equal($("projectSelect").options[1].value, "abc");
@@ -999,8 +1009,7 @@ test("项目存取还原图像和视频草稿、分镜及逐段审核，连接�
   assert.equal(video.review, true);
   assert.equal(video.segmented, true);
   assert.deepEqual(video.tray.map(t => t.id), ["lead", "guest", "cafe"]);
-  assert.deepEqual(video.segment_prompts, ["<Picture 1> 和 <Picture 2> 走进 <Picture 3>", middle.value,
-    "<Picture 1> 和 <Picture 2> 走进 <Picture 3>"]);
+  assert.deepEqual(video.segment_prompts, ["<Picture 1> 和 <Picture 2> 走进 <Picture 3>", middle.value, ending.value]);
   ctx.setMode("image");
   const image = ctx.collectRequestPayload();
   assert.equal(image.engine, "sdxl");
@@ -1031,7 +1040,8 @@ test("分镜中途切换到 SD 后刷新，再回到视频时仍然分段审核"
   assert.equal($("storyboardWarning").classList.hidden, true);
   ctx.setMode("image");
   ctx.setMode("text");
-  assert.equal(ctx.collectRequestPayload().segmented, undefined);
+  assert.equal(ctx.collectRequestPayload().segmented, true);
+  assert.equal($("storyboardWarning").classList.hidden, false);
 });
 
 test("标签页草稿刷新后保留项目版本和首尾帧，未保存改动可取消切换", async () => {
@@ -1232,4 +1242,112 @@ test("SD LoRA 只列兼容模型，提交保留强度 0，切换算力清空旧�
   setUrl("https://another.invalid");
   assert.equal(ctx.collectRequestPayload().lora_name, undefined);
   assert.equal($("sdLoraWeightParam").classList.hidden, true);
+});
+
+test("30 秒示例完全离线，未连接时显示连接引导，替换示例可取消", async () => {
+  const { ctx, $, calls, state } = await studio();
+  $("exampleStory").click();
+  assert.equal(state.mode, "text");
+  assert.equal(state.storyboard.segments.length, 3);
+  const example = new Set(state.storyboard.segments.map(s => s.prompt));
+  assert.equal(example.size, 3);
+  assert.match($("timeline").markup, /20–30 秒/);
+  assert.match($("storyboardList").children[1].textContent, /10–20 秒/);
+  $("promptInput").value = "我的计划";
+  $("exampleStory").click();
+  assert.equal($("promptInput").value, "我的计划");
+  await ctx.doGenerate();
+  assert.equal($("workerDialog").open, true);
+  assert.equal(calls.length, 0);
+});
+
+test("文字视频点素材后保留原描述和分镜，显式确认更新，首尾帧和纯文字不带隐藏素材", async () => {
+  const {ctx, $, state} = await studio();
+  const asset = {kind:"image", id:"cafe", name:"cafe.png", thumb:"cafe-thumb.png"};
+  state.assets = [asset];
+  $("exampleStory").click();
+  const story = $("promptInput").value;
+  ctx.onAssetClick(asset);
+  assert.equal(state.mode, "ref");
+  assert.equal($("promptInput").value, story);
+  assert.equal(ctx.collectRequestPayload().tray[0].id, "cafe");
+  assert.equal($("storyboardWarning").classList.hidden, false);
+  assert.equal($("keepStoryboard").classList.hidden, false);
+  ctx.confirm = () => true;
+  $("keepStoryboard").onclick();
+  assert.equal($("storyboardWarning").classList.hidden, true);
+  ctx.setMode("text");
+  assert.equal(ctx.collectRequestPayload().tray.length, 0);
+  ctx.setMode("frames");
+  state.frameTarget = "lastId";
+  ctx.onAssetClick(asset);
+  const payload = ctx.collectRequestPayload();
+  assert.equal(payload.tray.length, 0);
+  assert.equal(payload.last_id, "cafe");
+  assert.equal(payload.first_id, null);
+  assert.equal(payload.segmented, true);
+  $("btnManualStoryboard").onclick();
+  assert.equal($("storyboardWarning").classList.hidden, true);
+  state.lastId = null;
+  ctx.renderFrames();
+  assert.equal($("storyboardWarning").classList.hidden, false);
+  ctx.syncSecondsUI(31);
+  assert.equal($("keepStoryboard").classList.hidden, true);
+});
+
+test("描述按行直接提交，参考标签按全文映射，手动分镜保留空段并识别相同动作", async () => {
+  const {ctx, $, state, setUrl, calls, responses} = await studio();
+  setUrl("https://worker.invalid");
+  state.tray = [{id:"a"}, {id:"b"}];
+  $("promptInput").value = "@图片2 入场\n@图片1 打招呼\n@图片2 坐下";
+  ctx.syncSecondsUI(30);
+  $("reviewInput").checked = true;
+  $("reviewInput").onchange();
+  assert.match($("btnGenerate").textContent, /第 1 段/);
+  responses["/api/generate/video"] = {job:{}};
+  await ctx.doGenerate();
+  assert.deepEqual(calls[0].body.segment_prompts, ["<Picture 1> 入场","<Picture 2> 打招呼","<Picture 1> 坐下"]);
+  assert.equal(calls[0].body.review, true);
+  assert.equal(calls.some(c => c.url === "/api/rewrite"), false);
+  $("promptInput").value = "他走进店里。他走进店里。";
+  $("btnManualStoryboard").onclick();
+  assert.match($("beatHint").textContent, /动作可能重复/);
+  assert.equal(state.storyboard.segments[2].prompt, "");
+  await ctx.doGenerate();
+  assert.ok($("storyboardList").children[2].children[0].focused);
+  assert.equal(calls.filter(c => c.url === "/api/generate/video").length, 1);
+});
+
+test("修改改写服务不会沿用已输入的密钥，预设只填表，取消授权不发请求", async () => {
+  const {ctx, $, state, calls} = await studio();
+  state.config.rewriter = {provider:"gemini"};
+  $("setOpenaiBase").value = "https://api.example.net/v1";
+  $("setOpenaiKey").value = "dummy";
+  $("useDeepSeek").click();
+  assert.equal($("setProvider").value, "openai");
+  assert.equal($("setOpenaiBase").value, "https://api.deepseek.com");
+  assert.equal($("setOpenaiModel").value, "deepseek-flash");
+  assert.equal($("setOpenaiKey").value, "");
+  $("btnClearOpenaiKey").click();
+  $("setOpenaiKey").value = "replacement";
+  $("setOpenaiKey").oninput();
+  assert.equal(state.clearOpenaiKey, false);
+  await ctx.doRewrite();
+  assert.equal(calls.length, 0);
+});
+
+test("首尾帧和文字视频切换到生图不带入隐藏底图，长示例跟随所选时长", async () => {
+  for (const mode of ["frames", "text"]) {
+    const {ctx, $, state} = await studio();
+    state.assets = [{id:"a", kind:"image", name:"A"}];
+    state.tray = [{id:"a"}];
+    ctx.setMode(mode);
+    ctx.syncSecondsUI(60);
+    $("useExample").click();
+    assert.equal(new Set($("promptInput").value.split("\n")).size, 5);
+    ctx.setMode("image");
+    assert.equal(ctx.collectRequestPayload().tray.length, 0);
+    ctx.setMode("ref");
+    assert.equal(ctx.collectRequestPayload().tray[0].id, "a");
+  }
 });

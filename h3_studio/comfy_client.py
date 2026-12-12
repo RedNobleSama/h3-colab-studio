@@ -141,6 +141,7 @@ def _capabilities(catalog: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any
     graphs = {"core_h3": core, "lite": lite, "enhanced": enhanced, "motion_context": motion,
               "ph3_image": ph3, "sd_image": sd_graph}
     missing = {name: missing_items(graph) for name, graph in graphs.items()}
+    missing["end_guide"] = [] if "MiniMaxH3AddGuide" in catalog else ["MiniMaxH3AddGuide"]
     missing.update(enhance_graph.missing_features(catalog))
     for engine, filename in sd.DEFAULT_CHECKPOINTS.items():
         missing[engine] = [*missing["sd_image"], *([] if filename in checkpoints else [filename])]
@@ -229,6 +230,11 @@ class ComfyClient:
             "queue": queue_info,
             "capabilities": capabilities,
         }
+
+    def ensure_end_guide(self, url: str) -> None:
+        spec = self.request_json(url, "/object_info/MiniMaxH3AddGuide", timeout=20)
+        if not isinstance(spec, dict) or not isinstance(spec.get("MiniMaxH3AddGuide"), dict):
+            raise ComfyError("该算力端缺少长视频尾帧节点 MiniMaxH3AddGuide。请更新 ComfyUI，或移除尾图后生成。")
 
     def ensure_sd_checkpoint(self, url: str, checkpoint: str) -> None:
         """Check the selected worker before transmitting an img2img source."""

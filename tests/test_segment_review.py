@@ -149,6 +149,92 @@ class TestSegmentReview(StudioTestCase):
         self.assertEqual(jobs._get_job(waiting["id"]), waiting)
         self.assertEqual(self.remote.queue_prompt.call_count, 1)
 
+    def test_editing_next_clip_requires_approval_and_valid_continuation_labels(self):
+        first = self.poll(self.submit(seed=15, segment_prompts=["Beginning", "Old ending"]))
+        for bad in ({"next_prompt": " "}, {"next_prompt": 5}, {"next_prompt": "@图片1"},
+                    {"next_prompt": "<Picture 2>"}, {"action": "retake", "next_prompt": "Wait."},
+                    {"file": "../invalid.mp4", "next_prompt": "Must not persist."}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.decide(first, **bad)
+        self.assertEqual(jobs._get_job(first["id"]), first)
+        self.assertEqual(self.remote.queue_prompt.call_count, 1)
+
+        edited = "Continue from <Picture 1> and cross the bridge."
+        second = self.decide(first, next_prompt=f"  {edited}  ")
+        self.assertEqual(second["segments"][0]["prompt"], "Beginning")
+        self.assertEqual(second["segments"][1]["prompt"], edited)
+        graph = self.remote.queue_prompt.call_args.args[1]
+        self.assertEqual(graph[workflows.N_SAMPLER]["inputs"]["seed"], 16)
+        self.assertIn(edited, graph[workflows.N_COND]["inputs"]["prompt"])
+        self.assertNotIn("Old ending", graph[workflows.N_COND]["inputs"]["prompt"])
+        final = self.poll(second)
+        with self.assertRaises(ValueError):
+            self.decide(final, next_prompt="Extra clip")
+        self.assertEqual(jobs._get_job(final["id"]), final)
+        self.assertEqual(self.remote.queue_prompt.call_count, 2)
+        self.join.assert_not_called()
+
+    @staticmethod
+    def suggestion_request(job):
+        index = job["segment_index"]
+        return dict(segment_index=index, revision=job["review_revision"], file=job["segments"][index]["file"],
+                    next_prompt="Cross the bridge.", provider=config.load_config()["rewriter"]["provider"])
+
+    @patch.object(jobs.direction, "suggest_next")
+    def test_suggestion_rejects_missing_consent_stale_tabs_and_invalid_takes_before_call(self, suggest):
+        first = self.poll(self.submit())
+        revised = self.poll(self.decide(first, "retake", prompt="Different take"))
+        req = self.suggestion_request(revised)
+        for consent in ({}, {"consent": False}, {"consent": 1}, {"consent": "true"}):
+            with self.subTest(consent=consent), self.assertRaisesRegex(ValueError, "确认"):
+                jobs.suggest_segment(first["id"], dict(req, **consent))
+        req["consent"] = True
+        cfg = config.load_config()
+        cfg["rewriter"]["provider"] = "openai"
+        with patch.object(jobs, "load_config", return_value=cfg), self.assertRaisesRegex(ValueError, "服务已改变"):
+            jobs.suggest_segment(first["id"], dict(req, provider="openai", base_url="https://other.invalid"))
+        for bad in (dict(revision=first["review_revision"]), dict(revision=True), dict(segment_index=1),
+                    dict(segment_index=False), dict(provider="other"), dict(file=None), dict(file="../outside.mp4"),
+                    dict(next_prompt=" "), dict(next_prompt="<Picture 2>")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                jobs.suggest_segment(first["id"], dict(req, **bad))
+        self.assertEqual(jobs._get_job(first["id"]), revised)
+        final = self.poll(self.decide(revised))
+        with self.assertRaises(ValueError):
+            jobs.suggest_segment(final["id"], dict(self.suggestion_request(final), consent=True))
+        suggest.assert_not_called()
+
+    @patch.object(jobs.direction, "suggest_next")
+    def test_suggestion_uses_selected_take_and_edited_draft_without_changing_job(self, suggest):
+        first = self.poll(self.submit(segment_prompts=["Original opening", "Old ending"]))
+        revised = self.poll(self.decide(first, "retake", prompt="New opening"))
+        original = first["segments"][0]["file"]
+        req = dict(self.suggestion_request(revised), consent=True, file=original, next_prompt="  Edited ending  ")
+        suggest.return_value = {"prompt": "Continue <Picture 1> across the river.", "provider": req["provider"]}
+        with ThreadingHTTPServer(("127.0.0.1", 0), server.StudioHandler) as httpd:
+            thread = threading.Thread(target=httpd.serve_forever, args=(.01,), daemon=True)
+            thread.start()
+            conn = HTTPConnection(*httpd.server_address, timeout=3)
+            try:
+                conn.request("POST", f"/api/jobs/{first['id']}/suggest-next", json.dumps(req))
+                response = conn.getresponse()
+                self.assertEqual((response.status, json.load(response)), (200, {"ok": True, **suggest.return_value}))
+            finally:
+                conn.close()
+                httpd.shutdown()
+                thread.join()
+        suggest.assert_called_once()
+        parts = suggest.call_args.args[0]["segments"]
+        self.assertEqual(parts[0]["file"], original)
+        self.assertEqual(parts[0]["prompt"], "Original opening")
+        self.assertEqual(parts[1]["prompt"], "Edited ending")
+        suggest.return_value = {"prompt": "<Picture 2>", "provider": req["provider"]}
+        with self.assertRaises(ValueError):
+            jobs.suggest_segment(first["id"], req)
+        self.assertEqual(jobs._get_job(first["id"]), revised)
+        self.assertEqual(self.remote.queue_prompt.call_count, 2)
+        self.join.assert_not_called()
+
     def test_character_is_protected_and_failed_retake_can_restore_prior_take_locally(self):
         asset = dict(id="hero", kind="image", file="p.png", remote_name="p.png",
                      character_profile={"name": "hero", "description": "green scarf"})

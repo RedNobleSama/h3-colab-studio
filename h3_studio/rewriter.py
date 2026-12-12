@@ -14,11 +14,14 @@ from typing import Any
 
 from PIL import Image, ImageOps
 
-from .config import DEFAULT_STATS, GUIDES_CACHE_DIR, GUIDES_DIR, STATS_PATH, load_json, save_json, storage_transaction
+from .config import (DEFAULT_STATS, GUIDES_CACHE_DIR, GUIDES_DIR, STATS_PATH, load_json,
+                     openai_binding, save_json, storage_transaction)
 from .media import extract_sparse_frames, pad_square
 
 GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 HF_GUIDE_BASE = "https://huggingface.co/MiniMaxAI/MiniMax-H3/resolve/main/docs"
+_DEEPSEEK_FLASH = {"deepseek-flash", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp"}
+BILLING_ERROR = "改写服务返回 HTTP 402，请检查 API 账户余额和计费状态，或在设置中切换改写服务。"
 
 GUIDE_FILES = {
     "ref": "VIDEO_PROMPT_WRITING_GUIDE_ref_en.md",
@@ -280,12 +283,17 @@ def _http_json(url: str, payload: dict[str, Any] | None = None, headers: dict[st
         url,
         data=data,
         method="POST" if data is not None else "GET",
-        headers={"Content-Type": "application/json", "User-Agent": "H3-Colab-Studio/0.1", **(headers or {})},
+        headers={"Content-Type": "application/json", "User-Agent": "H3-Colab-Studio/0.1"},
     )
+    for name, value in (headers or {}).items():
+        req.add_unredirected_header(name, value)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
+        if exc.code == 402:
+            exc.close()
+            raise RuntimeError(BILLING_ERROR) from None
         if exc.code in (500, 502, 503) and retries > 0:
             time.sleep(2.5)
             return _http_json(url, payload, headers, timeout, retries - 1)
@@ -342,6 +350,12 @@ def _call_gemini(gm: dict[str, Any], rw: dict[str, Any], system: str, parts: lis
 
 
 def _call_openai(oa: dict[str, Any], rw: dict[str, Any], system: str, parts: list[tuple[str, Any]], max_tokens: int | None = None) -> str:
+    endpoint = _openai_endpoint(oa.get("base_url", ""))
+    url = urllib.parse.urlsplit(endpoint)
+    deepseek = url.scheme == "https" and url.netloc.lower() in ("api.deepseek.com", "api.deepseek.com:443")
+    model = (oa.get("model") or "").strip() or ("deepseek-flash" if deepseek else "gpt-4o-mini")
+    if deepseek and model == "deepseek-v4-pro" and any(kind == "image" for kind, _ in parts):
+        raise ValueError("deepseek-v4-pro 不支持图片输入，请在设置中改用 deepseek-flash。")
     content = [
         {"type": "text", "text": val}
         if kind == "text"
@@ -353,14 +367,18 @@ def _call_openai(oa: dict[str, Any], rw: dict[str, Any], system: str, parts: lis
         messages.append({"role": "system", "content": system})
     messages.append({"role": "user", "content": content})
     payload = {
-        "model": (oa.get("model") or "").strip() or "gpt-4o-mini",
+        "model": model,
         "messages": messages,
         "temperature": float(rw.get("temperature", 0.7)),
         "top_p": float(rw.get("top_p", 0.85)),
         "max_tokens": int(max_tokens or rw.get("max_length", 8192)),
     }
+    # The HTTP API accepts this at the top level. Generic compatible endpoints
+    # may reject it, even if the model name happens to match.
+    if deepseek and model in _DEEPSEEK_FLASH:
+        payload["thinking"] = {"type": "disabled"}
     headers = {"Authorization": "Bearer " + oa["api_key"]} if oa.get("api_key") else {}
-    out = _http_json(_openai_endpoint(oa.get("base_url", "")), payload, headers)
+    out = _http_json(endpoint, payload, headers)
     try:
         text = out["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError) as exc:
@@ -593,10 +611,22 @@ def test_provider(cfg: dict[str, Any], provider: str, override: dict[str, Any] |
     if provider not in ("gemini", "openai"):
         raise ValueError(f"不支持的改写后端：{provider}")
     conf = dict(cfg["rewriter"].get(provider) or {})
+    if provider == "openai" and override and "base_url" in override:
+        if openai_binding(override["base_url"]) != openai_binding(conf.get("base_url", "")):
+            # Both the chat ping and the model list must use the same credentials.
+            # Local servers may accept a test without an API key.
+            conf.pop("api_key", None)
+        conf["base_url"] = override["base_url"]
     for k, v in (override or {}).items():
-        if v not in ("", None):
+        if k == "api_key":
+            key = v.strip() if isinstance(v, str) else ""
+            if key == "__CLEAR__":
+                conf.pop(k, None)
+            elif key:
+                conf[k] = key
+        elif v not in ("", None):
             conf[k] = v
-    rw = dict(cfg["rewriter"], temperature=0.2, top_p=0.9)
+    rw = {"temperature": 0.2, "top_p": 0.9}
     ping = [("text", "Reply with the single word OK.")]
     t0 = time.time()
     models: list[str] = []

@@ -251,8 +251,13 @@ def _build_request(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError("--engine 仅适用于 --mode image 的生图提示词改写。")
     prompt_path = getattr(args, "segment_prompts", None)
     if args.segmented or prompt_path is not None:
-        if args.mode not in ("ref", "text") or args.first or args.last or getattr(args, "lite", False):
-            raise ValueError("分段生成仅支持 Enhanced 引擎的 ref 或 text 模式。")
+        if args.mode not in ("ref", "text", "frames") or getattr(args, "lite", False):
+            raise ValueError("分段生成需要增强引擎，支持 ref、text 和 frames。")
+        if args.mode == "frames":
+            if not (args.first or args.last) or args.image or args.video or args.audio or args.extend:
+                raise ValueError("首尾帧分段请使用 --first 或 --last，不能混用参考素材或延伸原片。")
+        elif args.first or args.last:
+            raise ValueError("指定首帧或尾帧时请使用 --mode frames。")
         if args.mode == "text" and (args.image or args.video or args.audio or args.extend):
             raise ValueError("指定参考素材或延伸原片时请使用 --mode ref。")
         frames = plan_frames(args.seconds)
@@ -570,7 +575,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_rw.add_argument("--prompt", default="")
     s_rw.add_argument("--prompt-file")
     s_rw.add_argument("--seconds", type=float, default=10, help="视频时长（秒，4-150，默认 10）")
-    s_rw.add_argument("--segmented", action="store_true", help="将超过 15 秒的 ref/text 分镜输出为 JSON 字符串数组")
+    s_rw.add_argument("--segmented", action="store_true", help="将超过 15 秒的 ref/text/frames 分镜输出为 JSON 字符串数组")
     s_rw.add_argument("--extend", help="要延伸的原视频路径（ref 模式）")
     _add_character_options(s_rw)
     s_rw.add_argument("--image", action="append", help="参考图路径（可重复，SD 限一张）")
@@ -604,7 +609,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_vid.add_argument("--prompt", default="")
     s_vid.add_argument("--prompt-file")
     s_vid.add_argument("--rewrite", action="store_true", help="先用 Gemini/OpenAI 改写为 H3 规范英文提示词")
-    s_vid.add_argument("--segmented", action="store_true", help="分段生成超过 15 秒的视频（Enhanced ref/text，可配合 --rewrite 自动分镜）")
+    s_vid.add_argument("--segmented", action="store_true", help="分段生成超过 15 秒的视频（Enhanced ref/text/frames，可配合 --rewrite 自动分镜）")
     s_vid.add_argument("--segment-prompts", metavar="FILE", help="使用分镜 JSON 字符串数组，自动开启分段，不能与 --rewrite 同用")
     _add_character_options(s_vid)
     s_vid.add_argument("--image", action="append", help="参考图片（可重复）")
