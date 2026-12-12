@@ -32,7 +32,15 @@
         </div>
         <div class="review-fields">
           <p data-review="note"></p>
-          <label>本段提示词<textarea rows="4" data-review="prompt"></textarea></label>
+          <div class="review-prompt-head">
+            <label for="reviewPrompt">本段提示词</label>
+            <div class="review-assist">
+              <button class="btn btn-sm" data-review="writeRetake">AI 写重拍词</button>
+              <button class="btn btn-sm btn-ghost" data-review="undoRetake" hidden>撤销改写</button>
+            </div>
+          </div>
+          <textarea id="reviewPrompt" rows="4" data-review="prompt" aria-describedby="reviewRetakeStatus"></textarea>
+          <p id="reviewRetakeStatus" data-review="retakeStatus" role="status"></p>
           <label data-review="seedBox">重拍种子（-1 随机）
             <input type="number" min="-1" max="9007199254740991" step="1" data-review="seed">
           </label>
@@ -107,14 +115,16 @@
     const segment = field("segment"), version = field("version"), video = field("video");
     const approve = field("approve"), retake = field("retake"), error = field("error");
     const prompt = field("prompt"), seed = field("seed"), url = field("url");
+    const writeRetake = field("writeRetake"), undoRetake = field("undoRetake");
     const next = field("next"), suggest = field("suggest"), reset = field("reset"), undo = field("undo");
     const edits = new Map();
-    let takes, take, beforeAI = null;
+    let takes, take, beforeAI = null, beforeRetake = null;
     field("title").textContent = fork ? "从指定段重拍" : restore ? "找回旧版" : "审核分段";
     choices(segment, job.segments.map((s, i) => `第 ${i + 1} / ${job.segments.length} 段`));
     segment.value = String(fork ? 0 : job.segment_index);
     segment.disabled = !fork;
     prompt.readOnly = restore;
+    writeRetake.hidden = restore;
     field("seedBox").hidden = field("urlBox").hidden = retake.hidden = restore;
     approve.hidden = fork;
     url.value = job.colab_url;
@@ -141,7 +151,7 @@
     }
     function setBusy(value) {
       busy = value;
-      for (const input of [field("close"), retake, approve, suggest, undo, next, prompt, seed, url]) {
+      for (const input of [field("close"), retake, approve, writeRetake, undoRetake, suggest, undo, next, prompt, seed, url]) {
         input.disabled = busy;
       }
       reset.disabled = busy || !changed();
@@ -164,8 +174,44 @@
       next.oninput();
     };
 
+    function retakeStatus() {
+      undoRetake.hidden = beforeRetake === null;
+      field("retakeStatus").textContent = beforeRetake === null ? "" : "已填入重拍草稿。可继续编辑，点击重拍时才会使用。";
+    }
+    prompt.oninput = () => { error.textContent = ""; };
+    undoRetake.onclick = () => {
+      if (busy || beforeRetake === null) return;
+      prompt.value = beforeRetake;
+      beforeRetake = null;
+      error.textContent = "";
+      retakeStatus();
+    };
+    writeRetake.onclick = () => {
+      if (busy || restore) return;
+      error.textContent = "";
+      if (!globalThis.studioWriter?.request) {
+        error.textContent = "AI 改写功能未加载，请刷新页面或手动编辑。";
+        return;
+      }
+      return globalThis.studioWriter.request({
+        button: writeRetake,
+        read: () => ({
+          kind: "retake", original: take.prompt, text: prompt.value,
+          seconds: job.segments[Number(segment.value)].seconds,
+        }),
+        disclosure: "所选版本的原提示词、本段当前草稿及本段时长",
+        apply: result => {
+          beforeRetake = prompt.value;
+          prompt.value = result.prompt;
+          retakeStatus();
+        },
+        error: message => { error.textContent = message; },
+        busy: setBusy,
+      });
+    };
+
     function preview() {
-      if (take) edits.set(take.file, { prompt: prompt.value, seed: seed.value });
+      if (take) edits.set(take.file, { prompt: prompt.value, seed: seed.value, beforeRetake });
       const part = job.segments[Number(segment.value)];
       take = takes[Number(version.value)];
       const source = "/media/outputs/" + encodeURIComponent(take.file);
@@ -179,6 +225,8 @@
       const edit = edits.get(take.file);
       prompt.value = edit?.prompt ?? take.prompt;
       seed.value = edit?.seed ?? "-1";
+      beforeRetake = edit?.beforeRetake ?? null;
+      retakeStatus();
       draftStatus(changed() ? "已保留下一段草稿。请检查与新选版本的衔接。" : "");
       error.textContent = "";
     }

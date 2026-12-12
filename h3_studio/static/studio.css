@@ -227,3 +227,34 @@ textarea::placeholder, input::placeholder { color: #8396a4; }
 }
 .pick-hint { color: var(--primary); font-size: 13px; }
 .asset-card:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+
+/* Prompt drafting controls sit beside the fields they update. */
+.writer-actions, .writer-option, .takes-writer label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+.writer-primary { background: var(--tint); border-color: #375d58; color: var(--primary); }
+.writer-option { cursor: pointer; color: var(--muted); gap: 4px; }
+.writer-option input { margin: 0; }
+.takes-writer { display: flex; justify-content: space-between; margin: 10px 0; }
+.takes-writer select { width: auto; padding-block: 4px; }
+#sdNegativeField .field-head { display: flex; }
+.storyboard-list .shot-draft { position: relative; font-size: 13px; color: var(--primary); gap: 7px; }
+.write-shot { position: absolute; right: 0; top: -2px; }
+button[aria-busy="true"] { opacity: .6; cursor: wait; }
+button[aria-busy="true"]::before {
+  content: ""; display: inline-block; height: 10px; width: 10px; margin-right: 5px;
+  border: 1px solid currentColor; border-right-color: transparent; border-radius: 50%;
+  animation: writing .8s linear infinite;
+}
+@keyframes writing { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  button[aria-busy="true"]::before { animation: none; }
+}
+@media (max-width: 420px) {
+  .writer-actions { gap: 4px; }
+  .writer-primary { padding: 5px 7px; }
+  .storyboard-list .shot-draft { font-size: 12px; }
+}

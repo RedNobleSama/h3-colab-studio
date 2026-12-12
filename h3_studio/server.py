@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import enhance, lora_jobs, postprocess
+from . import drafts, enhance, lora_jobs, postprocess
 from . import projects
 from .batch import submit_images, submit_videos, submit_views
 from .comfy_client import COMFY, MONITOR, ComfyError
@@ -317,6 +317,10 @@ class StudioHandler(BaseHTTPRequestHandler):
             if path == "/api/guides/sync":
                 res = sync_official_guides(force=bool(body.get("force", True)))
                 self._send_json({"ok": True, "result": res, "guides": guides_status()})
+                return
+
+            if path == "/api/prompt-draft":
+                self._send_json({"ok": True, **drafts.generate(body)})
                 return
 
             if path == "/api/rewrite":

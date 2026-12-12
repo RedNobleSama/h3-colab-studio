@@ -45,6 +45,31 @@ globalThis.studioCast = (() => {
   }
   function edit(asset) {
     const profile = asset.character_profile || {};
+    const button = $("writeProfile"), description = $("profileDescription"), error = $("profileError");
+    const dialog = $("profileDialog");
+    // A reopened dialog, even for this same picture, is a different draft.
+    const active = () => dialog.open && button.onclick === write && dialog.dataset.assetId === asset.id &&
+      !description.disabled && find(asset.id)?.kind === "image";
+    function write() {
+      if (!active()) return;
+      if (!globalThis.studioWriter?.request) {
+        error.textContent = "AI 填写功能未加载，请刷新页面或手动编辑。";
+        error.classList.remove("hidden");
+        return;
+      }
+      error.classList.add("hidden");
+      return globalThis.studioWriter.request({
+        button, disclosure: "人物主图和当前外观要点",
+        read: () => active() ? {kind: "profile", asset_id: asset.id, text: description.value} : null,
+        apply: ({prompt}) => { description.value = prompt; },
+        error(message) {
+          if (!active()) return;
+          error.textContent = message;
+          error.classList.remove("hidden");
+        },
+      });
+    }
+    button.onclick = write;
     const grid = $("profileRefs");
     grid.replaceChildren();
     for (const [key, label] of Object.entries(labels)) {

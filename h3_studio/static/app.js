@@ -615,6 +615,7 @@ function updateImageCount() {
 }
 
 function updateImageUI() {
+  globalThis.studioWriter?.refresh();
   const image = state.mode === "image";
   const sd = usingSD();
   const engine = imageEngine();
@@ -642,9 +643,10 @@ function updateImageUI() {
   $("promptHint").textContent = usingCharacter() ? "人物已自动引用，直接描述动作、场景、镜头和对白即可。"
     : sd ? "可直接填写英文提示词，或将中文描述改写为英文。" : defaultHint;
   $("promptInput").placeholder = usingCharacter() ? "例如：她推开花店的玻璃门，转身向镜头微笑，用中文说「早上好」。镜头从中景缓缓推近。"
-    : sd ? "例如：portrait of an adult florist, short black hair, green apron, plain background, soft daylight" : defaultPlaceholder;
+    : sd ? "可留空点「AI 写描述」生成英文提示词，也可输入关键词，例如短发花艺师、绿色围裙、柔和日光。"
+    : image ? "描述你想画的内容或修改要求，也可以留空点「AI 写描述」。" : defaultPlaceholder;
   $("finalPromptInput").placeholder = sd ? "可直接粘贴 SD 英文提示词，留空则使用上方描述" : "点击「AI 改写」或粘贴 H3 规范提示词";
-  if (!state.segmented) $("btnRewrite").textContent = sd ? "AI 改写为英文" : "AI 改写";
+  if (!state.segmented) $("btnRewrite").textContent = sd ? ($("writePair").checked ? "AI 写正负词" : "AI 改写为英文") : "AI 改写";
   if (image) {
     $("trayTitle").textContent = sd ? "底图（可选，限 1 张）" : "参考图（可选）";
     if (!sd) {
@@ -782,6 +784,7 @@ function updateSegmentUI(seconds = clampSeconds($("secondsNumberInput").value ||
       : "手动分镜免费，AI 分镜会调用外部服务。";
   }
   globalThis.studioUI?.refresh(seconds);
+  globalThis.studioWriter?.refresh();
   updateStoryboardWarning();
   if (!$("btnGenerate").disabled && state.mode !== "image") {
     $("btnGenerate").textContent = !enabled ? "生成视频" : $("reviewInput").checked
@@ -798,18 +801,20 @@ function setStoryboard(segments, source) {
     $("storyboardRefs").classList.toggle("hidden", state.mode !== "ref");
     let start = 0;
     segments.forEach((segment, i) => {
-      const label = document.createElement("label");
-      label.className = "field-stack";
+      const label = document.createElement("div");
+      label.className = "field-stack shot-draft";
       const end = start + Number(segment.seconds);
       label.textContent = `第 ${i + 1} 段 · ${+start.toFixed(2)}–${+end.toFixed(2)} 秒`;
       start = end;
       const input = document.createElement("textarea");
       input.rows = 3;
+      input.setAttribute?.("aria-label", label.textContent);
       input.value = segment.prompt;
       input.placeholder = !i ? "开场在哪里？人物正在做什么？" : i === segments.length - 1 ?
         "接着上一个动作，写出故事如何收尾。" : "接着上一段，镜头跟随人物发生什么新变化？";
       input.addEventListener("input", () => { segment.prompt = input.value; updateStoryboardWarning(); });
       label.appendChild(input);
+      globalThis.studioWriter?.shotButton(label, input, segment, i);
       list.appendChild(label);
     });
   }
@@ -945,11 +950,20 @@ function rewriteSource({ mode, engine, prompt, seconds, tray, character_id, expe
 }
 
 async function doRewrite() {
+  if ($("btnRewrite").disabled) return;
+  if (usingSD() && $("writePair").checked) return globalThis.studioWriter?.writePair();
   const replace = state.segmented && state.storyboard;
-  const rw = state.config?.rewriter;
-  const destination = rw?.provider === "openai" ? rw.openai?.base_url : "Google Gemini";
-  const disclosure = rw ? `将把描述和相关参考图、视频抽帧发送给 ${destination}，可能产生费用。` : "";
-  if ((rw || replace) && !confirm(disclosure + (replace ? "成功后将替换现有分镜。" : "") + "确定继续吗？")) return;
+  let recipient;
+  try {
+    recipient = globalThis.studioWriter.destination();
+  } catch (error) {
+    return toast(error.message, "err");
+  }
+  const blank = !$("promptInput").value.trim();
+  const disclosure = `${blank ? "由 AI 从零构思。" : ""}将把描述和相关参考图、人物要点、视频抽帧及音频编号发送给 ${recipient.title}，可能产生费用。`;
+  const overwrite = replace ? "成功后将替换现有分镜。" :
+    !state.segmented && $("finalPromptInput").value.trim() ? "成功后将替换已有最终提示词。" : "";
+  if (!confirm(disclosure + overwrite + "确定继续吗？")) return;
   const btn = $("btnRewrite");
   const status = $("rewriteStatus");
   btn.disabled = true;
@@ -963,9 +977,11 @@ async function doRewrite() {
     const project = state.projectId;
     const previous = JSON.stringify(state.storyboard);
     const text = $("finalPromptInput").value;
-    const recipient = rw ? {expected_provider: rw.provider, expected_url: rw.openai?.base_url} : {};
-    const res = await api("/api/rewrite", { method: "POST", body: JSON.stringify({...payload, ...recipient}) });
-    if (project !== state.projectId || source !== rewriteSource(collectRequestPayload()) || text !== $("finalPromptInput").value ||
+    const res = await api("/api/rewrite", { method: "POST", body: JSON.stringify({
+      ...payload, ...recipient.params, ...(blank ? {from_scratch:true} : {}),
+    }) });
+    if (project !== state.projectId || recipient.title !== globalThis.studioWriter.destination().title ||
+        source !== rewriteSource(collectRequestPayload()) || text !== $("finalPromptInput").value ||
         previous !== JSON.stringify(state.storyboard)) {
       status.textContent = "创作内容已变化，已保留你的修改。请重新请求改写或分镜。";
       return;
@@ -976,12 +992,15 @@ async function doRewrite() {
         throw new Error("分镜数量或内容不完整，请重新分镜。");
       }
       setStoryboard(res.segments, source);
+      $("storyboard").scrollIntoView?.({block:"nearest"});
       status.textContent = `分镜完成（${res.provider} · ${res.segments.length} 段 · ${res.seconds_used}s）`;
       return;
     }
+    if (typeof res.prompt !== "string" || !res.prompt.trim()) throw new Error("AI 未返回提示词，已保留原稿。");
     state.rewriteSource = source;
     $("finalPromptInput").value = res.prompt;
     $("finalPromptDetails").open = true;
+    $("finalPromptInput").focus();
     updateWordCount();
     status.textContent = `改写完成（${res.provider} · ${res.task} · ${res.seconds_used}s）`;
     toast("提示词改写完成，可直接查看或微调后提交", "ok");
@@ -995,6 +1014,7 @@ async function doRewrite() {
 }
 
 async function doGenerate() {
+  if ($("btnRewrite").disabled) return toast("请等待 AI 写作完成，再确认提示词并提交。", "err");
   const topUrl = $("colabUrlInput").value.trim();
   if (!topUrl) {
     globalThis.studioUI?.connect();
@@ -1005,10 +1025,6 @@ async function doGenerate() {
   const invalid = sdInputError(payload);
   if (invalid) {
     toast(invalid, "err");
-    return;
-  }
-  if (payload.segmented && $("btnRewrite").disabled) {
-    toast("请等待分镜完成后再提交。", "err");
     return;
   }
   if (payload.segmented && state.colabInfo?.capabilities?.motion_context === false) {
@@ -1635,6 +1651,7 @@ async function testLlm(provider) {
 
 function init() {
   globalThis.studioUI?.init();
+  globalThis.studioWriter?.init();
   globalThis.studioReview?.init();
   globalThis.studioPost?.init();
   globalThis.studioEnhance?.init();

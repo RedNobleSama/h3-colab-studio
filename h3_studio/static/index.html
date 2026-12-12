@@ -67,7 +67,7 @@
       <button data-route="frames"><strong>指定开头或结尾的画面</strong><span>点击首帧或尾帧位置，再去素材库选图。只选一张也可以生成。</span></button>
       <button data-route="image"><strong>先用 SD 画人物</strong><span>描述人物长相和服装，提交生图。在满意的成品上点「用作人物参考」，再写动作。</span></button>
       <button data-route="long"><strong>试试 30 秒连续故事</strong><span>加载一份可编辑的三段示例。先写开头，再推进动作，最后收尾。无需调用外部 AI。</span></button>
-      <p>AI 改写和分镜是可选功能，会把描述及相关图片发往设置中的服务。自行填写分镜只会在提交生成时使用 Colab。</p>
+      <p>不知怎么写？在设置里选好 AI 服务，点「AI 写描述」或「AI 写故事」。可留空让 AI 构思，也能输入关键词或选素材。确认发送后会得到可编辑的草稿，点生成才用 Colab。</p>
     </div>
   </dialog>
   <nav class="compact-nav" aria-label="工作区"><button data-pane="library">素材库</button><button data-pane="composer" class="active">创作</button><button data-pane="jobs">任务</button></nav>
@@ -176,13 +176,17 @@
         <!-- Prompt Box -->
         <div class="field">
           <div class="field-head">
-            <label for="promptInput" id="promptTitle">描述画面</label><button class="btn-link" id="useExample">填入示例</button>
+            <label for="promptInput" id="promptTitle">描述画面</label>
+            <div class="writer-actions">
+              <button class="btn-link" id="useExample">填入示例</button>
+              <button class="btn btn-sm btn-secondary writer-primary" id="writeIdea">AI 写描述</button>
+            </div>
             <span class="muted" id="promptHint">可写中文，点击已选素材的标签插入引用。</span>
           </div>
           <textarea
             id="promptInput"
             rows="4"
-            placeholder="例如：她推开咖啡馆的门，走到窗边坐下。镜头从身后跟随，阳光照在她的侧脸。"
+            placeholder="可以留空让 AI 构思，或写几个关键词。例如，清晨的咖啡馆，店员推门进来，镜头从身后跟随。"
           ></textarea>
         </div>
 
@@ -295,6 +299,7 @@
         <div class="rewrite-bar">
           <button class="btn btn-accent" id="btnRewrite">AI 改写</button>
           <button class="btn btn-secondary hidden" id="btnManualStoryboard">手动分镜</button>
+          <label id="pairOption" class="hidden writer-option"><input type="checkbox" id="writePair">同时写负面词</label>
           <span class="muted" id="rewriteStatus" role="status">选用外部 AI 优化描述，也可以直接生成。</span>
         </div>
 
@@ -305,10 +310,12 @@
           </summary>
           <textarea
             id="finalPromptInput"
+            aria-labelledby="finalPromptLabel"
             rows="7"
             placeholder="点击「AI 改写」后会填充完整 H3 规范提示词，也可直接粘贴现成的英文 H3 提示词..."
           ></textarea>
           <div class="details-actions">
+            <button class="btn-link hidden" id="writeShared">AI 写共用提示词</button>
             <button class="btn-link" id="btnClearFinalPrompt">清空最终提示词</button>
           </div>
         </details>
@@ -377,15 +384,23 @@
               <input type="number" id="sdCfgInput" min="0" max="30" step="any" value="7" />
             </label>
           </div>
-          <label class="field hidden" id="sdNegativeField">
-            <span>负面提示词 <span class="muted">可选</span></span>
+          <div class="field hidden" id="sdNegativeField">
+            <div class="field-head"><label for="sdNegativeInput">负面提示词 <span class="muted">可选</span></label>
+              <button class="btn-link" id="writeNegative">AI 写负面词</button>
+            </div>
             <textarea id="sdNegativeInput" rows="2" placeholder="描述想避免的内容，例如 blurry, watermark"></textarea>
-          </label>
+          </div>
         </details>
         <details class="batch-video" id="videoBatch">
           <summary>批量生成独立视频</summary>
-          <p class="muted">沿用当前素材、画幅、时长与引擎。每行一条视频描述，单独排队和计费。不会使用上方描述、最终提示词或 AI 改写。</p>
-          <textarea id="videoTakes" rows="4" placeholder="她面向镜头微笑&#10;她走进花店，拿起一束花"></textarea>
+          <p class="muted">沿用当前素材、画幅、时长与引擎。每行一条视频描述，单独排队和计费。提交时只使用下方各行文字。</p>
+          <div class="writer-actions takes-writer">
+            <label>生成条数 <select id="takesCount" aria-label="AI 生成独立视频描述条数">
+              <option>2</option><option selected>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option>
+            </select></label>
+            <button class="btn-link" id="writeTakes">AI 写多条描述</button>
+          </div>
+          <textarea id="videoTakes" aria-label="独立视频描述，每行一条" rows="4" placeholder="她面向镜头微笑&#10;她走进花店，拿起一束花"></textarea>
           <button class="btn btn-secondary btn-sm" id="queueVideos">按行提交 2–8 条视频</button>
           <div id="videoBatchStatus" role="status" class="muted"></div>
         </details>
@@ -430,10 +445,13 @@
           <label><input type="checkbox" id="view-three_quarter" checked /> 斜侧半身</label>
           <label><input type="checkbox" id="view-full" checked /> 全身</label>
         </div>
-        <label class="field-stack">外观提示词（建议英文）
+        <div class="field-stack">
+          <div class="field-head"><label for="viewPrompt">外观提示词（建议英文）</label>
+            <button type="button" class="btn-link" id="writeAppearance">AI 写外观</button>
+          </div>
           <textarea id="viewPrompt" rows="3" maxlength="1000" required placeholder="short black hair, green apron, silver glasses"></textarea>
           <span class="muted">保留人物特征，删除原提示词中的姿势与角度。每一张都会自动加入所选视角。</span>
-        </label>
+        </div>
         <div class="profile-refs">
           <label class="param">图片引擎
             <select id="viewEngine"><option value="sdxl">SDXL 1.0</option><option value="sd15">SD 1.5</option></select>
@@ -467,11 +485,13 @@
             <span class="muted">名称仅在本地显示，可在素材库的「人物」中找到。</span>
           </label>
         </div>
-        <label class="field">
-          <span>外观要点（选填）</span>
+        <div class="field">
+          <div class="field-head"><label for="profileDescription">外观要点（选填）</label>
+            <button type="button" class="btn-link" id="writeProfile">AI 看图填写</button>
+          </div>
           <textarea id="profileDescription" maxlength="300" rows="3" placeholder="例如 齐耳黑发，浅棕色眼睛，银色圆框眼镜"></textarea>
           <span class="muted">写一行需要保留的特征。作为人物参考时，每段视频都会带上这些要点。使用 AI 改写或分镜时，图和要点会发给配置的改写服务。</span>
-        </label>
+        </div>
         <div class="profile-refs" id="profileRefs"></div>
         <span class="muted">选填。选择这个人物时，附图和声音会随每段视频发送到 Colab。使用 AI 改写时会发送附图，声音仅传编号。</span>
         <button type="button" class="btn btn-secondary btn-sm hidden" id="reuseRecipe">载入这张图的 SD 参数</button>
@@ -606,7 +626,8 @@
           <button class="btn-link" id="forgetToken">清除当前地址的口令</button>
         </div>
         <div class="settings-section">
-          <h4>1. AI 改写与分镜（选填）</h4>
+          <h4>1. AI 提示词与分镜（选填）</h4>
+          <p class="muted">写描述、分镜、负面词和训练说明都会使用这里保存的服务。使用参考图、视频抽帧或看图填写时，请选择支持图片的模型。</p>
           <button type="button" class="btn btn-sm btn-secondary" id="useDeepSeek">填入 DeepSeek 配置</button>
           <label class="field-inline">
             <span>默认改写服务</span>
@@ -710,6 +731,7 @@
   <script src="/static/post.js"></script>
   <script src="/static/enhance.js"></script>
   <script src="/static/studio.js"></script>
+  <script src="/static/writer.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

@@ -70,6 +70,7 @@ globalThis.studioProjects = (() => {
     $("sdCheckpointInput").dataset.engine = "";
     $("sdLora").dataset.engine = "";
     $("sdCountInput").value = "1";
+    $("writePair").checked = false;
     $("sdBatchNotice").textContent = "";
     $("videoBatchStatus").textContent = "";
     $("videoBatch").open = !!values.videoTakes;
@@ -189,6 +190,7 @@ globalThis.studioProjects = (() => {
 
   async function queue() {
     if ($("queueVideos").disabled) return;
+    if (globalThis.studioWriter?.composing()) return toast("请等待 AI 写作完成并核对描述。", "err");
     const payload = collectRequestPayload();
     const prompts = $("videoTakes").value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
     const url = $("colabUrlInput").value.trim();

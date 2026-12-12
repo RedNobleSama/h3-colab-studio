@@ -36,7 +36,7 @@ from .config import (
 )
 from .media import conform_video, detect_kind, extract_last_frame, join_clips, make_thumbnail, probe_media
 from .rewriter import (
-    raw_video_prompt, replace_mentions, rewrite_image_prompt, rewrite_sd_prompt, rewrite_video_prompt,
+    check_destination, raw_video_prompt, replace_mentions, rewrite_image_prompt, rewrite_sd_prompt, rewrite_video_prompt,
     strip_sd_references, with_character_reference,
 )
 from .workflows import (
@@ -384,12 +384,17 @@ def _segmented(req: dict[str, Any]) -> bool:
 def run_rewrite(req: dict[str, Any]) -> dict[str, Any]:
     cfg = load_config()
     rw = cfg["rewriter"]
-    if "expected_provider" in req and (
-        req["expected_provider"] != rw["provider"]
-        or (rw["provider"] == "openai" and req.get("expected_url") != rw["openai"]["base_url"])
-    ):
-        raise ValueError("改写服务已改变，请刷新页面并重新确认。")
+    if "expected_provider" in req:
+        check_destination(rw, req)
     mode = req.get("mode", "ref")
+    if req.get("from_scratch") is True and not str(req.get("prompt") or "").strip():
+        if req.get("consent") is not True:
+            raise ValueError("请先确认由 AI 从零构思。")
+        brief = ("Create a specific original still image with a clear subject, environment, framing and lighting."
+                 if mode == "image" else
+                 "Invent an original cinematic scene with a clear opening, progressive action, camera movement "
+                 "and a satisfying ending. Keep appearance and voice consistent without repeating actions.")
+        req = dict(req, prompt=brief + " Use supplied references in their assigned roles, if any.")
     if _segmented(req):
         seconds = sequence.duration(req)
         tagged, chosen, task, extend_src = resolve_video_inputs(req)

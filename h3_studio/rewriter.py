@@ -311,6 +311,15 @@ def _http_json(url: str, payload: dict[str, Any] | None = None, headers: dict[st
         raise RuntimeError(f"无法连接 LLM 接口：{exc.reason}") from exc
 
 
+def check_destination(rw: dict[str, Any], request: dict[str, Any]) -> None:
+    """Reject a stale browser confirmation before sending any content to a model."""
+    provider = rw.get("provider")
+    if (provider not in ("gemini", "openai") or request.get("expected_provider") != provider
+            or (provider == "openai" and request.get("expected_url") != rw[provider]["base_url"])
+            or ("expected_model" in request and request["expected_model"] != rw[provider].get("model"))):
+        raise ValueError("改写服务已改变，请刷新页面并重新确认。")
+
+
 def _openai_endpoint(base_url: str) -> str:
     base = (base_url or "").strip().rstrip("/")
     if not base:
@@ -392,6 +401,8 @@ def video_reference_parts(
     rw: dict[str, Any],
     text: str,
     chosen: dict[str, list[dict[str, Any]]],
+    *,
+    h3_sections: bool = True,
 ) -> list[tuple[str, Any]]:
     """Label references once, preserving the order used by the ComfyUI graph."""
     side = int(rw.get("image_side", 768))
@@ -401,11 +412,11 @@ def video_reference_parts(
             label = f"<{LABEL[kind]} {idx}>"
             text += f"{CHINESE_NAME[kind]}{idx} / reference {kind} {idx}: {label}."
             if kind == "image" and item.get("character"):
-                text += (
-                    f" {_character_direction(item)}\nDefine this person as <Subject {idx}> in subject_definitions "
-                    f"and link them to <Picture {idx}> in retention_analysis for every clip. "
-                    "The portrait does not prescribe a starting frame.\n"
-                )
+                text += f" {_character_direction(item)}\n"
+                if h3_sections:
+                    text += (f"Define this person as <Subject {idx}> in subject_definitions "
+                             f"and link them to <Picture {idx}> in retention_analysis for every clip. ")
+                text += "The portrait does not prescribe a starting frame.\n"
             local_path = Path(item["local_path"])
             if kind == "image" and local_path.is_file():
                 with Image.open(local_path) as im:
@@ -587,7 +598,8 @@ def rewrite_sd_prompt(
     system = (
         "Write one concise English CLIP positive prompt for " + style + " "
         "Describe the final image. Prioritize the main subject, composition and requested changes, "
-        "then lighting, setting, palette and style. Preserve explicit constraints and exact quoted text. "
+        "then lighting, setting, palette and style. Preserve explicit constraints, exact quoted text "
+        "and LoRA trigger tokens verbatim. "
         "Use up to 45 words. Return a single plain-text line without headings, explanations, "
         "image placeholders, negative prompts or generation settings."
     )

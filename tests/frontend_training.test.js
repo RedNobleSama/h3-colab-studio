@@ -19,14 +19,16 @@ class Element {
   checked = false;
   disabled = false;
   value = "";
-  classList = {toggle() {}, remove() {}};
+  classList = {toggle() {}, add(name) { this[name] = true; }, remove(name) { this[name] = false; }};
+  dataset = {};
+  get options() { return this.children; }
   append(...children) { this.children.push(...children); }
   appendChild(child) { this.append(child); }
   replaceChildren(...children) { this.children = children; }
   add(option) { this.children.push(option); }
   setAttribute(name, value) { this[name] = value; }
   showModal() { this.open = true; }
-  close() { this.open = false; this.onclose(); }
+  close() { this.open = false; this.onclose?.(); }
   focus() { this.focused = true; }
 }
 
@@ -78,9 +80,9 @@ function studio() {
   const add = job => ctx.studioTraining.addActions(job, actions);
   const rows = () => Object.fromEntries(f("list").children.map(item => {
     const [preview, group] = item.children;
-    const [label, caption] = group.children;
+    const [label, caption, write] = group.children;
     const box = label.children[0];
-    return [box.value, {item, preview, box, caption}];
+    return [box.value, {item, preview, box, caption, write}];
   }));
   const submit = () => f("form").onsubmit({preventDefault() {}});
   function fill() {
@@ -90,6 +92,127 @@ function studio() {
   }
   return {ctx, $, f, dialog, actions:actions.children, add, rows, submit, fill, calls, messages, confirms, replies, state};
 }
+
+// Simulate a delayed answer at the shared writer boundary, without a provider or worker.
+function captureWriter(ctx) {
+  ctx.studioWriter = {request(options) {
+    const body = {...options.read()};
+    return {
+      body, options,
+      finish(prompt) {
+        if (JSON.stringify(body) === JSON.stringify(options.read())) options.apply({prompt});
+      },
+    };
+  }};
+}
+
+test("逐张写训练说明只发送当前选中图，生成触发词不发送图片，结果可继续修改", async () => {
+  const {ctx, $, f, rows, calls, submit} = studio();
+  captureWriter(ctx);
+  await $("trainCharacter").onclick();
+  const r = rows();
+  assert.equal(r.extra.write.hidden, true);
+  assert.equal(r.extra.write.onclick(), undefined);
+  assert.equal(r.left.write.type, "button");
+  assert.equal(r.left.write.hidden, false);
+  r.left.caption.value = "蓝围裙";
+  const caption = r.left.write.onclick();
+  assert.equal(caption.options.button, r.left.write);
+  assert.match(caption.options.disclosure, /图片/);
+  assert.deepEqual(caption.body, {kind:"caption", asset_id:"left", text:"蓝围裙"});
+  caption.finish("blue apron, left profile");
+  assert.equal(r.left.caption.value, "blue apron, left profile");
+  assert.equal(r.portrait.caption.value, "");
+  f("name").value = "apron";
+  f("trigger").value = "old";
+  const trigger = f("write-trigger").onclick();
+  assert.deepEqual(trigger.body, {kind:"trigger", name:"apron", text:"old"});
+  assert.match(trigger.options.disclosure, /名称.*触发词/);
+  trigger.finish("apr03");
+  assert.equal(f("trigger").value, "apr03");
+  assert.equal(calls.length, 1);
+  r.left.caption.value += ", outside";
+  f("consent").checked = true;
+  await submit();
+  assert.equal(calls[1].body.trigger, "apr03");
+  assert.equal(calls[1].body.images[1].caption, "blue apron, left profile, outside");
+});
+
+test("训练说明或名称变更、取消勾选、重开训练窗口后不接受过期 AI 结果", async () => {
+  const {ctx, $, f, rows, dialog, calls} = studio();
+  captureWriter(ctx);
+  await $("trainCharacter").onclick();
+  const {left} = rows();
+  const pending = left.write.onclick();
+  left.caption.value = "user draft";
+  pending.finish("stale");
+  assert.equal(left.caption.value, "user draft");
+  const unchecked = left.write.onclick();
+  left.box.checked = false;
+  left.box.onchange();
+  assert.equal(left.write.hidden, true);
+  assert.equal(unchecked.options.read(), null);
+  const trigger = f("write-trigger").onclick();
+  f("name").value = "edited";
+  trigger.finish("stale");
+  assert.equal(f("trigger").value, "");
+  f("name").value = "";
+  const older = f("write-trigger").onclick();
+  dialog.close();
+  await $("trainCharacter").onclick();
+  assert.equal(older.options.read(), null);
+  older.options.error("old error");
+  assert.notEqual(f("status").textContent, "old error");
+  f("write-trigger").onclick().options.error("请配置密钥");
+  assert.equal(f("status").textContent, "请配置密钥");
+  assert.equal(calls.length, 2);
+});
+
+test("人物档案和角度图只发送主图及对应的外观草稿，不提交或替换其他字段", () => {
+  const {ctx, $, state, calls} = studio();
+  captureWriter(ctx);
+  for (const file of ["cast.js", "portraits.js"]) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, "../h3_studio/static", file), "utf8"), ctx);
+  }
+  const asset = state.assets.find(a => a.id === state.characterId);
+  const dialog = $("profileDialog");
+  dialog.dataset.assetId = asset.id;
+  $("profileName").value = "私人标签";
+  $("profileDescription").value = "银色眼镜";
+  ctx.studioCast.edit(asset);
+  dialog.showModal();
+  const profile = $("writeProfile").onclick();
+  assert.deepEqual(profile.body, {kind:"profile", asset_id:"portrait", text:"银色眼镜"});
+  profile.finish("黑短发，银色圆框眼镜");
+  assert.equal($("profileDescription").value, "黑短发，银色圆框眼镜");
+  assert.equal($("profileName").value, "私人标签");
+  const old = $("writeProfile").onclick();
+  dialog.close();
+  ctx.studioCast.edit(asset);
+  dialog.showModal();
+  assert.equal(old.options.read(), null);
+  $("writeProfile").onclick().options.error("模型异常");
+  assert.equal($("profileError").classList.hidden, false);
+  assert.equal($("profileError").textContent, "模型异常");
+  dialog.close();
+  $("viewForm").reset = () => {};
+  ctx.studioPortraits.init();
+  $("poseVariants").onclick();
+  $("viewPrompt").value = "round glasses";
+  const appearance = $("writeAppearance").onclick();
+  assert.deepEqual(appearance.body, {kind:"appearance", asset_id:"portrait", text:"round glasses"});
+  appearance.finish("short black hair, round glasses");
+  assert.equal($("viewPrompt").value, "short black hair, round glasses");
+  const stale = $("writeAppearance").onclick();
+  $("viewPrompt").value = "custom hair";
+  stale.finish("stale");
+  assert.equal($("viewPrompt").value, "custom hair");
+  $("writeAppearance").onclick().options.error("角度图错误");
+  assert.equal($("viewStatus").textContent, "角度图错误");
+  $("viewClose").onclick();
+  assert.equal(stale.options.read(), null);
+  assert.equal(calls.length, 0);
+});
 
 test("人物训练只预选主图、侧脸和全身，可用英文补充每张图，并隔离与训练无关的素材", async () => {
   const {$, f, rows, calls, fill, submit, dialog, state, confirms} = studio();

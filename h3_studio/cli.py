@@ -13,7 +13,7 @@ from typing import Any
 
 from PIL import Image
 
-from . import enhance, jobs, lora_jobs, sd
+from . import drafts, enhance, jobs, lora_jobs, rewriter, sd
 from .comfy_client import COMFY, MONITOR
 from .config import OUTPUTS_DIR, PROJECT_ROOT, load_config, save_config
 from .jobs import add_asset_file, refresh_jobs, run_rewrite, submit_image_job, submit_video_job
@@ -268,6 +268,11 @@ def _build_request(args: argparse.Namespace) -> dict[str, Any]:
             req["segment_prompts"] = _read_segment_prompts(prompt_path, len(frames))
 
     req["prompt"] = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else args.prompt
+    if args.cmd == "rewrite":
+        if args.from_scratch:
+            req.update(from_scratch=True, consent=True)
+        elif not req["prompt"].strip() or (args.with_negative and not rewriter.strip_sd_references(req["prompt"])):
+            raise ValueError("请用 --prompt 或 --prompt-file 提供描述。若要让 AI 从零构思，请明确指定 --from-scratch。")
     character_id = _character_id(args)
     if character_id:
         if character_id in args.co_star_id:
@@ -290,7 +295,17 @@ def _build_request(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _cmd_rewrite(args: argparse.Namespace) -> int:
-    res = run_rewrite(_build_request(args))
+    if args.with_negative and (args.mode != "image" or args.engine not in sd.SD_ENGINES):
+        raise ValueError("--with-negative 仅适用于 --mode image 且 --engine 为 sdxl 或 sd15。")
+    req = _build_request(args)
+    if args.with_negative:
+        rw = load_config()["rewriter"]
+        req.update(kind="pair", consent=True, expected_provider=rw["provider"],
+                   expected_model=rw[rw["provider"]].get("model"), expected_url=rw["openai"]["base_url"])
+        pair = drafts.generate(req)
+        print(json.dumps({k: pair[k] for k in ("prompt", "negative_prompt")}, ensure_ascii=False, indent=2))
+        return 0
+    res = run_rewrite(req)
     if args.segmented:
         print(json.dumps([s["prompt"] for s in res["segments"]], ensure_ascii=False, indent=2))
     else:
@@ -569,11 +584,14 @@ def build_parser() -> argparse.ArgumentParser:
     remove.add_argument("asset_id", metavar="ASSET_ID", help="本地图片素材 ID")
     s_char.set_defaults(func=_cmd_characters)
 
-    s_rw = sub.add_parser("rewrite", help="使用外部 LLM API 改写提示词")
+    s_rw = sub.add_parser("rewrite", help="使用外部 LLM API 生成或改写提示词")
     s_rw.add_argument("--mode", choices=["ref", "frames", "text", "image"], default="ref")
     s_rw.add_argument("--engine", choices=("ph3", *sd.SD_ENGINES), help="--mode image 的生图引擎（默认 ph3）")
     s_rw.add_argument("--prompt", default="")
     s_rw.add_argument("--prompt-file")
+    s_rw.add_argument("--from-scratch", action="store_true", help="允许描述留空，由配置的 AI 根据可选参考素材从零构思")
+    s_rw.add_argument("--with-negative", action="store_true",
+                      help="SDXL 或 SD 1.5 一次生成正负提示词，输出含 prompt 和 negative_prompt 的 JSON 对象")
     s_rw.add_argument("--seconds", type=float, default=10, help="视频时长（秒，4-150，默认 10）")
     s_rw.add_argument("--segmented", action="store_true", help="将超过 15 秒的 ref/text/frames 分镜输出为 JSON 字符串数组")
     s_rw.add_argument("--extend", help="要延伸的原视频路径（ref 模式）")

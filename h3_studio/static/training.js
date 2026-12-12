@@ -21,18 +21,41 @@ globalThis.studioTraining = (() => {
     field("submit").disabled = !editor.ready || count < 2 || editor.busy || !field("checkpoint").value;
     const query = field("search").value.trim().toLowerCase();
     let visible = 0;
-    for (const {asset, item, box, caption} of editor.rows) {
+    for (const {asset, item, box, caption, write} of editor.rows) {
       const names = [asset.name, asset.character_profile?.name, asset.scene_name].join(" ").toLowerCase();
       item.hidden = (field("only").checked && !box.checked) || !names.includes(query);
       if (!item.hidden) visible++;
       item.classList.toggle("selected", box.checked);
-      caption.hidden = !box.checked;
+      caption.hidden = write.hidden = !box.checked;
       box.disabled = box.value === field("person").value || (count === 32 && !box.checked);
     }
     field("empty").hidden = !!visible;
     field("empty").textContent = editor.rows.length
       ? "没有匹配的图片，可清空搜索或关闭「只看已选」。"
       : "请先将 SD 成品加入素材库，或上传同一人物的图片。";
+  }
+
+  function writeField(button, input, image) {
+    const current = editor;
+    const person = field("person").value;
+    const active = () => dialog.open && editor === current && !current.busy &&
+      field("person").value === person && (!image || image.box.checked);
+    if (!active()) return;
+    if (!globalThis.studioWriter?.request) return status("AI 填写功能未加载，请刷新页面或手动编辑。", true);
+    return globalThis.studioWriter.request({
+      button,
+      disclosure: image ? "这张训练图片和它的当前说明" : "LoRA 名称和当前触发词",
+      read() {
+        if (!active()) return null;
+        return image ? {kind: "caption", asset_id: image.id, text: input.value}
+          : {kind: "trigger", name: field("name").value, text: input.value};
+      },
+      apply({prompt}) {
+        input.value = prompt;
+        status(image ? "图片说明已填写，请核对动作、服装和背景。" : "触发词已填写，可继续编辑。");
+      },
+      error: message => { if (active()) status(message, true); },
+    });
   }
 
   function row(asset) {
@@ -66,9 +89,15 @@ globalThis.studioTraining = (() => {
     caption.value = asset.sd_recipe?.view_caption || "";
     caption.placeholder = "选填，如 green apron, in a flower shop";
     caption.setAttribute("aria-label", asset.name + " 的图片说明");
-    group.append(label, caption);
+    const write = document.createElement("button");
+    write.type = "button";
+    write.className = "btn-link";
+    write.textContent = "AI 写说明";
+    write.setAttribute("aria-label", "用 AI 为 " + asset.name + " 写图片说明");
+    write.onclick = () => writeField(write, caption, {id: asset.id, box});
+    group.append(label, caption, write);
     item.append(preview, group);
-    return {asset, item, box, caption, role};
+    return {asset, item, box, caption, write, role};
   }
 
   function selectPerson(initial) {
@@ -349,7 +378,12 @@ globalThis.studioTraining = (() => {
             </div>
             <div class="train-fields">
               <label>LoRA 名称<input type="text" id="train-name" placeholder="florist_v1" maxlength="48"></label>
-              <label>触发词<input type="text" id="train-trigger" placeholder="xlan01" maxlength="32"></label>
+              <div class="train-trigger">
+                <div><label for="train-trigger">触发词</label>
+                  <button type="button" class="btn-link" id="train-write-trigger" aria-label="用 AI 生成 LoRA 触发词">AI 生成</button>
+                </div>
+                <input type="text" id="train-trigger" placeholder="xlan01" maxlength="32">
+              </div>
               <span class="muted train-wide">触发词用于在 SD 提示词中指定人物。建议用独特的英文与数字组合。</span>
               <label class="train-wide">基础模型系列<select id="train-engine">
                 <option value="sdxl">SDXL 1.0</option><option value="sd15">SD 1.5</option>
@@ -379,6 +413,7 @@ globalThis.studioTraining = (() => {
     field("engine").onchange = checkpoints;
     field("close").onclick = () => dialog.close();
     field("check").onclick = check;
+    field("write-trigger").onclick = () => writeField(field("write-trigger"), field("trigger"));
     $("openTraining").onclick = () => open();
     $("trainCharacter").onclick = () => open(state.characterId);
   }

@@ -245,3 +245,98 @@ test("最后一段、成片重拍、恢复旧版均隐藏下一段编辑且不�
     assert.equal(calls.length, 0);
   }
 });
+
+test("AI 写重拍词仅用所选版文字与时长，保留下一段草稿，各版本可分别撤销", async () => {
+  const { button, field, calls, ctx } = setup();
+  const inputs = [];
+  ctx.studioWriter = { async request({ button, read, disclosure, busy, apply }) {
+    assert.equal(button, field("writeRetake"));
+    assert.match(disclosure, /原提示词.*当前草稿.*本段时长/);
+    inputs.push({ ...read() });
+    busy(true);
+    assert.equal(field("version").disabled, true);
+    assert.equal(field("suggest").disabled, true);
+    assert.equal(field("approve").disabled, true);
+    assert.equal(field("retake").disabled, true);
+    await field("writeRetake").onclick();
+    apply({ prompt: "<b>AI draft " + inputs.length + "</b>" });
+    busy(false);
+  } };
+  button.onclick();
+  assert.equal(field("writeRetake").hidden, false);
+  field("next").value = "untouched continuation";
+  field("prompt").value = "improve the pan";
+  await field("writeRetake").onclick();
+  assert.equal(field("prompt").value, "<b>AI draft 1</b>");
+  assert.equal(field("prompt").innerHTML, undefined);
+  assert.equal(field("undoRetake").hidden, false);
+  assert.equal(field("suggest").disabled, false);
+  field("version").value = "1";
+  field("version").onchange();
+  assert.equal(field("undoRetake").hidden, true);
+  field("prompt").value = "revise the old take";
+  await field("writeRetake").onclick();
+  assert.deepEqual(inputs, [
+    { kind: "retake", original: "slow pan", text: "improve the pan", seconds: 8 },
+    { kind: "retake", original: "wide shot", text: "revise the old take", seconds: 8 },
+  ]);
+  assert.equal(field("next").value, "untouched continuation");
+  assert.equal(calls.length, 0);
+  field("undoRetake").onclick();
+  assert.equal(field("prompt").value, "revise the old take");
+  field("version").value = "0";
+  field("version").onchange();
+  assert.equal(field("prompt").value, "<b>AI draft 1</b>");
+  field("undoRetake").onclick();
+  assert.equal(field("prompt").value, "improve the pan");
+});
+
+test("末段审核和成片重拍可写重拍词，手改后点击重拍才提交", async () => {
+  for (const status of ["review", "done"]) {
+    const { button, field, ctx, calls } = setup({ status, segment_index: 1, segments: [
+      { seconds: 8, prompt: "first", file: "a.mov", seed: 0 },
+      { seconds: 4.5, prompt: "ending", file: "b.mp4", seed: 1 },
+    ] });
+    ctx.studioWriter = { request({ read, apply }) {
+      assert.deepEqual({ ...read() }, { kind: "retake", original: "ending", text: "ending", seconds: 4.5 });
+      apply({ prompt: "a slower ending" });
+    } };
+    button.onclick();
+    if (status === "done") {
+      field("segment").value = "1";
+      field("segment").onchange();
+    }
+    assert.equal(field("writeRetake").hidden, false);
+    assert.equal(field("nextBox").hidden, true);
+    await field("writeRetake").onclick();
+    assert.equal(calls.length, 0);
+    field("prompt").value += " without dialogue";
+    field("prompt").oninput();
+    await field("retake").onclick();
+    assert.deepEqual(calls, [{ url: "/api/jobs/sample/review", action: "retake", revision: 7, segment_index: 1,
+      prompt: "a slower ending without dialogue", seed: -1, colab_url: "https://worker.invalid" }]);
+  }
+});
+
+test("写重拍词失败或取消时保留手稿，找回旧版时不可改写", async () => {
+  const { button, field, calls, ctx } = setup();
+  button.onclick();
+  field("prompt").value = "manual";
+  ctx.studioWriter = { request() {} };
+  await field("writeRetake").onclick();
+  assert.equal(field("prompt").value, "manual");
+  ctx.studioWriter.request = ({ error }) => error("service unavailable");
+  await field("writeRetake").onclick();
+  assert.equal(field("error").textContent, "service unavailable");
+  assert.equal(field("prompt").value, "manual");
+  assert.equal(field("undoRetake").hidden, true);
+  assert.equal(calls.length, 0);
+
+  const restore = setup({ status: "cancelled", segments: [
+    { seconds: 8, versions: [{ prompt: "previous", file: "old.mp4", seed: 42 }] },
+  ] });
+  restore.ctx.studioWriter = { request: () => assert.fail("restore is read-only") };
+  restore.button.onclick();
+  assert.equal(restore.field("writeRetake").hidden, true);
+  await restore.field("writeRetake").onclick();
+});

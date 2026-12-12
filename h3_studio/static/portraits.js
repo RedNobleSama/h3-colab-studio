@@ -26,7 +26,26 @@ globalThis.studioPortraits = (() => {
     $("viewPrompt").value = (recipe?.final_prompt || portrait.character_profile?.description || "").slice(0, 1000);
     const caps = state.colabInfo?.capabilities;
     $("viewEngine").value = recipe?.engine || (caps?.sdxl === false && caps?.sd15 ? "sd15" : "sdxl");
-    $("viewStatus").textContent = "";
+    const button = $("writeAppearance"), input = $("viewPrompt"), status = $("viewStatus");
+    const assetId = portrait.id;
+    const active = () => $("viewDialog").open && button.onclick === write && !$("viewSubmit").disabled &&
+      state.assets.some(a => a.id === assetId && a.kind === "image");
+    function write() {
+      if (!active()) return;
+      if (!globalThis.studioWriter?.request) {
+        status.textContent = "AI 填写功能未加载，请刷新页面或手动编辑。";
+        return;
+      }
+      status.textContent = "";
+      return globalThis.studioWriter.request({
+        button, disclosure: "人物主图和当前外观提示词",
+        read: () => active() ? {kind: "appearance", asset_id: assetId, text: input.value} : null,
+        apply: ({prompt}) => { input.value = prompt; },
+        error: message => { if (active()) status.textContent = message; },
+      });
+    }
+    button.onclick = write;
+    status.textContent = "";
     checkpoints();
     $("viewDialog").showModal();
   }

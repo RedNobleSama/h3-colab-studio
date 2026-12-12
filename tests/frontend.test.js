@@ -76,10 +76,10 @@ async function studio({workspace = false, assets = [], cache = new Map()} = {}) 
   $("sdDenoiseInput").value = "0.7";
   $("sdLoraWeight").value = "1";
   const calls = [];
-  const responses = { "/api/config": { config: { colab_url: "" } } };
+  const responses = { "/api/config": { config: { colab_url: "", rewriter: {provider: "gemini", gemini: {has_key:true}} } } };
   const ctx = vm.createContext({
     document: { getElementById: $, querySelectorAll: () => [], createElement },
-    setInterval() {}, setTimeout() {}, confirm: () => false,
+    setInterval() {}, setTimeout() {}, confirm: message => message.includes("将把描述") && !message.includes("替换现有分镜"),
     async fetch(url, { method = "GET", body }) {
       const call = { url, method, body: body && JSON.parse(body) };
       calls.push(call);
@@ -103,6 +103,7 @@ async function studio({workspace = false, assets = [], cache = new Map()} = {}) 
     }
   }
   vm.runInContext(fs.readFileSync(path.join(__dirname, "../h3_studio/static/studio.js"), "utf8"), ctx);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "../h3_studio/static/writer.js"), "utf8"), ctx);
   vm.runInContext(source, ctx);
   await new Promise(setImmediate);
   calls.length = 0;
@@ -1321,6 +1322,7 @@ test("描述按行直接提交，参考标签按全文映射，手动分镜保�
 test("修改改写服务不会沿用已输入的密钥，预设只填表，取消授权不发请求", async () => {
   const {ctx, $, state, calls} = await studio();
   state.config.rewriter = {provider:"gemini"};
+  ctx.confirm = () => false;
   $("setOpenaiBase").value = "https://api.example.net/v1";
   $("setOpenaiKey").value = "dummy";
   $("useDeepSeek").click();
@@ -1350,4 +1352,117 @@ test("首尾帧和文字视频切换到生图不带入隐藏底图，长示例�
     ctx.setMode("ref");
     assert.equal(ctx.collectRequestPayload().tray[0].id, "a");
   }
+});
+
+function connectWriter(ctx, state, confirm = () => true) {
+  state.config.rewriter = {provider: "openai", openai: {
+    base_url: "https://llm.invalid/v1", model: "test-vision", has_key: true
+  }};
+  ctx.confirm = confirm;
+}
+
+test("AI 从零写描述须确认服务和输入，结果只填草稿，点击取消不发送", async () => {
+  const {ctx, $, calls, state, responses, setUrl} = await studio();
+  setUrl("https://worker.invalid");
+  $("workerToken").value = "private-token";
+  ctx.setMode("text");
+  let notice;
+  connectWriter(ctx, state, message => { notice = message; return false; });
+  await $("writeIdea").onclick();
+  assert.equal(calls.length, 0);
+  assert.match(notice, /llm.invalid/);
+  ctx.confirm = () => true;
+  responses["/api/prompt-draft"] = {prompt:"清晨，阳光透过树林。"};
+  await $("writeIdea").onclick();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.kind, "description");
+  assert.equal(calls[0].body.expected_url, "https://llm.invalid/v1");
+  assert.equal(calls[0].body.expected_model, "test-vision");
+  assert.equal(calls[0].body.consent, true);
+  assert.equal(calls[0].body.prompt, "");
+  assert.doesNotMatch(JSON.stringify(calls[0].body), /private-token|worker\.invalid/);
+  assert.equal($("promptInput").value, "清晨，阳光透过树林。");
+  assert.equal($("btnGenerate").disabled || false, false);
+});
+
+test("请求期间修改描述、切换模式或修改收件端，不覆盖用户输入，也不递交任务", async () => {
+  const {ctx, $, calls, state, responses, setUrl} = await studio();
+  connectWriter(ctx, state);
+  setUrl("https://worker.invalid");
+  for (const change of [
+    () => { $("promptInput").value = "用户的新想法"; },
+    () => ctx.setMode("frames"),
+    () => { state.config.rewriter.openai.base_url = "https://changed.invalid"; },
+  ]) {
+    let resolve;
+    responses["/api/prompt-draft"] = new Promise(r => { resolve = r; });
+    const pending = $("writeIdea").onclick();
+    await $("writeIdea").onclick();
+    await ctx.doGenerate();
+    change();
+    resolve({prompt:"过时结果"});
+    await pending;
+    assert.equal($("promptInput").value, "用户的新想法");
+    assert.match($("rewriteStatus").textContent, /变化/);
+    assert.equal($("writeIdea").disabled, false);
+  }
+  assert.deepEqual(calls.map(c => c.url), Array(3).fill("/api/prompt-draft"));
+});
+
+test("SD 同写正负词只用一次请求，异常不替换任一栏，负面词可单独按文本生成", async () => {
+  const {ctx, $, calls, state, responses} = await studio();
+  connectWriter(ctx, state);
+  ctx.setMode("image");
+  chooseImageEngine($, "sdxl");
+  assert.equal($("pairOption").classList.hidden, false);
+  $("writePair").checked = true;
+  $("writePair").onchange();
+  responses["/api/prompt-draft"] = {prompt:"sunny morning", negative_prompt:"fog, blur"};
+  await ctx.doRewrite();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.kind, "pair");
+  assert.equal($("finalPromptInput").value, "sunny morning");
+  assert.equal($("sdNegativeInput").value, "fog, blur");
+  assert.equal($("imageAdvanced").open, true);
+  responses["/api/prompt-draft"] = {prompt:"bad replacement"};
+  await ctx.doRewrite();
+  assert.equal(calls[1].body.final_prompt, "sunny morning");
+  assert.equal($("finalPromptInput").value, "sunny morning");
+  assert.equal($("sdNegativeInput").value, "fog, blur");
+  responses["/api/prompt-draft"] = {prompt:"watermark"};
+  await $("writeNegative").onclick();
+  assert.equal(calls[2].body.tray, undefined);
+  assert.equal(calls[2].body.final_prompt, "sunny morning");
+  assert.equal($("sdNegativeInput").value, "watermark");
+  assert.equal($("finalPromptInput").value, "sunny morning");
+});
+
+test("空白描述直接 AI 分镜、单段改写、共用提示词与批量描述相互独立", async () => {
+  const {ctx, $, calls, state, responses} = await studio();
+  connectWriter(ctx, state);
+  ctx.setMode("text");
+  ctx.syncSecondsUI(30);
+  responses["/api/rewrite"] = {segments: ["开门", "倒茶", "喝茶"].map(prompt => ({prompt, seconds:10}))};
+  await ctx.doRewrite();
+  assert.equal(calls[0].body.from_scratch, true);
+  assert.equal(calls[0].body.consent, true);
+  const middle = $("storyboardList").children[1];
+  responses["/api/prompt-draft"] = {prompt:"她端起茶壶，倒出热茶。"};
+  await middle.querySelector("button").onclick();
+  assert.equal(calls[1].body.previous, "开门");
+  assert.equal(calls[1].body.following, "喝茶");
+  assert.equal(calls[1].body.index, 1);
+  assert.equal(calls[1].body.segment_prompts, undefined);
+  assert.deepEqual(Array.from(state.storyboard.segments, s => s.prompt), ["开门","她端起茶壶，倒出热茶。","喝茶"]);
+  $("btnClearStoryboard").onclick();
+  responses["/api/prompt-draft"] = {prompt:"清晨的茶馆，晨光从窗边照进来。"};
+  await $("writeShared").onclick();
+  assert.match(ctx.collectRequestPayload().final_prompt, /茶馆/);
+  ctx.syncSecondsUI(10);
+  $("takesCount").value = "2";
+  responses["/api/prompt-draft"] = {prompt:"开门\n泡茶"};
+  await $("writeTakes").onclick();
+  assert.equal(calls.at(-1).body.count, 2);
+  assert.equal($("videoTakes").value, "开门\n泡茶");
+  assert.equal(calls.length, 4);
 });
