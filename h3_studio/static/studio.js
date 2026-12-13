@@ -6,7 +6,7 @@ globalThis.studioUI = (() => {
     "咖啡停止流出，店员拿起白瓷杯，走到窗边，把咖啡放在客人面前，微笑着说「早上好」。镜头停在升起的热气上。",
   ];
   const notes = {
-    ref: "从素材库选图片、视频或声音，再描述你想拍的动作。",
+    ref: "点「多人选角」选 1–3 位人物，也可以直接添加场景、动作或声音参考。",
     frames: "选一张开场图或结束图，也可以两张都选。用文字描述中间的变化。",
     text: "只写描述就能生成。点素材会自动切到「参考视频」，保留这段文字。",
     image: "直接描述想画的内容，或先选底图再写修改要求。成品可用作视频人物。",
@@ -67,7 +67,9 @@ globalThis.studioUI = (() => {
   function refresh(seconds = clampSeconds($("secondsNumberInput").value || $("secondsInput").value)) {
     const mode = state.mode;
     const img = mode === "image";
-    $("modeNote").textContent = usingCharacter() ? "已选主角。直接写动作和对白，想换场景可再加一张背景图。" : notes[mode];
+    $("modeNote").textContent = usingCharacter() ? (castIds().length > 1
+      ? "点击各人的 @图片 编号写动作和对白。点「多人选角」可改主次、造型和性格。"
+      : "已选主角。点「多人选角」加人，或直接写动作和对白。") : notes[mode];
     $("promptTitle").textContent = img ? "描述图片" : state.segmented ? "写下故事" : "描述画面";
     $("trayTitle").textContent = img ? (usingSD() ? "底图（可选，限 1 张）" : "参考图（可选）") : usingCharacter() || state.tray.length ? "已选素材" : "添加参考素材";
     $("btnClearTray").classList.toggle("hidden", !usingCharacter() && !state.tray.length);

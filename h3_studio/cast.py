@@ -4,9 +4,33 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from . import config
+from . import action_logic, config
 
 VIEWS = {"left": "left profile", "right": "right profile", "full": "full body", "outfit": "outfit"}
+TRAITS = ("appearance", "outfit", "voice", "personality", "action")
+
+
+def roles(value: object, count: int) -> list[dict[str, str]]:
+    """A role belongs to a portrait slot, independent of its billing or library profile."""
+    if not isinstance(value, list) or not 1 <= count <= 3 or len(value) != count:
+        raise ValueError("角色设定须与所选的 1–3 位人物一一对应。")
+    result = []
+    for n, row in enumerate(value, 1):
+        if (not isinstance(row, dict) or row.keys() - {"role", *TRAITS}
+                or row.get("role") not in ("lead", "support")):
+            raise ValueError(f"请为人物 {n} 选择主角或配角。")
+        item = {"role": row["role"]}
+        for key in TRAITS:
+            try:
+                text = action_logic.note(row.get(key, ""), 120)
+            except ValueError:
+                raise ValueError(f"人物 {n} 的每项设定请用 120 字以内的单行文字，不含素材编号和标签。") from None
+            if text:
+                item[key] = text
+        result.append(item)
+    if not any(row["role"] == "lead" for row in result):
+        raise ValueError("请至少保留一位主角。")
+    return result
 
 
 def _get(index: dict, aid: str, kind: str) -> dict:
@@ -37,18 +61,21 @@ def links(index: dict, portrait: str, views: dict, voice: str | None) -> dict:
 def portraits(req: dict, index: dict) -> list[dict[str, Any]]:
     lead, others = req.get("character_id"), req.get("co_star_ids", [])
     if not isinstance(others, list) or len(others) > 2 or (others and not lead):
-        raise ValueError("请先指定主角，最多可添加两位配角。")
+        raise ValueError("请先选择人物图，最多可选三位人物。")
+    parts = roles(req["cast_roles"], int(lead is not None) + len(others)) if "cast_roles" in req else []
     if lead is None:
         return []
     people, snapshot = [], []
     for number, aid in enumerate([lead, *others], 1):
         item = _get(index, aid, "image")
         profile = item.get("character_profile", {})
-        if number > 1 and not profile:
+        if number > 1 and not profile and not parts:
             raise ValueError("配角需要选择已保存的人物档案。")
         desc = profile.get("description", "")
         snapshot.append([aid, desc, profile.get("views", {}), profile.get("voice_id")])
         people.append(dict(item, character=True, subject=number))
+        if parts:
+            people[-1]["cast_role"] = parts[number - 1]
     if len(set([lead, *others])) != len(people):
         raise ValueError("不能重复添加同一个人物。")
     if req.get("expected_character_description", snapshot[0][1]) != snapshot[0][1] or req.get("expected_cast", snapshot) != snapshot:
@@ -92,6 +119,8 @@ def job_metadata(chosen: dict) -> dict:
     result = {"character_id": people[0]["id"]}
     if len(people) > 1:
         result["co_star_ids"] = [p["id"] for p in people[1:]]
+    if people[0].get("cast_role"):
+        result["cast_roles"] = [p["cast_role"] for p in people]
     names = [p["character_profile"]["name"] for p in people if p.get("character_profile")]
     if names:
         result["character_name"] = " · ".join(names)

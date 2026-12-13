@@ -15,12 +15,17 @@ _ROLES = {"left": "左侧脸", "right": "右侧脸", "full": "全身", "outfit":
 
 def _roles(images: list[dict]) -> dict[str, str]:
     roles = {}
+    counts = {"lead": 0, "support": 0}
     for portrait in images:
         if not portrait.get("character"):
             continue
         number = portrait["subject"]
         person = "主角" if number == 1 else f"配角 {number - 1}"
         profile = portrait.get("character_profile", {})
+        if role := portrait.get("cast_role"):
+            kind = role["role"]
+            counts[kind] += 1
+            person = ("主角" if kind == "lead" else "配角") + f" {counts[kind]}"
         if profile.get("name"):
             person += f" · {profile['name']}"
         roles[portrait["id"]] = person

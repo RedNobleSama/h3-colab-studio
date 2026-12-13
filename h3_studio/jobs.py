@@ -338,7 +338,7 @@ def resolve_video_inputs(req: dict[str, Any], *, include_tail: bool = True,
     if index is None:
         index = {a["id"]: a for a in list_assets()}
     character_id = req.get("character_id")
-    if (character_id is not None or req.get("co_star_ids")) and mode != "ref":
+    if (character_id is not None or req.get("co_star_ids") or "cast_roles" in req) and mode != "ref":
         raise ValueError("人物参考仅支持参考生视频模式。")
 
     if mode == "ref":
@@ -421,7 +421,7 @@ def resolve_video_inputs(req: dict[str, Any], *, include_tail: bool = True,
 
 
 def resolve_image_inputs(req: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
-    if req.get("character_id") is not None or req.get("co_star_ids"):
+    if req.get("character_id") is not None or req.get("co_star_ids") or "cast_roles" in req:
         raise ValueError("人物参考仅支持参考生视频模式。")
     prompt = str(req.get("prompt") or "")
     engine = req.get("engine", "ph3")

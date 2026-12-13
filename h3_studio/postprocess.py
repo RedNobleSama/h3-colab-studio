@@ -479,7 +479,7 @@ def export_video(job_id: str, req: dict, *, output_id: str | None = None,
             raise ValueError("导出的视频画面、声音或时长异常，原片未改动。")
         if opts["srt"]:
             opts["srt"] = output_srt(opts["srt"], meta["duration"])
-        inherited = ("project_id", "project_name", "character_id", "character_name", "co_star_ids",
+        inherited = ("project_id", "project_name", "character_id", "character_name", "co_star_ids", "cast_roles",
                      "prompt", "final_prompt", "seed", "restored_title", "edit_title")
         if (source.get("postprocess") or {}).get("burn"):
             opts["burn"] = True

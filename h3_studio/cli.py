@@ -199,21 +199,27 @@ def _add_character_options(parser: argparse.ArgumentParser) -> None:
                        help="将本地已完成的生图任务结果作为 ref 模式人物参考图（@图片1）")
     group.add_argument("--character-id", metavar="ASSET_ID",
                        help="使用素材库中的图片作为 ref 模式人物参考图（@图片1，可用 characters 查看 ID）")
+    parser.add_argument("--co-lead-id", action="append", type=str.strip, metavar="ASSET_ID", default=[],
+                        help="追加共同主角的图片 ID，排在配角之前，人物合计不超过三位")
     parser.add_argument("--co-star-id", action="append", type=str.strip, metavar="ASSET_ID", default=[],
                         help="补充一位已建档的配角，最多两位，依次占用 @图片2 和 @图片3")
 
 
 def _character_id(args: argparse.Namespace) -> str | None:
     if args.character is None and args.character_job is None and args.character_id is None:
-        if args.co_star_id:
-            raise ValueError("--co-star-id 需要先用 --character、--character-job 或 --character-id 指定主角。")
+        if args.co_star_id or args.co_lead_id:
+            raise ValueError("--co-lead-id 和 --co-star-id 需要先用 --character、--character-job 或 --character-id 指定主角。")
         return None
     if args.mode != "ref" or args.first is not None or args.last is not None:
         raise ValueError("人物参考仅支持 --mode ref，不能与 --first 或 --last 同用。")
     if any(detect_kind(path) != "image" for path in args.image or []):
         raise ValueError("--image 仅接受图片，其他素材请使用 --video 或 --audio。")
-    if len(args.co_star_id) > 2 or len(set(args.co_star_id)) != len(args.co_star_id):
-        raise ValueError("--co-star-id 最多指定两位不同的配角。")
+    others = args.co_lead_id + args.co_star_id
+    if len(others) > 2 or len(set(others)) != len(others):
+        raise ValueError("--co-lead-id 和 --co-star-id 合计最多指定两位不同的人物。")
+    for aid in args.co_lead_id:
+        if not aid or jobs._library_image_path(jobs.get_asset(aid)) is None:
+            raise ValueError("--co-lead-id 需要本地图片素材 ID。")
     for aid in args.co_star_id:
         asset = jobs.get_asset(aid)
         if not asset.get("character_profile") or jobs._library_image_path(asset) is None:
@@ -317,13 +323,17 @@ def _build_request(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError("请用 --prompt 或 --prompt-file 提供描述。若要让 AI 从零构思，请明确指定 --from-scratch。")
     character_id = _character_id(args)
     if character_id:
-        if character_id in args.co_star_id:
-            raise ValueError("主角和配角不能使用同一个人物。")
+        others = args.co_lead_id + args.co_star_id
+        if character_id in others:
+            raise ValueError("不能重复使用同一个人物。")
         req["character_id"] = character_id
         req["tray"].append({"id": character_id})
-        if args.co_star_id:
-            req["co_star_ids"] = list(args.co_star_id)
-            req["tray"].extend({"id": aid} for aid in args.co_star_id)
+        if others:
+            req["co_star_ids"] = others
+            req["tray"].extend({"id": aid} for aid in others)
+        if args.co_lead_id:
+            req["cast_roles"] = [{"role": "lead"} for _ in range(1 + len(args.co_lead_id))]
+            req["cast_roles"].extend({"role": "support"} for _ in args.co_star_id)
     for paths in (args.image, args.video, args.audio):
         for path in paths or []:
             req["tray"].append({"id": add_asset_file(Path(path))["id"]})

@@ -122,15 +122,186 @@ globalThis.studioCast = (() => {
     }
     return {views, voice_id:$("link-voice").value || null};
   }
+  const portraitUrl = a => a.thumb ? "/media/thumbs/" + encodeURIComponent(a.thumb)
+    : "/media/library/" + encodeURIComponent(a.file);
+  const displayName = a => a?.character_profile?.name || a?.name || "未命名图片";
+  const traits = [
+    ["appearance","外貌","留空沿用档案，如短发、圆框眼镜"],
+    ["outfit","服装","深蓝色风衣，浅色围巾"],
+    ["voice","声线","轻柔、语速偏慢"],
+    ["personality","性格","细心，遇事冷静"],
+    ["action","动作与目标","主动递出信件，等对方回应"],
+  ];
+  const defaults = () => castIds().map((_, i) => ({role:i ? "support" : "lead"}));
+  const roleName = item => item.role === "lead" ? "主角" : "配角";
+  const element = (tag, text, cls) => {
+    const el = document.createElement(tag);
+    if (text) el.textContent = text;
+    if (cls) el.className = cls;
+    return el;
+  };
+  function open(extra = null) {
+    const dialog = $("castDialog"), gallery = $("castingGallery"), list = $("castingRoster");
+    const source = () => JSON.stringify([state.projectId, state.mode, castIds(), state.castRoles]);
+    const before = source(), ids = castIds();
+    const parts = new Map((state.castRoles || defaults()).map((item, i) => [ids[i], {...item}]));
+    const available = state.assets.filter(a => a.kind === "image");
+    const status = $("castingStatus"), search = $("castSearch");
+    let expanded = null;
+    if (extra && ids.length < 3 && !ids.includes(extra)) {
+      ids.push(extra);
+      parts.set(extra, {role:"lead"});
+    }
+    function linkError() {
+      const used = new Set(ids);
+      for (const id of ids) {
+        const profile = find(id)?.character_profile;
+        for (const ref of [...Object.values(profile?.views || {}), profile?.voice_id].filter(Boolean)) {
+          if (used.has(ref)) return "附图或声音重复，不能同时选作其他人物或共用。";
+          used.add(ref);
+        }
+      }
+      return "";
+    }
+    function check() {
+      const leads = ids.filter(id => parts.get(id).role === "lead").length;
+      const error = !ids.length ? "选一张或多张单人图。" : !leads ? "请至少保留一位主角。" :
+        ids.some(id => find(id)?.kind !== "image") ? "请移除缺失的图片。" :
+        ids.some(id => traits.some(([key]) => /[<>\x00-\x1f\x7f-\x9f\u2028\u2029]|@\s*(图片|圖片|影片|视频|視頻|音频|音頻|音訊|主体|主體|Picture|Image|Video|Audio|Subject)\s*\d/i
+          .test((parts.get(id)[key] || "").normalize("NFKC")))) ? "设定里请用普通文字，编号和标签请写到故事里。" : linkError();
+      $("castingCount").textContent = "已选 " + ids.length + " / 3";
+      status.textContent = error || [leads + " 位主角", ids.length > leads ? ids.length - leads + " 位配角" : ""].filter(Boolean).join(" · ");
+      status.classList.toggle("post-error", !!error && !!ids.length);
+      $("applyCast").disabled = !!error;
+      return !error;
+    }
+    function toggle(id) {
+      if (ids.includes(id)) {
+        ids.splice(ids.indexOf(id), 1);
+        if (expanded === id) expanded = null;
+      } else {
+        if (ids.length >= 3) return;
+        ids.push(id);
+        if (!parts.has(id)) parts.set(id, {role:"lead"});
+      }
+      renderSelection();
+    }
+    const tiles = new Map();
+    search.value = "";
+    gallery.replaceChildren();
+    for (const asset of available) {
+      const tile = element("button", "", "casting-tile");
+      const photo = element("img"), marker = element("span");
+      photo.loading = "lazy";
+      photo.src = portraitUrl(asset);
+      photo.alt = "";
+      tile.title = displayName(asset);
+      tile.dataset.id = asset.id;
+      tile.append(photo, marker, element("small", tile.title));
+      tile.onclick = () => toggle(asset.id);
+      tiles.set(asset.id, {tile, marker, match:[tile.title, asset.name].join(" ").toLowerCase()});
+      gallery.append(tile);
+    }
+    const empty = element("p", "", "muted");
+    gallery.append(empty);
+    search.oninput = () => {
+      let count = 0;
+      for (const row of tiles.values()) {
+        row.tile.hidden = !row.match.includes(search.value.trim().toLowerCase());
+        if (!row.tile.hidden) count++;
+      }
+      empty.hidden = count > 0;
+      empty.textContent = available.length ? "找不到图片，换个关键词试试。" : "还没有图片。请先上传图片，或用 SD 生成人物图并加入素材库。";
+    };
+    function renderSelection() {
+      for (const [id, row] of tiles) {
+        const slot = ids.indexOf(id);
+        row.tile.setAttribute("aria-pressed", String(slot >= 0));
+        row.tile.disabled = slot < 0 && ids.length === 3;
+        row.marker.textContent = slot < 0 ? "＋" : String(slot + 1);
+      }
+      list.replaceChildren();
+      if (!ids.length) list.append(element("div", "选择图片后，在这里指定主角、配角和各自的表演。", "casting-empty"));
+      ids.forEach((id, i) => {
+        const asset = find(id), part = parts.get(id);
+        const card = element("div", "", "casting-card"), head = element("div", "", "casting-head");
+        const title = displayName(asset), name = element("div"), thumb = element("img");
+        if (asset) thumb.src = portraitUrl(asset);
+        thumb.alt = "";
+        name.append(element("small", "@图片" + (i + 1)), element("strong", title));
+        const role = element("select"), remove = element("button", "移除", "btn-link");
+        role.setAttribute("aria-label", "人物 " + (i + 1) + " 的角色");
+        role.add(new Option("主角", "lead"));
+        role.add(new Option("配角", "support"));
+        role.value = part.role;
+        role.onchange = () => { part.role = role.value; check(); };
+        remove.setAttribute("aria-label", "移除人物 " + (i + 1));
+        remove.onclick = () => toggle(id);
+        head.append(thumb, name, role, remove);
+        const detail = element("details"), summary = element("summary"), grid = element("div", "", "trait-fields");
+        const caption = () => {
+          const count = traits.filter(([key]) => part[key]).length;
+          summary.textContent = "外貌、服装、声线、性格和动作" + (count ? " · 已填 " + count : "（选填）");
+        };
+        caption();
+        detail.open = expanded === id;
+        detail.ontoggle = () => {
+          if (detail.open) expanded = id;
+          else if (expanded === id) expanded = null;
+        };
+        for (const [key, label, hint] of traits) {
+          const field = element("label", label), input = element("input");
+          input.type = "text";
+          input.maxLength = 120;
+          input.dataset.trait = key;
+          input.placeholder = key === "appearance" && asset?.character_profile?.description ?
+            "沿用 · " + asset.character_profile.description : hint;
+          input.value = part[key] || "";
+          input.oninput = () => {
+            if (input.value.trim()) part[key] = input.value.trim();
+            else delete part[key];
+            caption();
+            check();
+          };
+          field.append(input);
+          grid.append(field);
+        }
+        detail.append(summary, grid);
+        card.append(head, detail);
+        list.append(card);
+      });
+      check();
+    }
+    $("applyCast").onclick = () => {
+      if (!check()) return;
+      if (source() !== before) {
+        status.textContent = "当前创作已切换，请关闭后重新选角。";
+        return;
+      }
+      const assignments = ids.map(id => parts.get(id));
+      dialog.close();
+      setMode("ref", ids[0], ids.slice(1), assignments);
+      $("characterReference").scrollIntoView?.({block:"nearest"});
+      globalThis.studioFlow?.refresh();
+    };
+    search.oninput();
+    renderSelection();
+    dialog.showModal();
+    if (extra && !ids.includes(extra)) status.textContent = "已有三人，请移除一位再加入新图。";
+  }
   function render() {
+    $("openCast").classList.toggle("hidden", state.mode !== "ref");
     $("castPanel").classList.toggle("hidden", !usingCharacter());
     if (!usingCharacter()) return;
     const roles = castIds(), container = $("castExtras");
     container.replaceChildren();
-    const available = state.assets.filter(a => a.character_profile && !roles.includes(a.id));
-    choices($("costarSelect"), available.length ? "从人物档案添加配角" : "可先保存其他人物档案",
-      available.map(a => ({id:a.id, label:a.character_profile.name})));
-    $("addCostar").disabled = !$("costarSelect").value || roles.length >= 3;
+    const parts = state.castRoles || defaults();
+    $("firstCastRole").textContent = roleName(parts[0]);
+    const available = state.assets.filter(a => a.kind === "image" && !roles.includes(a.id));
+    choices($("costarSelect"), available.length ? "再选一位人物…" : "上传图片后可加人",
+      available.map(a => ({id:a.id, label:displayName(a)})));
+    $("addLead").disabled = $("addCostar").disabled = !$("costarSelect").value || roles.length >= 3;
+    $("castControls").classList.toggle("hidden", roles.length >= 3 || !available.length);
     $("costarSelect").disabled = roles.length >= 3 || !available.length;
     let images = 0, voices = 0;
     roles.forEach((id, i) => {
@@ -141,7 +312,14 @@ globalThis.studioCast = (() => {
       if (!keys.length && i === 0 && asset) return;
       const row = document.createElement("div");
       row.className = "cast-row";
-      if (i === 0) row.append("主角");
+      if (i === 0) row.append("关联");
+      else if (asset) {
+        const photo = element("img");
+        photo.src = portraitUrl(asset);
+        photo.alt = displayName(asset);
+        row.append(photo, element("strong", roleName(parts[i]), "role-label"));
+      }
+      if (i === 0) row.classList.add("cast-linked");
       else {
         const tag = document.createElement("button");
         tag.className = "tag-btn";
@@ -150,7 +328,7 @@ globalThis.studioCast = (() => {
         row.append(tag);
       }
       const text = document.createElement("span");
-      text.textContent = !asset ? "图片缺失，请重新选择" : [i ? profile.name : "", ...keys.map(k => labels[k])].filter(Boolean).join(" · ");
+      text.textContent = !asset ? "图片缺失，请重新选择" : [i ? displayName(asset) : "", ...keys.map(k => labels[k])].filter(Boolean).join(" · ");
       row.append(text);
       for (const key of keys) {
         const linked = find(key === "voice" ? profile.voice_id : profile.views[key]);
@@ -172,14 +350,21 @@ globalThis.studioCast = (() => {
       if (i) {
         const remove = document.createElement("button");
         remove.className = "btn-link";
-        remove.textContent = "移除配角";
+        remove.textContent = "移除" + roleName(parts[i]);
+        if (asset) {
+          const edit = element("button", asset.character_profile ? "编辑档案" : "保存人物档案", "btn-link");
+          edit.onclick = () => editProfile(id);
+          row.append(edit);
+        }
         remove.onclick = () => setMode("ref", state.characterId, state.coStarIds.filter(a => a !== id));
         row.append(remove);
       }
       container.append(row);
     });
+    const leadCount = parts.filter(r => r.role === "lead").length;
+    const billing = leadCount > 1 ? leadCount + " 位主角 · " : "";
     $("castSummary").textContent = images || voices || roles.length > 1
-      ? `每段引用 ${roles.length} 位人物、${images} 张附图、${voices} 段声音。附图和绑定声音排在普通引用后。` : "";
+      ? `${billing}每段引用 ${roles.length} 位人物、${images} 张附图、${voices} 段声音。附图和绑定声音排在普通引用后。` : "";
   }
   function sceneButton(card, asset) {
     const action = document.createElement("button");
@@ -200,16 +385,25 @@ globalThis.studioCast = (() => {
     card.appendChild(action);
   }
   function init() {
-    $("addCostar").onclick = () => {
+    $("openCast").onclick = () => open();
+    $("cancelCast").onclick = $("closeCast").onclick = () => $("castDialog").close();
+    function append(role) {
       const id = $("costarSelect").value;
-      if (id && state.coStarIds.length < 2 && !castIds().includes(id)) setMode("ref", state.characterId, [...state.coStarIds, id]);
+      if (!id || state.coStarIds.length >= 2 || castIds().includes(id)) return;
+      const explicit = role === "lead" || state.castRoles || !find(id)?.character_profile;
+      const assignments = explicit ? [...(state.castRoles || defaults()), {role}] : null;
+      setMode("ref", state.characterId, [...state.coStarIds, id], assignments);
+    }
+    $("addLead").onclick = () => append("lead");
+    $("addCostar").onclick = () => append("support");
+    $("costarSelect").onchange = () => {
+      $("addLead").disabled = $("addCostar").disabled = !$("costarSelect").value;
     };
-    $("costarSelect").onchange = () => { $("addCostar").disabled = !$("costarSelect").value; };
     $("sdLora").onchange = () => {
       if ($("sdStyleLora").value === $("sdLora").value) $("sdStyleLora").value = "";
       syncLoras();
     };
     $("sdStyleLora").onchange = syncLoras;
   }
-  return {init, render, edit, links, sceneButton, loras, syncLoras, modelOption};
+  return {init, render, edit, open, links, sceneButton, loras, syncLoras, modelOption};
 })();

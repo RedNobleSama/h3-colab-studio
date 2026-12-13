@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import action_logic, config, media, storyboard, workflows
+from . import action_logic, cast, config, media, storyboard, workflows
 from .config import FPS
 from .rewriter import LABEL, alignment_line, continuation_prompt, with_character_reference
 
@@ -110,14 +110,13 @@ def create_job(
         job.update(first_id=req.get("first_id") or None, last_id=req.get("last_id") or None)
         _validate_keyframes(job, {item["id"]: item for item in chosen["image"]})
     if req.get("character_id"):
-        job["character_id"] = req["character_id"]
+        job.update(cast.job_metadata(chosen))
         job["cast_guidance"] = [
             {"character": True, "subject": image.get("subject", 1), "supplements": list(image.get("supplements", [])),
+             **({"cast_role": dict(image["cast_role"])} if image.get("cast_role") else {}),
              "character_profile": {"description": image.get("character_profile", {}).get("description", "")}}
             for image in chosen["image"] if image.get("character")
         ]
-        if profile := chosen["image"][0].get("character_profile"):
-            job["character_name"] = profile["name"]
     if source:
         # Older library entries only stored the container duration to two decimals.
         source_frames = media.source_video_frames(Path(source["local_path"]))
@@ -142,7 +141,7 @@ def fork_plan(job: dict) -> dict:
     keys = ("colab_url", "mode", "task", "engine", "prompt", "final_prompt", "aspect", "resolution",
             "width", "height", "seconds", "seed", "fast", "intensity", "tray", "references", "settings",
             "segmented", "single_take", "extend", "project_id", "project_name", "character_id", "character_name",
-            "co_star_ids", "cast_guidance", "first_id", "last_id", "long_take", "continuity_notes",
+            "co_star_ids", "cast_roles", "cast_guidance", "first_id", "last_id", "long_take", "continuity_notes",
             "shot_states", "intentional_repeats", "action_logic", "action_notes")
     return dict({k: job[k] for k in keys if k in job}, id=f"series_{uuid.uuid4().hex}",
                 created=time.time(), parent_id=job["id"], review_revision=0)

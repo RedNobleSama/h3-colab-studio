@@ -6,8 +6,8 @@ globalThis.studioReferences = (() => {
   const assetById = id => state.assets.find(a => a.id === id);
 
   function selection(p) {
-    const {mode, engine, segmented, tray, character_id, co_star_ids, expected_cast} = p;
-    return JSON.stringify({mode, engine, segmented, tray, character_id, co_star_ids, expected_cast,
+    const {mode, engine, segmented, tray, character_id, co_star_ids, cast_roles, expected_cast} = p;
+    return JSON.stringify({mode, engine, segmented, tray, character_id, co_star_ids, cast_roles, expected_cast,
       ...(p.prompts ? {prompts: p.prompts} : {prompt: p.prompt})});
   }
 

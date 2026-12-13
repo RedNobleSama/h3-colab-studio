@@ -8,6 +8,7 @@ const state = {
   tray: [],    // [{id, extend:false, use_audio:true}]
   characterId: null,
   coStarIds: [],
+  castRoles: null,
   projectId: null,
   firstId: null,
   lastId: null,
@@ -297,7 +298,7 @@ function renderAssets() {
     if ((state.mode === "ref" || state.mode === "text") && a.kind === "image") {
       const role = document.createElement("button");
       role.className = "asset-character";
-      role.disabled = usingCharacter() && a.id === state.characterId;
+      role.disabled = usingCharacter() && castIds().includes(a.id);
       role.textContent = role.disabled ? "当前人物" : "设为人物";
       role.onclick = (ev) => { ev.stopPropagation(); selectCharacter(a); };
       card.appendChild(role);
@@ -316,7 +317,7 @@ function renderAssets() {
         state.tray = state.tray.filter((t) => t.id !== a.id);
         if (state.coStarIds.includes(a.id)) changeCharacter(state.characterId, state.coStarIds.filter((id) => id !== a.id));
         if (state.characterId === a.id) {
-          changeCharacter(null);
+          changeCharacter(state.coStarIds[0] || null, state.coStarIds.slice(1));
           updateImageUI();
         }
         if (state.firstId === a.id) state.firstId = null;
@@ -399,6 +400,13 @@ function castIds() {
   return state.characterId ? [state.characterId, ...state.coStarIds] : [];
 }
 
+function rolesFor(ids, previous = castIds(), assignments = state.castRoles) {
+  if (!ids.length || !assignments) return null;
+  const roles = ids.map((id, i) => assignments[previous.indexOf(id)] || {role: i ? "support" : "lead"});
+  if (!roles.some(item => item.role === "lead")) roles[0] = {...roles[0], role:"lead"};
+  return roles;
+}
+
 function videoReferences() {
   if (state.mode !== "ref") return { tray: [] };
   if (!usingCharacter()) return { tray: state.tray };
@@ -407,6 +415,7 @@ function videoReferences() {
     character_id: state.characterId,
     expected_character_description: character?.character_profile?.description || "",
     ...(state.coStarIds.length ? { co_star_ids: state.coStarIds } : {}),
+    ...(state.castRoles ? {cast_roles: state.castRoles} : {}),
     expected_cast: castIds().map((id) => {
       const profile = state.assets.find((a) => a.id === id)?.character_profile;
       return [id, profile?.description || "", profile?.views || {}, profile?.voice_id || null];
@@ -415,20 +424,20 @@ function videoReferences() {
   };
 }
 
-function selectCharacter(asset, others = null) {
+function selectCharacter(asset, others = null, assignments) {
   if (state.characterId && state.characterId !== asset.id &&
       !confirm("要更换人物参考图吗？已有视频描述和其他参考素材会保留，请检查图片编号。")) return;
-  if (others?.some((id) => !state.assets.some((a) => a.id === id && a.character_profile))) {
-    return toast("配角档案已移除，请重新选择人物。", "err");
+  if (others?.some((id) => !state.assets.some((a) => a.id === id && a.kind === "image" && (assignments || a.character_profile)))) {
+    return toast("人物图片或档案已移除，请重新选择人物。", "err");
   }
-  setMode("ref", asset.id, others ?? undefined);
+  setMode("ref", asset.id, others ?? undefined, assignments);
   globalThis.studioFlow?.refresh();
   $("characterReference").scrollIntoView?.({ block: "nearest" });
   $("promptInput").focus();
   toast("已设为人物参考。填写动作、场景和对白即可生成视频。", "ok");
 }
 
-function changeCharacter(id, others = id ? state.coStarIds.filter((a) => a !== id) : []) {
+function changeCharacter(id, others = id ? state.coStarIds.filter((a) => a !== id) : [], assignments) {
   // Main-prompt labels refer to tray positions. Keep each scene linked to its
   // original image when promoting an image or moving the lead out of slot 1.
   const draft = state.mode === "image" ? mediaDrafts.get("video") : null;
@@ -441,30 +450,33 @@ function changeCharacter(id, others = id ? state.coStarIds.filter((a) => a !== i
   // When an earlier removal left a tag unresolved, don't reinterpret it
   // during a cast change. The regular slot resolver will check the saved IDs.
   const saved = state.promptRefs?.Picture;
-  const unresolved = state.promptRefs && (!saved || Object.entries(saved).some(([n, aid]) => before[n] !== aid));
+  const unresolved = state.promptRefs && (!saved || Object.entries(saved).some(([n, aid]) => before[n] !== aid) ||
+    ((state.castRoles || assignments) && before.some(a => !after.includes(a))));
   const text = draft?.prompt ?? input.value;
   const prompt = unresolved ? text : text.replace(/(@(?:图片|圖片|Image)\s?)(\d+)/gi, (tag, prefix, n) => {
     const old = before[Number(n) - 1];
     if (!old) return tag;
-    if (old === state.characterId) return id ? tag : /image/i.test(tag) ? "the main character" : "主角";
+    if (old === state.characterId && !after.includes(old)) return id ? tag : /image/i.test(tag) ? "the main character" : "主角";
     const slot = after.indexOf(old);
     return slot < 0 ? (/image/i.test(tag) ? "the other character" : "配角") : prefix + (slot + 1);
   });
   if (draft) draft.prompt = prompt;
   else input.value = prompt;
   if (state.promptRefs && !unresolved) state.promptRefs.Picture = after;
+  state.castRoles = assignments === undefined ? rolesFor(roles) : assignments;
   state.characterId = id;
   state.coStarIds = others;
   if (state.mode === "ref") state.tray = tray.filter((t) => !roles.includes(t.id));
 }
 
-function editProfile() {
-  const asset = state.assets.find((a) => a.id === state.characterId);
+function editProfile(id = state.characterId) {
+  const asset = state.assets.find((a) => a.id === id);
   if (!asset) return;
   const dialog = $("profileDialog");
   const profile = asset.character_profile;
   dialog.dataset.assetId = asset.id;
-  $("profilePhoto").src = $("characterThumb").src;
+  $("profilePhoto").src = asset.thumb ? "/media/thumbs/" + encodeURIComponent(asset.thumb)
+    : "/media/library/" + encodeURIComponent(asset.file);
   $("profileName").value = profile?.name || "";
   $("profileDescription").value = profile?.description || "";
   $("profileError").classList.add("hidden");
@@ -489,6 +501,9 @@ async function updateProfile(remove = false) {
     const { asset } = await api(`/api/assets/${encodeURIComponent(id)}/character`, opts);
     if (asset?.id !== id) throw new Error("未收到更新后的图片，请刷新素材库。");
     state.assets = state.assets.map((a) => a.id === id ? asset : a);
+    if (remove && state.coStarIds.includes(id) && !state.castRoles) {
+      state.castRoles = castIds().map((_, i) => ({role:i ? "support" : "lead"}));
+    }
     renderAssets();
     renderTray();
     dialog.close();
@@ -520,7 +535,8 @@ function renderTray() {
     $("characterThumb").title = character.name;
     const profile = character.character_profile;
     $("characterTitle").textContent = profile?.name || "人物参考";
-    $("characterDescription").textContent = profile?.description || "每段都参考人物外貌，构图和背景可变。";
+    $("characterDescription").textContent = state.castRoles?.[0]?.appearance || profile?.description ||
+      "每段都参考人物外貌，构图和背景可变。";
     $("btnEditCharacter").textContent = profile ? "编辑档案" : "保存人物档案";
   }
   globalThis.studioCast?.render();
@@ -717,7 +733,7 @@ function updateImageUI() {
 // A portrait prompt and its img2img source belong to the image draft only.
 const mediaDrafts = new Map();
 
-function setMode(mode, characterId = state.characterId, others) {
+function setMode(mode, characterId = state.characterId, others, assignments) {
   globalThis.studioUI?.pane("composer");
   state.frameTarget = null;
   if ((state.mode === "image") !== (mode === "image")) {
@@ -733,7 +749,7 @@ function setMode(mode, characterId = state.characterId, others) {
       : state.mode === "ref" && !usingCharacter() ? imageTray() : [];
   }
   state.mode = mode;
-  if (mode === "ref" && (state.characterId !== characterId || others)) changeCharacter(characterId, others);
+  if (mode === "ref" && (state.characterId !== characterId || others)) changeCharacter(characterId, others, assignments);
   if (usingCharacter()) state.tray = state.tray.filter((t) => !castIds().includes(t.id));
   document.querySelectorAll("#modeTabs .tab").forEach((t) => t.classList.toggle("active", t.dataset.mode === mode));
 
@@ -1119,11 +1135,12 @@ function sdInputError(payload, rewriting = false) {
 }
 
 // 仅跟踪改写实际用到的输入。种子、分辨率等生成参数变化无需重新改写。
-function rewriteSource({ mode, engine, prompt, seconds, tray, character_id, expected_character_description,
+function rewriteSource({ mode, engine, prompt, seconds, tray, character_id, expected_character_description, cast_roles,
                          expected_cast, first_id, last_id, segmented, long_take, continuity_notes, action_logic, action_notes }) {
   const refs = mode === "frames" ? [first_id, last_id] : mode === "text" ? [] : tray;
   const inputs = [mode, mode === "image" ? engine : null, prompt, seconds, refs, character_id,
-    expected_character_description, expected_cast, !!segmented];
+    expected_character_description, cast_roles ? expected_cast.map((person, i) => [...person, cast_roles[i]]) : expected_cast,
+    !!segmented];
   // Existing projects have no continuity fields in the saved storyboard fingerprint.
   if (segmented && (long_take || continuity_notes)) inputs.push(!!long_take, continuity_notes || "");
   if (mode !== "image" && (action_logic === false || action_notes)) {
@@ -1470,16 +1487,17 @@ async function importOutput(job, character = false) {
 async function useCharacterOutput(job, button) {
   const mode = state.mode;
   const project = state.projectId;
-  const previous = state.characterId;
+  const previous = JSON.stringify([castIds(), state.castRoles]);
   const description = $("promptInput").value;
   button.disabled = true;
   try {
     const asset = await importOutput(job, true);
-    if (state.projectId !== project || state.mode !== mode || previous !== state.characterId || description !== $("promptInput").value) {
+    if (state.projectId !== project || state.mode !== mode || previous !== JSON.stringify([castIds(), state.castRoles]) || description !== $("promptInput").value) {
       toast("已加入素材库，当前编辑内容已保留。可在参考视频中点击「设为人物」。");
       return;
     }
-    selectCharacter(asset);
+    if (state.characterId && !castIds().includes(asset.id) && globalThis.studioCast) studioCast.open(asset.id);
+    else selectCharacter(asset);
   } catch (e) {
     toast(e.message, "err");
   } finally {
@@ -1716,7 +1734,7 @@ function renderJobs() {
       job.trial_for ? '<span class="badge ok">4 秒试拍</span>' : "",
       `<span class="badge ${stCls}">${escapeHtml(stLabel)}</span>`,
       `<span class="badge">${escapeHtml(taskLabel || job.task || job.mode)}</span>`,
-      job.character_id ? `<span class="badge ok">${escapeHtml(job.character_name || "人物参考")}</span>` : "",
+      job.character_id ? `<span class="badge ok">${escapeHtml(job.character_name || "人物参考")}${job.lead_count > 1 ? " · " + Number(job.lead_count) + " 位主角" : ""}</span>` : "",
       job.video_batch_id ? `<span class="badge">视频 ${job.video_index}/${job.video_count}</span>` : "",
       job.project_name ? `<span class="badge">${escapeHtml(job.project_name)}</span>` : "",
       job.worker_seconds != null ? `<span class="badge">执行 ${fmtTime(job.worker_seconds)}</span>` : "",
@@ -1826,11 +1844,17 @@ function renderJobs() {
       const reuse = document.createElement("button");
       reuse.className = "btn btn-sm btn-secondary";
       reuse.textContent = "沿用人物";
-      reuse.title = "从本地素材库载入这张人物图和最新外观要点";
-      reuse.onclick = () => {
-        const asset = state.assets.find((a) => a.id === job.character_id);
-        if (asset) selectCharacter(asset, job.co_star_ids || []);
-        else toast("找不到该人物图。请检查素材库或从原生图任务重新选择。", "err");
+      reuse.title = "载入原人物组、项目角色设定和最新档案";
+      reuse.onclick = async () => {
+        const key = () => JSON.stringify([state.projectId, state.mode, castIds(), state.castRoles]);
+        const before = key();
+        try {
+          const [full] = job.summary && job.lead_count ? await studioHistory.details({ids:[job.id]}) : [job];
+          if (!full || before !== key()) return toast("当前选角有变化，请重新载入。", "err");
+          const asset = state.assets.find((a) => a.id === full.character_id);
+          if (asset) selectCharacter(asset, full.co_star_ids || [], full.cast_roles || null);
+          else toast("找不到该人物图。请检查素材库或从原生图任务重新选择。", "err");
+        } catch (e) { toast(e.message, "err"); }
       };
       actions.appendChild(reuse);
     }
@@ -2144,7 +2168,7 @@ function init() {
     $("promptInput").focus();
   });
   $("btnCharacterTag").addEventListener("click", () => insertAtCursor("@图片1"));
-  $("btnEditCharacter").addEventListener("click", editProfile);
+  $("btnEditCharacter").addEventListener("click", () => editProfile());
   $("btnCloseProfile").addEventListener("click", () => $("profileDialog").close());
   $("profileDialog").addEventListener("cancel", (ev) => { if ($("btnSaveProfile").disabled) ev.preventDefault(); });
   $("profileForm").addEventListener("submit", (ev) => { ev.preventDefault(); return updateProfile(); });
@@ -2154,7 +2178,10 @@ function init() {
   function removeCharacter() {
     setMode("ref", null);
   }
-  $("btnRemoveCharacter").addEventListener("click", removeCharacter);
+  $("btnRemoveCharacter").addEventListener("click", () => {
+    if (state.coStarIds.length) setMode("ref", state.coStarIds[0], state.coStarIds.slice(1));
+    else removeCharacter();
+  });
   $("btnClearTray").addEventListener("click", () => {
     state.tray = [];
     if (usingCharacter()) removeCharacter();

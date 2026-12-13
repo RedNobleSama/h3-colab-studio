@@ -216,24 +216,37 @@ CHARACTER_DIRECTION = (
 )
 
 
-def _identity_line(n: int) -> str:
-    return CHARACTER_DIRECTION if n == 1 else (
+def _identity_line(n: int, assigned: bool = False) -> str:
+    return CHARACTER_DIRECTION if n == 1 and not assigned else (
         f"Match <Subject {n}> to <Picture {n}>. Keep this person's identity distinct from the other subjects."
     )
 
 
 _LEAD_LABEL = " This is <Subject 1>."
 _DETAILS = " Key appearance details to retain: "
-_IDENTITIES = tuple(_identity_line(n) for n in (1, 2, 3))
+_ROLE = " Story role: "
+_IDENTITIES = (CHARACTER_DIRECTION, *(_identity_line(n, True) for n in (1, 2, 3)))
 
 
-def _character_direction(item: dict[str, Any], n: int, *, multiple: bool = False) -> str:
+def _co_leads(images: list[dict]) -> bool:
+    return sum(a.get("cast_role", {}).get("role") == "lead" for a in images) > 1
+
+
+def _character_direction(item: dict[str, Any], n: int, *, multiple: bool = False, shared: bool = False) -> str:
     # The name is a local library label. Only appearance notes go to the models.
-    detail = item.get("character_profile", {}).get("description")
-    direction = _identity_line(n)
+    role = item.get("cast_role", {})
+    detail = role.get("appearance") or item.get("character_profile", {}).get("description")
+    direction = _identity_line(n, bool(role))
+    if role:
+        billing = ("equal co-lead" if shared else "lead") if role["role"] == "lead" else "supporting character"
+        direction += _ROLE + billing + ". Preserve face, hair, build and voice across shots."
+        for key, label in (("outfit", "Wardrobe"), ("voice", "Voice"), ("personality", "Personality"),
+                           ("action", "Story goal and movement")):
+            if role.get(key):
+                direction += f" {label}: {role[key]}."
     if item.get("supplements"):
         direction += f" For <Subject {n}> use " + ", ".join(item["supplements"]) + "."
-    elif multiple and n == 1:
+    elif multiple and n == 1 and not role:
         direction += _LEAD_LABEL
     return direction + (_DETAILS + detail if detail else "")
 
@@ -248,14 +261,14 @@ def _remove_identity(line: str, current: list[str]) -> str:
         if content.startswith(cue):
             tail = content[len(cue):]
             # A shorter current profile can itself be a prefix of a stale one.
-            if _DETAILS in cue and not re.search(r'<d>|[“「"]', tail, re.I):
+            if (_DETAILS in cue or _ROLE in cue) and not re.search(r'<d>|[“「"]', tail, re.I):
                 break
-            if tail.strip() and not tail.startswith((_DETAILS, _LEAD_LABEL, " For <Subject ")):
+            if tail.strip() and not tail.startswith((_DETAILS, _ROLE, _LEAD_LABEL, " For <Subject ")):
                 return tail.lstrip()
     # A previous cast or profile can leave behind stale picture/voice labels.
     identity = next(prefix for prefix in _IDENTITIES if content.startswith(prefix))
     tail = content[len(identity):].removeprefix(_LEAD_LABEL)
-    return "" if tail.startswith((_DETAILS, " For <Subject ")) else tail.lstrip()
+    return "" if tail.startswith((_DETAILS, _ROLE, " For <Subject ")) else tail.lstrip()
 
 
 def with_character_reference(text: str, chosen: dict[str, list[dict[str, Any]]]) -> str:
@@ -263,7 +276,8 @@ def with_character_reference(text: str, chosen: dict[str, list[dict[str, Any]]])
     if not chosen.get("image") or not chosen["image"][0].get("character"):
         return text
     people = [(i, item) for i, item in enumerate(chosen["image"], 1) if item.get("character")]
-    directions = [_character_direction(item, i, multiple=len(people) > 1) for i, item in people]
+    shared = _co_leads(chosen["image"])
+    directions = [_character_direction(item, i, multiple=len(people) > 1, shared=shared) for i, item in people]
     # Older drafts and repeated edits may contain several separate generated
     # lines, including co-stars after a blank line or a user-written sentence.
     text = re.sub(r"(?im)^([ \t]*retention_analysis:)[ \t]*(?=\S)", r"\1\n", text, count=1)
@@ -479,12 +493,17 @@ def video_reference_parts(
     """Label references once, preserving the order used by the ComfyUI graph."""
     side = int(rw.get("image_side", 768))
     parts: list[tuple[str, Any]] = []
+    shared = _co_leads(chosen.get("image", []))
+    if shared:
+        text += ("\nTreat all co-leads as equal protagonists. Give each meaningful initiative and reactions "
+                 "across the story. Respect explicit shot and dialogue assignments. Keep faces, outfits, "
+                 "actions and speaking voices tied to their own reference numbers.\n")
     for kind in ("image", "video", "audio"):
         for idx, item in enumerate(chosen.get(kind, []), start=1):
             label = f"<{LABEL[kind]} {idx}>"
             text += f"{CHINESE_NAME[kind]}{idx} / reference {kind} {idx}: {label}."
             if kind == "image" and item.get("character"):
-                text += f" {_character_direction(item, idx)}\n"
+                text += f" {_character_direction(item, idx, shared=shared)}\n"
                 if h3_sections:
                     text += (f"Define this person as <Subject {idx}> in subject_definitions "
                              f"and link them to <Picture {idx}> in retention_analysis for every clip. ")

@@ -74,6 +74,18 @@ class TestCastCLI(StudioTestCase):
             self.assertEqual(submit.call_count, 1)
             add.assert_not_called()
 
+    def test_co_lead_picture_before_support_and_unprofiled_picture_allowed(self):
+        self.invoke("characters", "save", "a", "--name", "店员")
+        with patch.object(cli, "run_rewrite", return_value={"prompt": "hello"}) as rewrite:
+            self.invoke("rewrite", "--character-id", "lead", "--co-star-id", "a",
+                        "--co-lead-id", "left", "--prompt", "一起出发")
+            req = rewrite.call_args.args[0]
+            self.assertEqual(req["co_star_ids"], ["left", "a"])
+            self.assertEqual([r["role"] for r in req["cast_roles"]], ["lead", "lead", "support"])
+            self.assertEqual([a["id"] for a in jobs.resolve_video_inputs(req)[1]["image"]], ["lead", "left", "a"])
+            self.invoke("rewrite", "--character-id", "lead", "--co-lead-id", "lead", "--prompt", "test", expected=1)
+            self.assertEqual(rewrite.call_count, 1)
+
     def test_resume_stops_at_review_without_monitoring_or_queueing(self):
         job = dict(id="series", segmented=True, status="review", segment_index=1, segments=[{}, {}])
         config.save_json(config.JOBS_PATH, [job])

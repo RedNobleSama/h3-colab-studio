@@ -91,6 +91,24 @@ class TestPortableDraft(unittest.TestCase):
         converted["storyboard"]["segments"][0]["prompt"] = "本机改写"
         self.assertEqual(self.draft, workspace())
 
+    def test_leads_remap_inactive_and_unprofiled_portraits_without_translating_traits(self):
+        self.index["guest"].pop("character_profile")
+        roles = [{"role": "lead", "outfit": "lead"}, {"role": "lead", "voice": "guest"}]
+        self.draft.update(mode="image", castRoles=roles)
+        self.draft["media"]["video"].update(mode="ref", segmented=True)
+        portable.validate_links(self.draft, self.index)
+        original = portable._current_source(self.draft, self.index, "video")
+        self.draft["storyboard"]["source"] = original
+        clean = portable.sanitize_sources(self.draft, self.index)
+        moved = portable.remap(clean, self.mapping)
+        self.assertEqual(moved["castRoles"], roles)
+        people = json.loads(moved["storyboard"]["source"])[7]
+        self.assertEqual(people[1], ["new_guest", "", {}, None, roles[1]])
+        roles[0]["outfit"] = "changed"
+        self.assertEqual(portable.sanitize_sources(self.draft, self.index)["storyboard"]["source"], "stale")
+        with self.assertRaises(ValueError):
+            portable.collect(dict(self.draft, castRoles=roles[1:]))
+
     def test_backward_compatible_v1_text_and_keyframe_drafts(self):
         old = {"version": 1, "mode": "text", "prompt": "镜头转向咖啡店"}
         self.assertEqual(portable.collect(old), [])

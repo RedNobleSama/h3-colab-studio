@@ -1896,6 +1896,49 @@ test("主配角增减重排场景标签，附图和声音绑定可编辑并使�
   assert.match($("castSummary").textContent, /2 位人物、2 张附图、0 段声音/);
 });
 
+test("共同主角按资产保留角色设定，移除已提及的角色禁止把台词转给下一位", async () => {
+  const {ctx, $, state, calls, responses} = await studio({workspace:true, assets:workspaceAssets()});
+  localProjects(responses);
+  ctx.confirm = () => true;
+  ctx.selectCharacter(state.assets[0]);
+  $("costarSelect").value = "base";
+  $("addLead").onclick();
+  addCostar($, "guest");
+  assert.equal(JSON.stringify(ctx.collectRequestPayload().cast_roles),
+    JSON.stringify([{role:"lead"}, {role:"lead"}, {role:"support"}]));
+  ctx.setMode("ref", "lead", ["base","guest"], [{role:"support"}, {role:"lead",action:"送花"}, {role:"lead",voice:"温和"}]);
+  $("promptInput").value = "@图片2 送花，@图片3 说「谢谢」。";
+  assert.ok(ctx.syncPromptReferences());
+  enableSegments(ctx, $, 20);
+  $("btnManualStoryboard").onclick();
+  const original = state.storyboard.source;
+  $("projectName").value = "两人戏份";
+  await $("saveProject").onclick();
+  const project = calls.find(c => c.url === "/api/projects" && c.method === "POST").body;
+  assert.equal(project.draft.castRoles[1].action, "送花");
+  $("btnRemoveCharacter").onclick();
+  assert.equal(state.characterId, "base");
+  assert.equal(state.castRoles[0].action, "送花");
+  assert.equal($("promptInput").value, "@图片1 送花，@图片2 说「谢谢」。");
+  assert.equal($("storyboardWarning").classList.hidden, false);
+  $("btnRemoveCharacter").onclick();
+  assert.equal(state.characterId, "guest");
+  assert.equal(state.castRoles[0].voice, "温和");
+  assert.equal(ctx.syncPromptReferences(), false);
+  assert.equal($("promptRefsWarning").classList.hidden, false);
+  $("projectSelect").value = "abc";
+  await $("projectSelect").onchange();
+  assert.equal(ctx.rewriteSource(ctx.collectRequestPayload()), original);
+  assert.deepEqual(JSON.parse(JSON.stringify(state.castRoles)), project.draft.castRoles);
+  state.castRoles[1].action = "收花";
+  assert.notEqual(ctx.rewriteSource(ctx.collectRequestPayload()), original);
+  ctx.setMode("text");
+  assert.equal(ctx.collectRequestPayload().cast_roles, undefined);
+  ctx.setMode("ref");
+  $("btnClearTray").onclick();
+  assert.equal(state.castRoles, null);
+});
+
 test("复用 SD 原始描述时不留下优先级更高的重复提示词", async () => {
   const {ctx, $, state, calls, responses, setUrl} = await studio({workspace:true, assets:workspaceAssets()});
   ctx.confirm = () => true;

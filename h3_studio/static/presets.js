@@ -6,6 +6,7 @@ globalThis.studioPresets = (() => {
   const selected = () => rows.find(item => item.id === $("castPresetList").value);
   const selection = () => ({
     character_id:state.characterId || null, co_star_ids:[...state.coStarIds],
+    ...(state.castRoles ? {cast_roles:state.castRoles} : {}),
     tray:state.tray.map(slot => ({id:slot.id, extend:!!slot.extend, use_audio:slot.use_audio !== false})),
   });
   const hasCurrent = () => state.mode === "ref" && !!(state.characterId || state.tray.length);
@@ -147,6 +148,7 @@ globalThis.studioPresets = (() => {
         state.assets = data.assets;
         state.characterId = data.selection.character_id;
         state.coStarIds = data.selection.co_star_ids;
+        state.castRoles = data.selection.cast_roles || null;
         state.tray = data.selection.tray;
         renderAssets();
         renderTray();

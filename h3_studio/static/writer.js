@@ -76,10 +76,10 @@ globalThis.studioWriter = (() => {
     const invalidNotes = continuityError();
     if (invalidNotes) throw new Error(invalidNotes);
     const {mode, engine, prompt, seconds, aspect, segmented, long_take, continuity_notes, action_logic, action_notes, tray, first_id, last_id,
-      character_id, co_star_ids, expected_character_description, expected_cast} = collectRequestPayload();
+      character_id, co_star_ids, cast_roles, expected_character_description, expected_cast} = collectRequestPayload();
     const base = {kind, mode, engine, prompt, seconds, aspect};
     if (kind === "negative") return {...base, final_prompt: $("finalPromptInput").value, negative_prompt: $("sdNegativeInput").value};
-    return {...base, segmented, long_take, continuity_notes, action_logic, action_notes, tray, first_id, last_id, character_id, co_star_ids,
+    return {...base, segmented, long_take, continuity_notes, action_logic, action_notes, tray, first_id, last_id, character_id, co_star_ids, cast_roles,
       expected_character_description, expected_cast};
   }
 
@@ -95,7 +95,7 @@ globalThis.studioWriter = (() => {
       (req.long_take || req.continuity_notes ? "、连续镜头设置与要求" : "") +
       (req.action_notes || req.action_note ? "、动作要求" : "") + extra;
     if (!media) return fields;
-    return fields + (req.mode === "ref" ? "以及所选参考图、人物要点、视频抽帧和音频编号" : "以及所选图片");
+    return fields + (req.mode === "ref" ? "以及所选参考图、人物要点与角色设定、视频抽帧和音频编号" : "以及所选图片");
   }
 
   function compose(button, read, replace, apply) {

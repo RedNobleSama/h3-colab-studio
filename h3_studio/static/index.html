@@ -15,6 +15,7 @@
   <link rel="stylesheet" href="/static/editing.css" />
   <link rel="stylesheet" href="/static/flow.css" />
   <link rel="stylesheet" href="/static/presets.css" />
+  <link rel="stylesheet" href="/static/cast.css" />
 </head>
 <body>
   <header class="topbar">
@@ -170,7 +171,7 @@
     <div class="help-body">
       <p>选择下面的入口会切换创作方式。你可以先编辑，再连接 Colab 生成。</p>
       <button data-route="text"><strong>只有想法，先拍一段</strong><span>选「文字视频」，描述谁在什么地方做什么。先试 10 秒，加入素材会切到参考视频。</span></button>
-      <button data-route="ref"><strong>让同一个人物出镜</strong><span>在人像上点「设为人物」，添加场景图或声音，描述动作。要接着拍已有视频，选中它并勾选「延伸」。</span></button>
+      <button data-route="ref"><strong>让一到三位人物出镜</strong><span>点「多人选角」设置主角和配角，添加场景图或声音，描述动作。要接着拍已有视频，选中它并勾选「延伸」。</span></button>
       <button data-route="frames"><strong>指定开头或结尾的画面</strong><span>点击首帧或尾帧位置，再去素材库选图。只选一张也可以生成。</span></button>
       <button data-route="image"><strong>先用 SD 画人物</strong><span>描述人物长相和服装，提交生图。在满意的成品上点「用作人物参考」，再写动作。</span></button>
       <button data-route="long"><strong>试试 30 秒连续故事</strong><span>加载一份可编辑的三段示例。先写开头，再推进动作，最后收尾。无需调用外部 AI。</span></button>
@@ -262,6 +263,7 @@
         <div class="tray-box" id="trayBox">
           <div class="tray-header">
             <span id="trayTitle">已选素材</span>
+            <button class="btn btn-sm btn-accent" id="openCast" aria-haspopup="dialog">多人选角</button>
             <button class="btn-link" id="openCastPresets" aria-haspopup="dialog">常用组合</button>
             <button class="btn-link hidden" id="checkRefs">核对素材</button>
             <button class="btn-link" id="btnClearTray">清空</button>
@@ -274,6 +276,7 @@
             <img id="characterThumb" alt="人物参考图" />
             <div class="character-info">
               <strong id="characterTitle">人物参考</strong>
+              <span id="firstCastRole" class="role-label"></span>
               <button class="tag-btn" id="btnCharacterTag" title="在描述中插入人物标签">@图片1</button>
               <div class="muted" id="characterDescription"></div>
             </div>
@@ -286,8 +289,9 @@
           </div>
           <div id="castPanel" class="hidden">
             <div id="castExtras"></div>
-            <div class="cast-controls">
-              <select id="costarSelect" aria-label="选择配角"></select>
+            <div class="cast-controls" id="castControls">
+              <select id="costarSelect" aria-label="选择要加入的人物"></select>
+              <button class="btn btn-sm btn-accent" id="addLead">加入主角</button>
               <button class="btn btn-sm btn-secondary" id="addCostar">加入配角</button>
             </div>
             <div class="muted" id="castSummary"></div>
@@ -516,7 +520,7 @@
             <strong id="storyboardTitle">分镜提示词</strong>
             <button class="btn-link" id="btnClearStoryboard">清除分镜</button>
           </div>
-          <div id="storyboardRefs" class="muted">分镜内请用 &lt;Picture 1&gt;、&lt;Video 1&gt;、&lt;Audio 1&gt; 引用素材。选定的人物固定为 &lt;Picture 1&gt;，其余素材按描述中 @ 首次出现的顺序编号，无 @ 时按素材槽顺序编号。</div>
+          <div id="storyboardRefs" class="muted">分镜内请用 &lt;Picture 1&gt;、&lt;Video 1&gt;、&lt;Audio 1&gt; 引用素材。人物图从 &lt;Picture 1&gt; 起按选角顺序排列，其余素材按描述中 @ 首次出现的顺序编号，无 @ 时按素材槽顺序编号。</div>
           <div class="param-warn hidden" id="storyboardWarning" role="status">描述、素材、时长、动作或连续镜头设置已变化，请先核对分镜。时长改变后需要重新分镜。
             <button id="keepStoryboard" class="btn-link">保留分镜并应用当前设置</button>
           </div>
@@ -1020,6 +1024,32 @@
         <button type="submit" class="btn btn-primary" id="viewSubmit">生成所选角度图</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="castDialog" class="studio-dialog" aria-labelledby="castingTitle">
+    <div class="modal-header">
+      <h3 id="castingTitle">多人选角</h3>
+      <span class="muted" id="castingCount" aria-live="polite"></span>
+      <button class="btn-icon" id="closeCast" aria-label="取消选角">✕</button>
+    </div>
+    <div class="casting-body">
+      <section class="casting-library">
+        <strong>选图 · 最多三位</strong>
+        <input type="text" id="castSearch" aria-label="搜索人物和图片" placeholder="搜索档案名或图片名" />
+        <div id="castingGallery" aria-label="素材库图片"></div>
+      </section>
+      <section class="casting-roles">
+        <strong>分配角色</strong>
+        <p class="muted">可同时选多位主角。编号跟随选图顺序，改主次不会换号。</p>
+        <div id="castingRoster"></div>
+        <p class="muted">设定只在当前创作中生效。生成或用 AI 写故事时会发送到对应服务。个人声音素材和附图可在应用后点人物档案绑定。</p>
+      </section>
+    </div>
+    <div class="modal-footer">
+      <span id="castingStatus" role="status"></span>
+      <button id="cancelCast" class="btn btn-secondary">取消</button>
+      <button id="applyCast" class="btn btn-primary">应用选角</button>
+    </div>
   </dialog>
 
   <dialog id="profileDialog" class="studio-dialog" aria-labelledby="profileTitle">

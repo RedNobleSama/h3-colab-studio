@@ -1,0 +1,56 @@
+.tray-header { flex-wrap: wrap; gap: 6px 10px; }
+#openCast { margin-right: auto; }
+.role-label { font-size: 12px; color: var(--primary); white-space: nowrap; }
+.cast-row:not(.cast-linked) { padding-block: 8px; border-bottom: 1px solid var(--border); }
+.cast-row:not(.cast-linked) > span { flex: 1 1 60px; }
+.cast-linked { margin-left: 4px; }
+#castDialog { width: min(860px, 95vw); max-height: 92dvh; }
+#castDialog[open] { display: flex; flex-direction: column; }
+#castingCount, #castingStatus { margin-right: auto; font-size: 13px; }
+#castingStatus:not(.post-error) { color: var(--primary); }
+.casting-body { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 5fr); overflow: hidden; }
+.casting-body > section { display: flex; flex-direction: column; gap: 12px; padding: 18px; min-height: 0; }
+.casting-body p { margin: 0; font-size: 13px; line-height: 1.6; }
+.casting-library { background: var(--inset); }
+#castingGallery { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; max-height: 48dvh; overflow-y: auto; }
+#castingGallery p { grid-column: 1/-1; }
+.casting-tile { position: relative; padding: 0; cursor: pointer; background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: 9px; overflow: hidden; }
+.casting-tile img { display: block; width: 100%; aspect-ratio: .95; object-fit: cover; }
+.casting-tile span { position: absolute; right: 5px; top: 5px; width: 23px; line-height: 23px; border-radius: 50%; background: #0f161cdd; font-weight: bold; }
+.casting-tile small { display: block; padding: 7px 4px; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.casting-tile:disabled { opacity: .55; cursor: default; }
+.casting-tile:enabled:hover, .casting-tile[aria-pressed=true] { border-color: var(--primary); color: var(--primary); }
+.casting-tile[aria-pressed=true] span { color: var(--inset); background: var(--primary); }
+.casting-tile:focus-visible { outline-offset: -3px; }
+.casting-roles { overflow-y: auto; }
+.casting-empty { padding: 28px 14px; color: var(--muted); border: 1px dashed var(--border); border-radius: 10px; font-size: 14px; line-height: 1.7; }
+.casting-card { padding: 12px; background: var(--panel-2); border-radius: 12px; }
+.casting-card + .casting-card { margin-top: 10px; }
+.casting-head { display: grid; grid-template-columns: 40px minmax(0, 1fr) auto auto; gap: 10px; align-items: center; }
+.casting-head img { width: 40px; height: 48px; border-radius: 6px; object-fit: cover; }
+.casting-head strong { display: block; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.casting-head small { color: var(--accent); }
+.casting-head select { width: auto; font-size: 14px; }
+.casting-card summary { font-size: 13px; cursor: pointer; color: var(--muted); padding-top: 8px; }
+.trait-fields { display: grid; gap: 8px; padding-top: 12px; }
+.trait-fields label { display: grid; grid-template-columns: 5em minmax(0,1fr); align-items: center; font-size: 13px; }
+.trait-fields input[type=text] { font-size: 13px; min-width: 0; }
+@media (max-width: 690px) {
+  .tray-header { gap: 6px; }
+  #trayTitle:not(:last-child) { font-size: 12px; }
+  .tray-header .btn-link { font-size: 12px; }
+  .tray-header #openCast { padding-inline: 6px; }
+  .cast-row:not(.cast-linked) { display: grid; grid-template-columns: auto auto auto minmax(0,1fr); gap: 6px 10px; }
+  .cast-row > .btn-link:first-of-type, .cast-row > .btn-link:nth-last-child(2) { grid-column: 2/4; }
+  .cast-row > .btn-link:last-child { justify-self: end; }
+  #castDialog .modal-header, #castDialog .modal-footer { padding: 10px 12px; }
+  #castDialog .modal-footer .btn { padding: 8px; flex-shrink: 0; }
+  .casting-body { display: block; overflow-y: auto; }
+  .casting-body > section { padding: 12px; gap: 8px; }
+  #castingGallery { max-height: 26dvh; grid-template-columns: repeat(auto-fill, minmax(76px, 1fr)); }
+  .casting-card { padding: 10px; }
+  .casting-head { gap: 7px; }
+  .casting-card summary { font-size: 12px; }
+  #castControls { flex-wrap: wrap; }
+  #costarSelect { flex-basis: 106px; }
+}

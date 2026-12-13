@@ -8,7 +8,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import config, jobs, postprocess, reference_check
+from . import cast, config, jobs, postprocess, reference_check
 from .portable_assets import asset_id
 
 
@@ -42,7 +42,7 @@ def _find(rows: list[dict], key: str, revision: int) -> dict:
 
 
 def _cast(selection: dict, index: dict, *, segmented: bool = False, engine: str = "enhanced") -> tuple[dict, dict]:
-    if not isinstance(selection, dict) or set(selection) != {"character_id", "co_star_ids", "tray"}:
+    if not isinstance(selection, dict) or set(selection) - {"cast_roles"} != {"character_id", "co_star_ids", "tray"}:
         raise ValueError("请从参考视频中保存人物和素材组合。")
     lead, others, tray = selection["character_id"], selection["co_star_ids"], selection["tray"]
     if not isinstance(others, list) or len(others) > 2 or not isinstance(tray, list) or len(tray) > 16:
@@ -61,6 +61,8 @@ def _cast(selection: dict, index: dict, *, segmented: bool = False, engine: str 
     if any(aid not in index for aid in ids):
         raise ValueError("组合中的人物或素材已移除。请重新选择后更新组合。")
     clean = dict(character_id=lead, co_star_ids=others, tray=slots)
+    if "cast_roles" in selection:
+        clean["cast_roles"] = cast.roles(selection["cast_roles"], int(lead is not None) + len(others))
     # Use the same role ordering, supplemental images, voice bindings and limits as generation.
     preview = reference_check._take(dict(clean, mode="ref", engine=engine, segmented=segmented), index)
     signature = [clean]
@@ -68,6 +70,10 @@ def _cast(selection: dict, index: dict, *, segmented: bool = False, engine: str 
         item = index[row["id"]]
         if row["id"] in (lead, *others) and item.get("character_profile"):
             row["description"] = item["character_profile"].get("description", "")
+        if "cast_roles" in clean and row["id"] in (lead, *others):
+            part = clean["cast_roles"][[lead, *others].index(row["id"])]
+            row["description"] = " · ".join(filter(None, [part.get("appearance") or row.get("description"),
+                                                         *(part.get(k) for k in cast.TRAITS[1:])]))
         if item.get("scene_name") and not row["role"]:
             row["role"] = "场景 · " + item["scene_name"]
         if item.get("thumb"):

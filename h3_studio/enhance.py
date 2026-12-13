@@ -173,7 +173,7 @@ def submit(req: dict) -> dict:
         if params["seedvr2"]:
             scale = params["resolution"] / min(w, h)
             w, h = (round(side * scale) // 2 * 2 for side in (w, h))
-        inherited = ("project_id", "project_name", "character_id", "character_name", "co_star_ids", "seed")
+        inherited = ("project_id", "project_name", "character_id", "character_name", "co_star_ids", "cast_roles", "seed")
         # Dialogue-based subtitle estimation must not reuse a replaced voice track's script.
         if not audio:
             inherited += ("prompt", "final_prompt")

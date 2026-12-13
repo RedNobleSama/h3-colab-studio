@@ -68,6 +68,8 @@ def _short(value, limit):
 def summary(job):
     card = _pick(job, _CARD)
     card["summary"] = True
+    if job.get("cast_roles"):
+        card["lead_count"] = sum(row["role"] == "lead" for row in job["cast_roles"])
     for key, limit in _TEXT.items():
         if job.get(key):
             card[key] = _short(job[key], limit)

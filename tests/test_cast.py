@@ -65,6 +65,52 @@ class TestCast(StudioTestCase):
         self.assertIn("<Picture 4> for the full body", chosen["image"][0]["supplements"])
         self.assertIn("<Audio 1> for the voice", chosen["image"][0]["supplements"])
 
+    def test_explicit_leads_keep_picture_and_voice_numbers_through_prompt_changes_and_retake(self):
+        roles = [dict(role="support"), dict(role="lead", appearance="棕色短发", outfit="白色短袖",
+                                          voice="低音", personality="沉稳", action="负责送信"), dict(role="lead")]
+        req = dict(self.request, cast_roles=roles, segmented=True)
+        tagged, chosen, task, source = jobs.resolve_video_inputs(req)
+        legacy = rewriter.with_character_reference(tagged, jobs.resolve_video_inputs(self.request)[1])
+        text = rewriter.with_character_reference(legacy, chosen)
+        self.assertEqual(text.count("equal co-lead"), 2)
+        self.assertIn("Story role: supporting character", text.splitlines()[0])
+        self.assertNotIn("main character", text)
+        self.assertNotIn("红色围巾", text)
+        self.assertEqual(text, rewriter.with_character_reference(text, chosen))
+        self.assertEqual(legacy, rewriter.with_character_reference(text, jobs.resolve_video_inputs(self.request)[1]))
+        parts = rewriter.video_reference_parts({"image_side": 32}, tagged, chosen)
+        instructions = "".join(t for k, t in parts if k == "text")
+        self.assertIn("equal protagonists", instructions)
+        for value in ("棕色短发", "白色短袖", "低音", "沉稳", "负责送信", "<Audio 3> for the voice"):
+            self.assertIn(value, instructions)
+            self.assertIn(value, text.splitlines()[1])
+        job = sequence.create_job(req, config.load_config(), "https://worker.invalid", tagged,
+                                  chosen, task, source, 20, (848, 480))
+        self.assertEqual(sequence.fork_plan(job)["cast_roles"], roles)
+        jobs.set_character_profile("second", "本地配角", "不应出现")
+        assets = {item["id"]: item for item in jobs.list_assets()}
+        for prompt in [sequence._render_prompt(job, 1), sequence.validate_part_prompt(job, 0, "递信", assets)]:
+            self.assertIn("棕色短发", prompt)
+            self.assertEqual(prompt.count("equal co-lead"), 2)
+            self.assertNotIn("不应出现", prompt)
+
+    def test_explicit_cast_works_without_profiles_and_rejects_unbound_or_unsafe_traits(self):
+        roles = [dict(role="lead")] * 3
+        req = dict(self.request, co_star_ids=["other", "extra"], cast_roles=roles)
+        tagged, chosen, *_ = jobs.resolve_video_inputs(req)
+        self.assertEqual(rewriter.with_character_reference(tagged, chosen).count("equal co-lead"), 3)
+        self.assertNotIn("cast_role", jobs.get_asset("other"))
+        for raw in (None, False, {}, [], roles[:1], [dict(role="support")] * 3,
+                    *([roles[0], roles[1], value] for value in (
+                        None, {}, dict(role="extra"), dict(role="support", api_key="unsafe"),
+                        dict(role="lead", appearance="x" * 121), dict(role="lead", voice="<Audio 1>"),
+                        dict(role="lead", action="Ａ＠图片１"), dict(role="lead", outfit="a\nb")))):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                jobs.resolve_video_inputs(dict(req, cast_roles=raw))
+        for opts in (dict(mode="text"), dict(mode="frames"), dict(character_id=None, co_star_ids=[])):
+            with self.assertRaises(ValueError):
+                jobs.resolve_video_inputs(dict(req, **opts))
+
     def test_invalid_links_duplicate_cast_and_stale_cast_are_rejected(self):
         for opts in ({"views": {"other": "scene"}}, {"views": {"left": "lead"}}, {"views": {"left": "music"}},
                      {"views": {"left": "scene", "right": "scene"}}, {"voice_id": "missing"}, {"voice_id": "scene"}):

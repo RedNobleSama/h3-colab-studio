@@ -13,7 +13,7 @@ _MODES = ("image", *_VIDEO_MODES)
 _FLAGS = {"videoAspectSelected", "segmented", "review", "reviewOnWarning", "reviewUnchecked", "longTake", "autoDirect", "actionLogic"}
 _FIELDS = _FLAGS | {
     "version", "mode", "media", "prompts", "values", "storyboard", "prompt",
-    "characterId", "coStarIds", "firstId", "lastId", "takeRefs", "promptRefs",
+    "characterId", "coStarIds", "castRoles", "firstId", "lastId", "takeRefs", "promptRefs",
 }
 _ASPECTS = ("16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "auto")
 _OPTIONS = {
@@ -150,6 +150,8 @@ def collect(draft: dict) -> list[str]:
     people = [asset_id(aid) for aid in ([lead] if lead is not None else []) + others]
     if len(set(people)) != len(people):
         raise ValueError("项目草稿中的人物不能重复。")
+    if "castRoles" in draft:
+        cast.roles(draft["castRoles"], len(people))
     ids.extend(people)
     ids.extend(asset_id(draft[key]) for key in ("firstId", "lastId") if draft.get(key) is not None)
     # Old mention bindings and fingerprints are historical state. They must
@@ -178,7 +180,7 @@ def validate_links(draft: dict, index: dict[str, dict]) -> None:
         if draft.get(key) is not None:
             require(draft[key], "image")
     for aid in draft.get("coStarIds", []):
-        if not require(aid, "image").get("character_profile"):
+        if not require(aid, "image").get("character_profile") and "castRoles" not in draft:
             raise ValueError(f"项目配角 {aid} 缺少人物档案。")
     for editor, content in draft.get("media", {}).items():
         for item in content.get("tray", []):
@@ -241,12 +243,14 @@ def _fingerprint(raw, mapping):
             if not isinstance(people, list) or len(people) > 3:
                 return _STALE
             for person in people:
-                if not isinstance(person, list) or len(person) != 4 or not isinstance(person[1], str):
+                if not isinstance(person, list) or len(person) not in (4, 5) or not isinstance(person[1], str):
                     return _STALE
                 _fields(person[2], cast.VIEWS, "人物附图")
                 person[0] = translate(person[0])
                 person[2] = {view: translate(aid) for view, aid in person[2].items()}
                 person[3] = translate(person[3])
+            if any(len(person) == 5 for person in people):
+                cast.roles([p[4] for p in people if len(p) == 5], len(people))
         translated = _source_json(data)
         translated.encode("utf-8")
         return translated
@@ -319,6 +323,8 @@ def _current_source(draft, assets, context):
             for aid in [lead, *draft.get("coStarIds", [])]:
                 profile = assets[aid].get("character_profile", {})
                 people.append([aid, profile.get("description", ""), profile.get("views", {}), profile.get("voice_id")])
+                if draft.get("castRoles"):
+                    people[-1].append(draft["castRoles"][len(people) - 1])
                 refs.append({"id": aid})
             description = people[0][1]
         refs.extend(video.get("tray", []))

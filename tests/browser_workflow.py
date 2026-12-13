@@ -873,6 +873,90 @@ class BrowserWorkflow(unittest.TestCase):
         self.assertEqual(len({p["prompt"]["isamp"]["inputs"]["seed"] for p in self.worker.prompts.values()}), 1)
         self.assertFalse(self.errors or self.outside, (self.errors, self.outside))
 
+    def add_cast(self):
+        ids = []
+        for name, color in (("阿青", "teal"), ("阿蓝", "royalblue"), ("阿橙", "orange"), ("场景", "beige")):
+            path = config.DATA_DIR / (name + ".png")
+            Image.new("RGB", (96, 120), color).save(path)
+            ids.append(jobs.add_asset_file(path)["id"])
+        jobs.set_character_profile(ids[0], "阿青", "齐耳短发")
+        return ids
+
+    def test_equal_leads_select_raw_images_edit_copy_and_render(self):
+        ids = self.add_cast()
+        self.clip(10)
+        page = self.open(390)
+        get = page.locator
+        get("#openCast").click()
+        gallery = get("#castingGallery")
+        get("#castSearch").fill("阿蓝")
+        expect(gallery.locator("button:visible")).to_have_count(1)
+        get("#castSearch").fill("")
+        for aid in ids[:3]:
+            gallery.locator(f'[data-id="{aid}"]').click()
+        expect(gallery.locator(f'[data-id="{ids[3]}"]')).to_be_disabled()
+        expect(get("#castingStatus")).to_contain_text("3 位主角")
+        controls = get(".casting-head select")
+        for control in controls.all():
+            control.select_option("support")
+        expect(get("#applyCast")).to_be_disabled()
+        controls.nth(1).select_option("lead")
+        controls.nth(2).select_option("lead")
+        second = get(".casting-card").nth(1)
+        second.locator("summary").click()
+        second.locator('[data-trait="voice"]').fill("轻声慢语")
+        second.locator('[data-trait="outfit"]').fill("蓝色长外套")
+        second.locator('[data-trait="action"]').fill("观察 @图片2")
+        expect(get("#applyCast")).to_be_disabled()
+        second.locator('[data-trait="action"]').fill("主动递书")
+        self.assertFalse(get("#castDialog").evaluate("d => d.scrollWidth > d.clientWidth + 2"))
+        get("#applyCast").click()
+        expect(get("#firstCastRole")).to_have_text("配角")
+        expect(get("#castExtras .role-label")).to_have_text(["主角", "主角"])
+        get("#castExtras").get_by_text("保存人物档案").first.click()
+        get("#profileName").fill("蓝衣")
+        get("#btnSaveProfile").click()
+        expect(get("#castExtras")).to_contain_text("蓝衣")
+        get("#openCast").click()
+        controls.first.select_option("lead")
+        get("#cancelCast").click()
+        expect(get("#firstCastRole")).to_have_text("配角")
+        get("#openCastPresets").click()
+        get("#castPresetName").fill("双主角")
+        get("#castPresetSave").click()
+        expect(get("#castPresetPreview")).to_contain_text("蓝色长外套")
+        get('#castPresets [data-dismiss]').click()
+        other = self.open()
+        get = other.locator
+        get("#openCastPresets").click()
+        expect(get("#castPresetPreview")).to_contain_text("主角 1 · 蓝衣")
+        get("#castPresetApply").click()
+        expect(get("#castPresets")).not_to_be_visible()
+        get("#promptInput").fill("@图片2 把书递给 @图片3，@图片1 看向两人。")
+        expect(get("#promptInput")).to_have_value("@图片2 把书递给 @图片3，@图片1 看向两人。")
+        get("#btnGenerate").click()
+        expect(get("#planMaterials")).to_contain_text("主角 2")
+        with other.expect_request("**/generate/video") as submitted:
+            get("#planSubmit").click()
+        self.assertTrue(submitted.value.post_data_json["prompt"])
+        sent = submitted.value.post_data_json["cast_roles"]
+        self.assertEqual([row["role"] for row in sent], ["support", "lead", "lead"])
+        self.assertEqual(sent[1]["voice"], "轻声慢语")
+        expect(get(".job-card").first).to_contain_text("2 位主角")
+        get("#btnClearTray").click()
+        get(".job-card").first.get_by_text("沿用人物").click()
+        expect(get("#firstCastRole")).to_have_text("配角")
+        get("#openCast").click()
+        get(".casting-card").nth(1).locator("summary").click()
+        expect(get(".casting-card").nth(1).locator('[data-trait="action"]')).to_have_value("主动递书")
+        self.assertEqual(len(self.worker.prompts), 1)
+        graph = next(iter(self.worker.prompts.values()))["prompt"]
+        prompt = graph[fixture.workflows.N_COND]["inputs"]["prompt"]
+        self.assertEqual(prompt.count("equal co-lead"), 2)
+        self.assertIn("蓝色长外套", prompt)
+        self.assertNotIn("蓝衣", prompt)
+        self.assertFalse(self.errors + self.outside)
+
     def test_reuse_cast_scene_across_projects_on_mobile(self):
         ids = {}
         for name, color in (("小岚", "blue"), ("店员", "white"), ("花店", "green")):
