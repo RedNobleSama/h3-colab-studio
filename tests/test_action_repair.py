@@ -1,6 +1,7 @@
 """Bounded automatic visual checks. Never use a real model or worker in this suite."""
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import unittest
@@ -23,6 +24,12 @@ def reply(report):
     return answer(json.dumps(report))
 
 
+def samples(path, width, height, indices):
+    # A different take is normally new footage, with movement between the cited samples.
+    color = hashlib.sha256(path.name.encode()).digest()
+    return [Image.new("RGB", (16,16), (color[0],color[1],i)) for i in range(len(indices))]
+
+
 class TestActionRepair(unittest.TestCase):
     def setUp(self):
         case = fixture.TestAutoDirector()
@@ -30,7 +37,7 @@ class TestActionRepair(unittest.TestCase):
         case.setUp()
         self.case = case
         self.remote, self.model, self.poll, self.decide = case.remote, case.llm, case.poll, case.decide
-        self.decode = case.mock(action_review, "_decode", return_value=[Image.new("RGB", (32, 32))] * 10)
+        self.decode = case.mock(action_review, "_decode", side_effect=samples)
         self.model.return_value = reply(OK)
 
     def submit(self, **kwargs):
@@ -189,6 +196,37 @@ class TestActionRepair(unittest.TestCase):
                 self.assertEqual(self.model.call_count, 1)
                 self.model.reset_mock()
 
+    def test_unchanged_pixels_stop_before_resending_even_with_budget_remaining(self):
+        self.model.return_value = reply(BAD)
+        self.decode.side_effect = lambda p,w,h,idx: samples(config.OUTPUTS_DIR / "same.mp4",w,h,idx)
+        job = self.submit(action_review_consent=dict(APPROVED, limit=2))
+        retry = self.poll(job)
+        paused = self.poll(retry)
+        self.assertEqual(paused["status"], "review")
+        self.assertIn("未重复送检",paused["review_message"])
+        self.assertTrue(paused["segments"][0]["action_report"]["local"])
+        self.assertEqual(paused["action_review"]["checks"],[1,0,0])
+        self.assertEqual(paused["action_review"]["retakes"],[1,0,0])
+        self.assertEqual(self.remote.queue_prompt.call_count,2)
+        self.model.assert_called_once()
+        original = paused["segments"][0]["versions"][0]
+        approved = self.decide(paused,file=original["file"],disable_action_review=True)
+        self.assertEqual(approved["segment_index"],1)
+        self.model.assert_called_once()
+
+    def test_uncertain_language_frozen_evidence_or_generic_correction_never_triggers_gpu(self):
+        for report in (dict(BAD,evidence="盒子似乎掉了。"),dict(BAD,fix="让动作更合理。"),BAD):
+            self.model.return_value = reply(report)
+            job = self.submit()
+            count = self.remote.queue_prompt.call_count
+            if report == BAD:
+                self.decode.side_effect = None
+                self.decode.return_value = [Image.new("RGB",(16,16))] * 10
+            paused = self.poll(job)
+            self.assertEqual(paused["status"],"review")
+            self.assertEqual(self.remote.queue_prompt.call_count,count)
+            self.assertEqual(paused["action_review"]["checks"],[1,0,0])
+
     def test_recovery_after_inflight_check_pauses_without_resending_or_regenerating(self):
         job = self.submit()
         with patch.object(jobs, "_check_actions", return_value=None):
@@ -206,12 +244,13 @@ class TestActionRepair(unittest.TestCase):
         first = self.submit()
         def change(*args):
             config.save_config({"rewriter":{"openai":{"api_key":"changed"}}})
-            return self.decode.return_value
+            return samples(*args)
         self.decode.side_effect = change
         paused = self.poll(first)
         self.assertIn("改变", paused["review_message"])
         self.model.assert_not_called()
-        self.decode.side_effect = None
+        self.assertEqual(paused["action_review"]["checks"], [0,0,0])
+        self.decode.side_effect = samples
         entered = threading.Event()
         release = threading.Event()
         def late(*args, **kwargs):
@@ -245,11 +284,11 @@ class TestActionRepair(unittest.TestCase):
         config.save_config({"rewriter":{"openai":{"model":TARGET["model"]}}})
         def replace_file(path, *args):
             path.write_bytes(b"new clip and contents")
-            return self.decode.return_value
+            return samples(path, *args)
         self.decode.side_effect = replace_file
         self.assertEqual(self.poll(self.submit())["status"], "review")
         self.model.assert_not_called()
-        self.decode.side_effect = None
+        self.decode.side_effect = samples
         def drift(*args, **kwargs):
             config.save_config({"rewriter":{"openai":{"model":"other"}}})
             return reply(BAD)

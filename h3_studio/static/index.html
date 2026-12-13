@@ -174,7 +174,7 @@
       <button data-route="frames"><strong>指定开头或结尾的画面</strong><span>点击首帧或尾帧位置，再去素材库选图。只选一张也可以生成。</span></button>
       <button data-route="image"><strong>先用 SD 画人物</strong><span>描述人物长相和服装，提交生图。在满意的成品上点「用作人物参考」，再写动作。</span></button>
       <button data-route="long"><strong>试试 30 秒连续故事</strong><span>加载一份可编辑的三段示例。先写开头，再推进动作，最后收尾。无需调用外部 AI。</span></button>
-      <button id="guideActions"><strong>让物体的去向和动作顺序更清楚</strong><span>先点「本机检查描述」。例如递包裹时，对方托稳后才松手。拍完可从任务卡点「复核动作」看关键画面。</span></button>
+      <button id="guideActions"><strong>检查动作顺序和物体去向</strong><span>可先「本机检查描述」，再选「生成后自动检查动作」。已有成片在任务卡点「AI 检查与修复」，也可以用「复核动作」自己看。</span></button>
       <button id="guideEdit"><strong>把几个视频剪成一条</strong><span>导入视频或选已有成片。长视频卡片上点「按分镜剪辑」，可检查接缝、试听并裁掉重复部分。导出后再加字幕和音乐。</span></button>
       <p>换电脑时，到「我的项目」导出包含原文件的项目包。勾选要带走的成片和后期草稿，导入后在「任务与成品」中点「后期成片」继续编辑字幕和混音。</p>
       <p>不知怎么写？在设置里选好 AI 服务，点「AI 写描述」或「AI 写故事」。可留空让 AI 构思，也能输入关键词或选素材。确认发送后会得到可编辑的草稿，点生成才用 Colab。</p>
@@ -805,6 +805,36 @@
     <div class="dialog-toasts" role="status"></div>
   </dialog>
 
+  <dialog id="checkReportDialog" class="studio-dialog media-dialog" aria-labelledby="checkReportTitle">
+    <div class="modal-header">
+      <h3 id="checkReportTitle">动作检查报告</h3>
+      <button id="checkReportClose" class="btn-icon" aria-label="关闭动作检查报告">×</button>
+    </div>
+    <div class="modal-body">
+      <div>
+        <strong id="checkReportSummary"></strong>
+        <div id="checkReportFocus" class="muted"></div>
+      </div>
+      <div id="checkReportShots" role="group" aria-label="查看分段检查结果"></div>
+      <div>
+        <div id="checkReportNote" class="muted"></div>
+        <label id="checkReportVersionBox">选择对照版本
+          <select id="checkReportVersion"></select>
+        </label>
+      </div>
+      <div id="checkReportPlayers"></div>
+      <details id="checkReportPlan">
+        <summary>查看拍摄要求和提示词</summary>
+        <div id="checkReportText"></div>
+      </details>
+    </div>
+    <div class="modal-footer">
+      <span class="muted">查看本机记录，抽帧可能漏判。</span>
+      <button class="btn btn-secondary" id="checkReportReview">去审核</button>
+      <button class="btn btn-primary" id="checkReportDone">关闭</button>
+    </div>
+  </dialog>
+
   <dialog id="repairDialog" class="studio-dialog media-dialog" aria-labelledby="repairTitle">
     <div class="modal-header">
       <h3 id="repairTitle">AI 检查与修复</h3>
@@ -1299,6 +1329,7 @@
   <script src="/static/continuity.js"></script>
   <script src="/static/actions.js"></script>
   <script src="/static/auto_actions.js"></script>
+  <script src="/static/action_report.js"></script>
   <script src="/static/repair_existing.js"></script>
   <script src="/static/action_review.js"></script>
   <script src="/static/flow.js"></script>

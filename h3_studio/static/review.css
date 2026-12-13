@@ -249,3 +249,46 @@
   #repairDialog .modal-header, #repairDialog .modal-footer { padding: 10px 12px; }
   #repairDialog .modal-footer .btn { padding: 10px; font-size: 14px; }
 }
+
+button.badge.check-report-link { cursor: pointer; color: var(--primary); border-color: var(--primary);
+  text-align: left; font: inherit; font-size: 12px; line-height: 1.45; white-space: normal; }
+button.check-report-link:is(:hover, :focus-visible) { text-decoration: underline; }
+#checkReportDialog { width: min(920px, 96vw); }
+#checkReportDialog [hidden] { display: none !important; }
+#checkReportDialog .modal-body { line-height: 1.55; overflow-wrap: anywhere; }
+#checkReportDialog .modal-body > * { min-width: 0; flex-shrink: 0; }
+#checkReportDialog .modal-footer { flex-wrap: wrap; }
+#checkReportDialog .modal-footer .muted { margin-right: auto; }
+#checkReportShots, .check-times, .check-heading {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+#checkReportShots button, .check-times button {
+  border: 1px solid var(--border); color: var(--text); background: var(--inset);
+  border-radius: 7px; font: 13px/1.4 system-ui; padding: 7px 10px; cursor: pointer;
+}
+#checkReportShots button[aria-pressed=true], .check-times button[aria-pressed=true],
+#checkReportShots button:hover, .check-times button:hover { color: var(--primary); border-color: var(--primary); }
+.check-times button { padding: 5px 10px; font-variant-numeric: tabular-nums; }
+.check-times { margin-top: 7px; }
+#checkReportVersionBox { display: flex; flex-wrap: wrap; gap: 9px; align-items: center; margin-top: 8px; }
+#checkReportVersion { width: auto; max-width: 100%; }
+#checkReportPlayers { display: grid; grid-template-columns: minmax(0,1fr); gap: 12px; }
+#checkReportPlayers[data-compare=true] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+#checkReportPlayers section { padding: 12px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--panel-2); min-width: 0; }
+.check-heading { justify-content: space-between; }
+#checkReportPlayers video { width: 100%; display: block; height: clamp(140px, 30dvh, 285px);
+  border-radius: 7px; object-fit: contain; background: #080e13; margin: 8px 0; }
+#checkReportPlayers video:not([controls]) { cursor: pointer; }
+.check-result[data-verdict=no_conflict] { color: var(--primary); }
+.check-result:is([data-verdict=mismatch], [data-verdict=uncertain]) { color: #f0c182; }
+.check-fix { padding: 7px 10px; margin: 9px 0 0; background: var(--inset); border-radius: 6px; }
+#checkReportPlan summary { color: var(--accent); cursor: pointer; }
+#checkReportText { white-space: pre-wrap; margin-top: 6px; }
+@media (max-width: 650px) {
+  #checkReportPlayers[data-compare=true] { grid-template-columns: minmax(0,1fr); }
+  #checkReportPlayers video { height: clamp(125px, 22dvh, 200px); }
+  #checkReportDialog .modal-header, #checkReportDialog .modal-footer { padding: 10px 12px; gap: 7px; }
+  #checkReportDialog .modal-footer .btn { padding: 9px; }
+  #checkReportDialog .modal-footer .muted { font-size: 12px; flex: 1; }
+}

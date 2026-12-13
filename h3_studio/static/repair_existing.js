@@ -41,7 +41,7 @@ globalThis.studioRepairExisting = (() => {
       box.setAttribute("aria-label", "检查第 " + (index + 1) + " 段");
       const tag = document.createElement("b");
       tag.textContent = (single ? job.extend ? "新增镜头" : "完整镜头" : "第 " + (index + 1) + " 段") +
-        " · " + Number(part.seconds.toFixed(2)) + " 秒";
+        (Number.isFinite(part.seconds) ? " · " + Math.round(part.seconds * 100) / 100 + " 秒" : "");
       const description = document.createElement("span");
       description.textContent = part.action_note || part.prompt || "查看原镜头";
       description.title = part.prompt || "";

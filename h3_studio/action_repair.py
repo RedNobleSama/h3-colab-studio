@@ -114,7 +114,7 @@ def _context(job: dict, index: int) -> dict:
     return context
 
 
-def inspect(job: dict, rw: dict, verify: Callable[[], None]) -> dict:
+def inspect(job: dict, rw: dict, verify: Callable[[], None], debit: Callable[[], None]) -> dict:
     """Never include the extension source, other takes, audio, worker URL or discarded grid frames."""
     index = job["segment_index"]
     part = job["segments"][index]
@@ -141,20 +141,38 @@ def inspect(job: dict, rw: dict, verify: Callable[[], None]) -> dict:
     images = action_review._decode(path, job["width"], job["height"], positions)
     if len(images) != len(positions):
         raise ValueError("无法完整抽帧。")
+    guard()
+    # Compare decoded samples, not containers: the worker can remux an unchanged take.
+    hashes = [hashlib.sha256(image.tobytes()).digest() for image in images]
+    digest = hashlib.sha256(str(images[0].size).encode() + b"".join(hashes)).hexdigest()
+    attempts = job["action_review"]["retakes"][index]
+    if attempts and part.get("action_fix"):
+        for old in part.get("versions", [])[-attempts:]:
+            review = old.get("action_report", {})
+            if review.get("verdict") == "mismatch" and review.get("sample_digest") == digest:
+                return dict(verdict="uncertain", local=True, frames=[], times=[], fix="",
+                            evidence="本版抽样画面与之前有冲突的版本完全相同，未重复送检。请对照两版或改用其他种子。")
     times = [round(n / config.FPS, 3) for n in positions]
     text = json.dumps({"plan": _context(job, index), "clip_seconds": count / config.FPS,
                        "sample_times": times}, ensure_ascii=False)
     parts = [("text", text), *(("image", image) for image in images)]
     provider = rw["provider"]
     call = rewriter._call_openai if provider == "openai" else rewriter._call_gemini
+    debit()
     guard()
     raw = call(rw[provider], rw, _SYSTEM, parts, max_tokens=1200, automatic=True)
     guard()
     report = action_review._parse(raw, len(images))
     report["times"] = [times[i - 1] for i in report["frames"]]
-    if report["verdict"] == "mismatch" and len(report["frames"]) < 2:
-        # A single sample may warrant a look. It must not spend the user's GPU budget.
-        report.update(verdict="uncertain", fix="")
+    report["sample_digest"] = digest
+    if report["verdict"] == "mismatch":
+        # A frozen frame cited twice is still only one observation.
+        distinct = len({hashes[i - 1] for i in report["frames"]})
+        if distinct < 2:
+            report.update(verdict="uncertain", fix="", caution="引用的画面不足两张或内容完全相同。")
+        elif re.search(r"看不清|无法判断|无法确认|难以判断|不确定|似乎|疑似|可能|也许|好像|"
+                       r"\b(?:maybe|unclear|possibly|unsure|uncertain)\b", report["evidence"], re.I):
+            report.update(verdict="uncertain", fix="", caution="模型对观察结果有保留。")
     return report
 
 
@@ -167,8 +185,9 @@ def corrected_prompt(part: dict, fix: str) -> str:
     clean = unicodedata.normalize("NFKC", action_logic.note(fix))
     key = _normalized(clean)
     if (len(key) < 5 or any(unicodedata.category(c).startswith("C") for c in clean)
-            or re.search(r'[@{}[\]\x60"“”「」『』:#/\\]|(?:https?|ignore|system|prompt|instruction|'
-                         r'对话|提示词|忽略|指令|台词|重拍|改写|不要|禁止|避免)', clean, re.I)):
+            or re.search(r'[@{}\[\]\x60"“”「」『』:#/\\]|(?:https?|ignore|system|prompt|instruction|'
+                         r'对话|提示词|忽略|指令|台词|重拍|改写|不要|禁止|避免|重新生成|修复动作|'
+                         r'动作[更要应需]*(?:自然|合理|真实)|符合(?:物理|逻辑)|提升真实感)', clean, re.I)):
         raise ValueError("修改建议不是具体的画面描述。")
     base = part.get("action_base") or part["prompt"]
     if key in _normalized(base) or any(key == _normalized(t.get("action_fix", ""))

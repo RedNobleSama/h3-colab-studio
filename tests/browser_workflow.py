@@ -75,12 +75,22 @@ class BrowserWorkflow(unittest.TestCase):
         expect(page.locator("#workerLabel")).to_have_text("Colab 已连接")
         return page
 
-    def clip(self, duration):
+    def clip(self, duration, *, mirror=False):
         path = config.DATA_DIR / "synthetic.mp4"
         subprocess.run(["ffmpeg", "-y", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
-                        f"testsrc2=s=240x240:r=24:d={duration}", "-c:v", "libx264", "-threads", "1",
+                        f"testsrc2=s=240x240:r=24:d={duration}" + (",hflip" if mirror else ""),
+                        "-c:v", "libx264", "-threads", "1",
                         "-preset", "ultrafast", str(path)], check=True, timeout=15)
         self.worker.video = path.read_bytes()
+
+    def reports(self, duration, *reports):
+        sequence = iter(reports)
+        def answer(*args,**kwargs):
+            report = next(sequence)
+            if report["verdict"] == "mismatch":
+                self.clip(duration,mirror=True)
+            return json.dumps(report)
+        return answer
 
     def test_action_logic_mobile_offline_preflight_ai_and_trial(self):
         config.save_config({"rewriter": {"gemini": {"api_key": "offline-only"}}})
@@ -285,7 +295,7 @@ class BrowserWorkflow(unittest.TestCase):
         good = dict(verdict="no_conflict", frames=[1,10], evidence="动作和物体一致。", fix="")
         issue = dict(verdict="mismatch", frames=[4,7], evidence="书落在地板上。",
                      fix="接收者双手托稳书本后，交出者才收回空手。")
-        with patch.object(rewriter, "_call_gemini", side_effect=[json.dumps(r) for r in (good, issue, good, good)]) as ai:
+        with patch.object(rewriter, "_call_gemini", side_effect=self.reports(10.25,good,issue,good,good)) as ai:
             get("#btnGenerate").click()
             expect(get("#planBudget")).to_contain_text("最多新增 3 次 GPU")
             expect(get("#planPreviewHint")).to_contain_text("自动检查")
@@ -299,6 +309,21 @@ class BrowserWorkflow(unittest.TestCase):
             for call in ai.call_args_list:
                 self.assertEqual([k for k,v in call.args[3]], ["text"] + ["image"] * 10)
                 self.assertTrue(call.kwargs["automatic"])
+            get(".check-report-link").click()
+            expect(get("#checkReportPlayers video")).to_have_count(2)
+            expect(get("#checkReportPlayers")).to_contain_text(issue["evidence"])
+            expect(get("#checkReportPlayers")).to_contain_text(issue["fix"])
+            get("#checkReportPlayers .check-times button").first.click()
+            page.wait_for_function("""() => [...document.querySelectorAll('#checkReportPlayers video')]
+                .every(v => Math.abs(v.currentTime - 3.33) < 0.06 && v.paused && !v.controls)""")
+            get("#checkReportPlayers .check-heading button").first.click()
+            expect(get("#checkReportPlayers video[controls]")).to_have_count(2)
+            get("#checkReportShots button").first.click()
+            expect(get("#checkReportPlayers video")).to_have_count(1)
+            expect(get("#checkReportPlayers")).not_to_contain_text(issue["evidence"])
+            get("#checkReportClose").click()
+            expect(get("#checkReportPlayers video")).to_have_count(0)
+            self.assertEqual(ai.call_count,4)
         prompts = [row["prompt"][fixture.workflows.N_COND]["inputs"]["prompt"] for row in self.worker.prompts.values()]
         self.assertEqual([issue["fix"] in p for p in prompts], [False,False,True,False])
         done = jobs.list_jobs()[0]
@@ -353,7 +378,8 @@ class BrowserWorkflow(unittest.TestCase):
         get("#autoActionMode").select_option("1")
         expect(get("#autoActionHint")).to_contain_text("未分段")
         issue = dict(verdict="mismatch", evidence="球留在地板上。", fix="双手向前托稳来球，顺势收回胸前。", frames=[7,10])
-        with patch.object(rewriter, "_call_gemini", return_value=json.dumps(issue)) as ai:
+        before = self.worker.video
+        with patch.object(rewriter, "_call_gemini", side_effect=self.reports(4.25,issue,issue)) as ai:
             get("#btnGenerate").click()
             expect(get("#planBudget")).to_contain_text("最多新增 1 次 GPU")
             get("#planSubmit").click()
@@ -368,7 +394,7 @@ class BrowserWorkflow(unittest.TestCase):
         self.assertEqual(len(self.worker.prompts), 2)
         done = jobs.list_jobs()[0]
         self.assertNotIn(issue["fix"], done["final_prompt"])
-        self.assertEqual((config.OUTPUTS_DIR / done["local_file"]).read_bytes(), self.worker.video)
+        self.assertEqual((config.OUTPUTS_DIR / done["local_file"]).read_bytes(), before)
         page.get_by_role("button", name="复核动作", exact=True).click()
         expect(get("#interactionFrames img")).to_have_count(6)
         get("#interactionClose").click()
@@ -387,6 +413,35 @@ class BrowserWorkflow(unittest.TestCase):
             expect(page.get_by_role("button", name="比较版本与重拍")).to_have_count(3)
             self.assertEqual(ai.call_count, 2)
         self.assertEqual(len(self.worker.prompts), 4)
+        self.assertFalse(self.errors + self.outside)
+
+    def test_repeat_pixels_report_does_not_resend_and_links_back_to_review(self):
+        config.save_config({"rewriter":{"gemini":{"api_key":"offline-only"}}})
+        self.clip(4.25)
+        page = self.open(360)
+        get = page.locator
+        get('[data-mode="text"]').click()
+        get("#secondsNumberInput").fill("4")
+        get("#promptInput").fill("把书放入书包")
+        get("#actionOptions summary").click()
+        get("#autoActionMode").select_option("2")
+        issue = dict(verdict="mismatch", evidence="书掉在地面上。", fix="双手握住书脊，移到书包开口上方后放入。", frames=[5,8])
+        with patch.object(rewriter,"_call_gemini",return_value=json.dumps(issue)) as ai:
+            get("#btnGenerate").click()
+            get("#planSubmit").click()
+            expect(get(".job-card").first).to_contain_text("未重复送检")
+            expect(get(".check-report-link")).to_contain_text("AI 动作检查 1 次")
+            get(".check-report-link").click()
+            expect(get("#checkReportPlayers")).to_contain_text("抽样未变化")
+            get("#checkReportReview").click()
+            expect(get('[data-review="observation"]')).to_contain_text("本机画面对比")
+            get('[data-review="version"]').select_option("1")
+            get('[data-review="observation"] .check-times button').first.click()
+            page.wait_for_function("""document.querySelector('[data-review="video"]').currentTime > 1""")
+            get('[data-review="approve"]').click()
+            expect(page.get_by_role("button",name="比较版本与重拍")).to_be_visible()
+            ai.assert_called_once()
+        self.assertEqual(len(self.worker.prompts),2)
         self.assertFalse(self.errors + self.outside)
 
     def saved_action_films(self):
@@ -430,7 +485,7 @@ class BrowserWorkflow(unittest.TestCase):
         self.assertFalse(get("#repairDialog").evaluate("el => el.scrollWidth > el.clientWidth + 2"))
         issue = dict(verdict="mismatch", evidence="包裹掉在地上。", fix="接过盒子的人先用双手托稳盒底。", frames=[5,8])
         good = dict(verdict="no_conflict", evidence="物品留在手里。", fix="", frames=[6,10])
-        with patch.object(rewriter, "_call_gemini", side_effect=[json.dumps(r) for r in (issue,good)]) as ai:
+        with patch.object(rewriter, "_call_gemini", side_effect=self.reports(10.25,issue,good)) as ai:
             with page.expect_request("**/long/action-repair") as submitted:
                 get("#repairStart").click()
             payload = submitted.value.post_data_json
@@ -441,6 +496,12 @@ class BrowserWorkflow(unittest.TestCase):
             expect(get("#repairDialog")).not_to_be_visible()
             expect(page.get_by_role("button", name="衔接总览")).to_have_count(2, timeout=40000)
             expect(get(".job-card").first).to_contain_text("AI 动作检查 2 次 · 自动重拍 1 次")
+            get(".check-report-link").click()
+            expect(get("#checkReportShots button").first).to_contain_text("本次未选")
+            expect(get("#checkReportFocus")).to_contain_text("核对盒子被接稳")
+            expect(get("#checkReportPlayers")).to_contain_text(issue["fix"])
+            self.assertFalse(get("#checkReportDialog").evaluate("el => el.scrollWidth > el.clientWidth + 2"))
+            get("#checkReportDone").click()
             self.assertEqual(ai.call_count,2)
             for call in ai.call_args_list:
                 plan = json.loads(call.args[3][0][1])["plan"]

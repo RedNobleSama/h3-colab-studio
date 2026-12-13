@@ -1311,7 +1311,7 @@ def _check_actions(job: dict) -> dict | None:
     except action_repair.ReviewChanged as exc:
         _pause_actions(job, str(exc))
         return None
-    started = _transition(job, action_check_started=True, action_review=policy)
+    started = _transition(job, action_check_started=True)
     if not started:
         return None
 
@@ -1321,8 +1321,16 @@ def _check_actions(job: dict) -> dict | None:
         if _get_job(started["id"]) != started or current[provider] != rw[provider]:
             raise action_repair.ReviewChanged("任务或看图设置已改变。")
 
+    def debit() -> None:
+        # Local decoding and exact duplicate detection do not consume a model request.
+        nonlocal started
+        reserved = _transition(started, action_review=policy)
+        if not reserved:
+            raise action_repair.ReviewChanged("任务已改变，未发送画面。")
+        started = reserved
+
     try:
-        report = action_repair.inspect(started, rw, verify)
+        report = action_repair.inspect(started, rw, verify, debit)
     except Exception as exc:
         # Do not record endpoint errors, raw responses or untrusted exception text.
         message = str(exc) if str(exc) in SAFE_ERRORS or isinstance(exc, action_repair.ReviewChanged) else (
@@ -1337,7 +1345,7 @@ def _check_actions(job: dict) -> dict | None:
         return _transition(started, action_check_started=None, **_after_clip(started, parts))
     reason = action_repair.pause_message(policy, idx, report)
     if reason:
-        _pause_actions(started, reason + " " + report["evidence"], parts)
+        _pause_actions(started, reason + " " + report.get("caution", "") + report["evidence"], parts)
         return None
     try:
         prompt = action_repair.corrected_prompt(part, report["fix"])

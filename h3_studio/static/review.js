@@ -403,8 +403,13 @@
       warning.classList?.toggle("muted", !!take.continuity?.available && !take.continuity.warning);
       warning.hidden = !warning.textContent;
       const observation = field("observation");
-      observation.textContent = globalThis.studioAutoActions?.details(take) || "";
+      observation.textContent = globalThis.studioAutoActions?.details(take, !globalThis.studioActionReport) || "";
       observation.hidden = !observation.textContent;
+      if (take.action_report?.times?.length) {
+        globalThis.studioActionReport?.times(observation, take.action_report, [video], () => {
+          if (video.hidden) showCuts(job,take.file);
+        });
+      }
       const edit = edits.get(take.file);
       prompt.value = edit?.prompt ?? take.prompt;
       interaction.value = edit?.action ?? take.action_note ?? "";

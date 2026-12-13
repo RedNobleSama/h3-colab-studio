@@ -9,7 +9,7 @@ from PIL import Image
 
 from h3_studio import action_review, config, continuity, history, jobs, media, sequence, workflows
 from tests import test_auto_director as fixture
-from tests.test_action_repair import APPROVED, BAD, OK, UNSURE, reply
+from tests.test_action_repair import APPROVED, BAD, OK, UNSURE, reply, samples
 from tests.test_job_lifecycle import URL, OTHER
 
 
@@ -20,7 +20,7 @@ class TestExistingActionRepair(unittest.TestCase):
         case.setUp()
         self.case = case
         self.remote, self.model, self.poll, self.decide = case.remote, case.llm, case.poll, case.decide
-        self.decode = case.mock(action_review, "_decode", return_value=[Image.new("RGB", (16,16))] * 10)
+        self.decode = case.mock(action_review, "_decode", side_effect=samples)
         self.follow = case.mock(continuity, "inspect_following", return_value=fixture.CLEAN)
         self.model.return_value = reply(OK)
         media.validate_video_output.return_value = 243

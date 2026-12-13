@@ -69,13 +69,14 @@ globalThis.studioAutoActions = (() => {
     return "AI 动作检查 " + sum(plan.checks) + " 次" + (corrections ? " · 自动重拍 " + corrections + " 次" : "") +
       (plan.disabled ? " · 已停用" : "");
   }
-  function details(take) {
+  function details(take, showTimes = true) {
     const report = take.action_report;
     const label = {mismatch:"动作冲突", uncertain:"证据不足", no_conflict:"未见明显冲突"};
     const moments = report?.times?.map(t => t.toFixed(2) + " 秒").join("、");
     return [take.action_fix && "本版自动补充 · " + take.action_fix,
-      report && "AI 抽帧检查 · " + label[report.verdict] + "　" + report.evidence,
-      moments && "参考时间 · " + moments, report?.fix && "建议 · " + report.fix].filter(Boolean).join("\n");
+      report && (report.local ? "本机画面对比" : "AI 抽帧检查") + " · " + label[report.verdict] + "　" + report.evidence,
+      report?.caution,
+      showTimes && moments && "参考时间 · " + moments, report?.fix && "建议 · " + report.fix].filter(Boolean).join("\n");
   }
   function init() {
     $("autoActionMode").onchange = () => { refresh(); studioUI.refresh(); };

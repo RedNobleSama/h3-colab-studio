@@ -1730,7 +1730,7 @@ function renderJobs() {
       job.long_take ? '<span class="badge">连续长镜头</span>' : "",
       job.review_on_unchecked ? '<span class="badge">异常或检测未完成时暂停</span>' : job.review_on_warning ? '<span class="badge">异常时暂停</span>' : "",
       job.auto_direct && job.status !== "directing" && job.review_reason !== "director_error" ? '<span class="badge">AI 导演</span>' : "",
-      job.action_review ? `<span class="badge">${escapeHtml(globalThis.studioAutoActions?.summary(job.action_review) || "")}</span>` : "",
+      job.action_review ? `<span class="badge" data-check-summary>${escapeHtml(globalThis.studioAutoActions?.summary(job.action_review) || "")}</span>` : "",
       job.extend ? `<span class="badge ok">🧵 延伸</span>` : "",
     ].filter(Boolean).join("");
 
@@ -1779,6 +1779,7 @@ function renderJobs() {
     `;
 
     const actions = card.querySelector(".job-actions");
+    if (job.action_review) globalThis.studioActionReport?.bind(job, card);
     if (job.trial_for && job.status === "done") {
       const back = document.createElement("button");
       back.className = "btn btn-sm btn-secondary";
