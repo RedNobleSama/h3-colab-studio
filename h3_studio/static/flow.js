@@ -105,9 +105,11 @@ globalThis.studioFlow = (() => {
   function materials(payload, report) {
     const take = report?.takes?.[0];
     if (take) {
-      const lines = take.references.map(ref => [ref.label, ref.role, ref.name].filter(Boolean).join(" · "));
+      const used = take.shot_references && new Set(take.shot_references.flat());
+      const lines = take.references.filter(ref => !used || used.has(ref.label))
+        .map(ref => [ref.label, ref.role, ref.name].filter(Boolean).join(" · "));
       if (take.extension) lines.push("接续原片 · " + take.extension);
-      if (take.tail_label) lines.push(take.tail_label + " · 自动接入上一段末帧");
+      if (take.tail_label && !take.shot_usage) lines.push(take.tail_label + " · 自动接入上一段末帧");
       if (take.shot_references) lines.push(payload.segmented
         ? "这里显示全片编号。各段只上传出场者的绑定素材，按段重新编号。上一段的衔接画面仍会保留。"
         : "下方列出本镜实际使用的素材原编号。未出场人物的主图、附图和绑定声音不会上传。");
@@ -193,8 +195,12 @@ globalThis.studioFlow = (() => {
           if (reading.long) line.className = "caution";
           row.append(line);
         }
-        const labels = report?.takes?.[0]?.shot_references?.[i];
-        if (labels) row.append(el("small", "原素材编号 · " + (labels.join("  ") || "无独立参考")));
+        const take = report?.takes?.[0], labels = take?.shot_references?.[i];
+        if (labels) {
+          const tail = take.shot_usage?.[i]?.tail_label;
+          row.append(el("small", "原素材编号 · " + (labels.join("  ") || "无独立参考") +
+            (tail ? "　衔接帧 · 本段 " + tail : "")));
+        }
       }
       row.append(document.createTextNode(prompt || "尚未填写"));
       if (payload.shot_actions?.[i]) row.append(el("div", "本段要求 · " + payload.shot_actions[i]));

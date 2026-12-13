@@ -98,6 +98,75 @@ class TestReferenceCheck(StudioTestCase):
         tray = [self.add(str(i), "video", seconds) for i, seconds in enumerate([5.041667, 5.041667, 4.916666])]
         self.assertFalse(self.take(tray=tray)["warnings"])
 
+    def test_solo_shots_never_sum_disjoint_voices_or_warn_about_unused_files(self):
+        for actor, seconds in (("a", 10), ("b", 10), ("c", None)):
+            voice = self.add(actor + "_voice", "audio", seconds)
+            self.add(actor, character_profile=dict(name=actor, voice_id=voice))
+        a, b, c = (dict(subject=i) for i in (1, 2, 3))
+        req = dict(character_id="a", co_star_ids=["b", "c"], segmented=True, seconds=30,
+                   segment_prompts=["问好", "回应", "窗外"])
+        result = self.take(**req, shot_cast=[[a], [b], []])
+        self.assertEqual(result["durations"], {"audio": 10})
+        self.assertEqual(result["peak_files"], 3)
+        self.assertFalse(result["warnings"])
+        self.assertEqual(result["shot_references"][1], ["<Picture 2>", "<Audio 2>"])
+        first, second, cut = result["shot_usage"]
+        self.assertEqual(second["render_labels"], ["<Picture 1>", "<Audio 1>"])
+        self.assertEqual([s["peak_files"] for s in (first, second, cut)], [2, 3, 1])
+        self.assertEqual([s["tail_label"] for s in (first, second, cut)], [None, "<Picture 2>", "<Picture 1>"])
+        self.assertEqual(cut["subjects"], [])
+        self.assertEqual(cut["durations"], {})
+        both = self.take(**req, shot_cast=[[a, b], [b], [a, b]])
+        self.assertEqual(both["durations"], {"audio": 20})
+        self.assertEqual(both["peak_files"], 5)
+        self.assertEqual(len(both["warnings"]), 1)
+        self.assertRegex(both["warnings"][0], "第 1、3 段.*20 秒.*5 秒")
+        uncertain = self.take(**req, shot_cast=[[a], [c], []])
+        self.assertIsNone(uncertain["durations"]["audio"])
+        self.assertRegex(uncertain["warnings"][0], "第 2 段.*未知")
+
+    def test_ninth_picture_allowed_only_without_a_tail_and_only_for_that_shot(self):
+        for actor in ("a", "b", "c"):
+            self.add(actor, character_profile=dict(name=actor))
+        tray = [self.add("s" + str(n)) for n in range(6)]
+        a = dict(subject=1)
+        req = dict(character_id="a", co_star_ids=["b", "c"], tray=tray, seconds=20,
+                   segmented=True, segment_prompts=["三人见面", "独自走开"])
+        result = self.take(**req, shot_cast=[None, [a]])
+        first, second = result["shot_usage"]
+        self.assertIsNone(first["subjects"])
+        self.assertEqual(first["peak_files"], 9)
+        self.assertEqual(second["tail_label"], "<Picture 8>")
+        self.assertEqual(second["peak_files"], 8)
+        with self.assertRaisesRegex(ValueError, "第 2 段.*预留"):
+            self.take(**req, shot_cast=[[a], None])
+        tray.append({"id": self.add("original", "video", 80), "extend": True})
+        with self.assertRaisesRegex(ValueError, "第 1 段.*预留"):
+            self.take(**req, shot_cast=[None, [a]])
+        with patch.object(jobs, "extract_last_frame") as extract:
+            result = self.take(**req, shot_cast=[[a], []])
+            self.assertEqual(result["shot_usage"][0]["tail_label"], "<Picture 8>")
+            self.assertEqual(result["shot_usage"][1]["tail_label"], "<Picture 7>")
+            extract.assert_not_called()
+
+    def test_per_shot_mixed_budget_counts_only_active_bindings_and_one_still(self):
+        for actor in ("a", "b", "c"):
+            voice = self.add(actor + "_voice", "audio", 4)
+            face = self.add(actor + "_face")
+            self.add(actor, character_profile=dict(name=actor, views={"left": face}, voice_id=voice))
+        tray = [self.add("v" + str(n), "video", 4) for n in range(3)]
+        req = dict(character_id="a", co_star_ids=["b", "c"], tray=tray, seconds=20,
+                   segmented=True, segment_prompts=["见面", "打招呼"])
+        result = self.take(**req, shot_cast=[None, [dict(subject=1)]])
+        self.assertEqual(result["peak_files"], 12)
+        self.assertEqual(result["durations"], {"audio": 12, "video": 12})
+        self.assertFalse(result["warnings"])
+        self.assertEqual(result["shot_usage"][1]["render_labels"],
+                         ["<Picture 1>", "<Picture 2>", "<Video 1>", "<Video 2>", "<Video 3>", "<Audio 1>"])
+        result = self.take(**req, shot_cast=[[], None])
+        self.assertEqual(result["peak_files"], 13)
+        self.assertRegex(result["warnings"][0], "第 2 段.*13 份")
+
     def test_stale_and_missing_references_are_actionable(self):
         lead = self.add("hero", character_profile=dict(name="主角", description="浅色风衣"))
         with self.assertRaisesRegex(ValueError, "人物外观"):

@@ -1325,6 +1325,67 @@ class BrowserWorkflow(unittest.TestCase):
             self.assertEqual(text.count(line), 1)
         self.assertFalse(self.errors + self.outside)
 
+    def test_offline_per_shot_manifest_and_absent_actor_guard_on_mobile(self):
+        ids = self.add_cast()
+        page = self.open(360)
+        get = page.locator
+        get("#openCast").click()
+        for aid in ids[:3]:
+            get(f'#castingGallery [data-id="{aid}"]').click()
+        get("#applyCast").click()
+        get("#exampleStory").click()
+        page.evaluate('document.querySelector("#colabUrlInput").value=""')
+        with page.expect_request("**/api/references/check") as local:
+            get("#checkRefs").click()
+        body = local.value.post_data_json
+        self.assertEqual([t["subject"] for t in body["shot_cast"][0]], [1, 2, 1, 3])
+        self.assertEqual(len(body["segment_prompts"]), 3)
+        self.assertNotIn("colab_url", body)
+        expect(get("#refsList")).to_contain_text("单段最多 3 / 12 份")
+        shots = get("#refsList .ref-shot")
+        expect(shots).to_have_count(3)
+        expect(shots.first).to_contain_text("人物 1、2、3")
+        expect(shots.nth(1)).to_contain_text("全片 <Picture 2> → 本段 <Picture 1>")
+        expect(shots.nth(1)).to_contain_text("上一段末帧 → 本段 <Picture 2>")
+        expect(shots.nth(1)).not_to_contain_text("阿橙")
+        expect(shots.last).to_contain_text("空镜 · 1 份")
+        expect(shots.last).to_contain_text("上一段末帧 → 本段 <Picture 1>")
+        expect(shots.last.locator(".ref-row")).to_have_count(0)
+        self.assertFalse(get("#refsDialog").evaluate("d=>d.scrollWidth>d.clientWidth+1"))
+        get("#refsBack").click()
+        get("#storyboardList .shot-draft").last.locator("textarea").first.fill("人物 2 放下花束")
+        get("#checkRefs").click()
+        expect(get("#toasts")).to_contain_text("第 3 段仍点名未出场的人物 2")
+        expect(get("#refsDialog")).not_to_be_visible()
+        self.assertFalse(self.worker.prompts or self.errors or self.outside)
+
+    def test_single_cast_manifest_hides_unused_people_and_identifies_shot_slots(self):
+        ids = self.add_cast()
+        page = self.open()
+        get = page.locator
+        get("#openCast").click()
+        for aid in ids[:2]:
+            get(f'#castingGallery [data-id="{aid}"]').click()
+        get("#applyCast").click()
+        get("#promptInput").fill("@图片2 回头。")
+        get("#singleCasting summary").click()
+        get("#singlePerformance select").select_option("select")
+        get("#singlePerformance input[type=checkbox]").first.uncheck()
+        get("#checkRefs").click()
+        cards = get("#refsList .ref-shot")
+        expect(cards.first).to_contain_text("人物 2 · 1 份")
+        expect(cards.first).to_contain_text("全片 <Picture 2> → 本段 <Picture 1>")
+        expect(cards.first).not_to_contain_text("阿青")
+        expect(cards.last).to_contain_text("不参与本次拍摄 · 1 份")
+        cards.last.locator("summary").click()
+        expect(cards.last).to_contain_text("阿青")
+        get("#refsBack").click()
+        get("#btnGenerate").click()
+        expect(get("#planMaterials")).to_contain_text("阿蓝")
+        expect(get("#planMaterials")).not_to_contain_text("阿青")
+        get("#planBack").click()
+        self.assertFalse(self.worker.prompts or self.errors or self.outside)
+
     def test_edit_dialogue_returns_reorder_or_remove_all_turns_on_mobile(self):
         ids = self.add_cast()
         page = self.open(360)

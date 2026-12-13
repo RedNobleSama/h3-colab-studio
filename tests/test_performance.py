@@ -237,3 +237,85 @@ class TestPerformance(unittest.TestCase):
             performance.plan([rows + [dict(subject=1, dialogue="结束")]], 1, 1)
         with self.assertRaisesRegex(ValueError, "空白"):
             performance.plan([[dict(subject=1), dict(subject=1, action="挥手"), dict(subject=1)]], 1, 1)
+
+    def test_silence_in_later_cut_does_not_mute_the_conversation_or_other_performer(self):
+        a = dict(subject=1, dialogue="早上好！")
+        b = dict(subject=2, dialogue="早。")
+        shots = [[a, dict(subject=2)], [b, dict(subject=1)], []]
+        story = ("@图片1 说「早上好！」 @图片2 只点头，保持沉默。\n"
+                 "@图片2 回答「早。」 @图片1 微笑，不说话。\n空镜，无对白。")
+        req = dict(self.req, kind="casting", prompt=story, consent=True, expected_provider="gemini",
+                   segment_prompts=["见面", "回应", "窗外"], shot_cast=[None] * 3)
+        with patch.object(rewriter, "_call_gemini", return_value=json.dumps(dict(shot_cast=shots))):
+            self.assertEqual(drafts.generate(req)["shot_cast"], shots)
+            for changed, reason in (("全片无对白。\n" + story, "故事要求无对白"),
+                                    ("只拍空镜，无对白。", "故事要求无对白"),
+                                    (story.replace("只点头，保持沉默", "全程沉默"), "人物 2"),
+                                    (story.replace("@图片1 微笑，不说话", "本段没有人说话"), "第 2 段"),
+                                    (story.replace("@图片1 微笑，不说话", "@图片2 不说话"), "第 2 段人物 2")):
+                with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, reason):
+                    drafts.generate(dict(req, prompt=changed))
+            with self.assertRaisesRegex(ValueError, "第 1 段"):
+                drafts.generate(dict(req, segment_prompts=["无人说话", "回应", "窗外"]))
+            # A free-form synopsis has no reliable line-to-shot mapping.
+            self.assertEqual(drafts.generate(dict(req, prompt=story.replace("\n", " ")))["shot_cast"], shots)
+
+    def test_explicit_actor_shorthand_checks_actions_without_interpreting_spoken_words(self):
+        job = self.create()
+        for absent in ("人物 1", "人物1", "(S1)", "(s1)"):
+            with self.subTest(absent=absent), self.assertRaisesRegex(ValueError, "第 1 段.*未出场"):
+                sequence.validate_part_prompt(job, 0, absent + " 递来信封", self.assets)
+            with self.assertRaisesRegex(ValueError, "第 1 段.*未出场"):
+                performance.plan([[dict(subject=2, action="把信递给" + absent)]], 1, 3)
+            with self.assertRaisesRegex(ValueError, "第 3 段.*未出场"):
+                reference_check._take(dict(self.req, segment_prompts=["挥手", "取信", absent + " 拆信"]), self.assets)
+        prompt = "人物 2 说「人物 1 呢？」 (S4) is an envelope."
+        shot = [dict(subject=2, dialogue="人物 1 呢？")]
+        performance.validate_shot(prompt, shot, job["cast_slots"], 0)
+        self.assertEqual(performance.project(prompt, shot, job["cast_slots"], 0), prompt)
+        # Persistent notes describe the entire story, even if one actor has left the scene.
+        job["continuity_notes"] = "人物 1 穿白色外套，人物 2 系红围巾。"
+        self.assertIn(job["continuity_notes"], self.render(job, 2)[1])
+
+    def test_large_cast_library_fits_solo_shots_and_blocks_an_overfull_shot_before_upload(self):
+        jobs.set_character_profile("third", "第三位", "短发", views={"left":"extra", "right":"more", "full":"other"},
+                                   voice_id="music")
+        self.assets = {r["id"]: dict(r, name=r["id"]) for r in jobs.list_assets()}
+        req = dict(self.req, prompt="相遇与告别", tray=["scene", "extra_audio"], segment_prompts=[
+            "<Picture 1> 与 <Picture 2> 见面", "<Picture 3> 走到 <Picture 4> 前", "空镜"],
+            shot_cast=[[dict(subject=1), dict(subject=2)], [dict(subject=3)], []])
+        data = jobs.resolve_video_inputs(req, include_tail=False)
+        self.assertEqual([len(data[1][k]) for k in ("image", "audio")], [10, 4])
+        report = reference_check._take(req, self.assets)
+        job = sequence.create_job(req, config.load_config(), "https://worker.invalid", *data, 30, (848, 480))
+        for index, usage in enumerate(report["shot_usage"]):
+            graph, prompt = self.render(job, index)
+            self.assertEqual(sum(k.startswith(("ri", "ra")) for k in graph), usage["peak_files"])
+            if index:
+                self.assertIn(usage["tail_label"] + " is the last frame", prompt)
+            self.assertEqual("music.wav" in str(graph), index == 1)
+            self.assertIn("extra_audio.wav", str(graph))
+        for tray, n, reason in ((req["tray"], 2, "参考图"), (["extra_audio"], 1, "音频")):
+            shots = list(req["shot_cast"])
+            shots[n - 1] = None
+            wrong = dict(req, tray=tray, segment_prompts=["见面", "讨论", "空镜"],
+                         shot_cast=shots, colab_url="https://worker.invalid")
+            with self.assertRaisesRegex(ValueError, f"第 {n} 段.*" + reason):
+                reference_check._take(wrong, self.assets)
+            with patch.object(jobs, "COMFY") as worker, self.assertRaisesRegex(ValueError, f"第 {n} 段.*" + reason):
+                jobs.submit_video_job(wrong)
+            self.assertFalse(worker.mock_calls)
+            self.assertFalse(jobs.list_jobs())
+
+    def test_worker_does_not_require_audio_nodes_for_actors_who_never_appear(self):
+        req = dict(prompt="单人", tray=[], shot_cast=[[dict(subject=3)], [], []],
+                   segment_prompts=["站在窗前", "桌上花束", "窗外"])
+        job = self.create(**req)
+        with patch.object(jobs.COMFY, "ensure_video_support") as support:
+            jobs._check_series_worker(job, True)
+            self.assertFalse(support.call_args.kwargs["audio"])
+            job["shot_cast"][2] = [dict(subject=2)]
+            jobs._check_series_worker(job, True)
+            self.assertTrue(support.call_args.kwargs["audio"])
+            jobs._check_series_worker(dict(job, retake_only=True), True)
+            self.assertFalse(support.call_args.kwargs["audio"])

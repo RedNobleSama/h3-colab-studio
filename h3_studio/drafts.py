@@ -160,7 +160,7 @@ def _cast_context(req: dict) -> tuple[dict, dict]:
     schedule = storyboard.plan_frames(seconds) if req.get("segmented") else [round(seconds * config.FPS)]
     count = len(schedule)
     prompts = req.get("segment_prompts")
-    story, chosen, _, source = jobs.resolve_video_inputs(req, include_tail=False)
+    story, chosen, _, source = jobs.resolve_video_inputs(req, include_tail=False, planning_cast=True)
     if prompts is None and not req.get("segmented"):
         prompts = [req.get("final_prompt") or story]
     if not isinstance(prompts, list) or len(prompts) != count or not all(_text(s) for s in prompts):
@@ -181,8 +181,7 @@ def _cast_context(req: dict) -> tuple[dict, dict]:
     counts = {label: len(chosen[k]) for k, label in rewriter.LABEL.items()}
     for i, text in enumerate(prompts):
         storyboard.validate_references(text, i + 1, counts, continuing=bool(i or source))
-        performance.project(text, existing[i], owners, i)
-        performance.check_speech(text, existing[i], i)
+        performance.validate_shot(text, existing[i], owners, i)
     payload = dict(story=_text(story), cast=actors, shots=prompts, existing=existing,
                    seconds=[f / config.FPS for f in schedule], **storyboard.continuity_options(req))
     return payload, owners
@@ -193,7 +192,7 @@ def extract_dialogue(req: dict) -> dict:
     data, owners = _cast_context(req)
     result = performance.extract(data["shots"], data["existing"], len(data["cast"]))
     for i, shot in enumerate(result["shot_cast"]):
-        performance.project(data["shots"][i], shot, owners, i)
+        performance.validate_shot(data["shots"][i], shot, owners, i)
     return result
 
 

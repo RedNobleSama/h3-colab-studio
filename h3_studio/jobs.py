@@ -333,7 +333,8 @@ def asset_with_path(item: dict[str, Any], extra: dict[str, Any] | None = None) -
 
 
 def resolve_video_inputs(req: dict[str, Any], *, include_tail: bool = True,
-                         index: dict[str, dict] | None = None) -> tuple[str, dict[str, list[dict[str, Any]]], str, dict[str, Any] | None]:
+                         index: dict[str, dict] | None = None,
+                         planning_cast: bool = False) -> tuple[str, dict[str, list[dict[str, Any]]], str, dict[str, Any] | None]:
     mode = req.get("mode", "ref")
     prompt = str(req.get("prompt") or "")
     if index is None:
@@ -375,13 +376,16 @@ def resolve_video_inputs(req: dict[str, Any], *, include_tail: bool = True,
                 item["tray_slot"] = number
         tagged, chosen = replace_mentions(prompt, tray_by_kind, pinned_images=len(people))
         cast.attach(chosen, index)
-        if req.get("segmented") and len(chosen["image"]) > 8:
+        # Cast planning is text-only. The preview and durable sequence both validate each
+        # filtered shot before any worker contact, including a first shot without a tail.
+        per_shot = not include_tail and bool(people) and (planning_cast or "shot_cast" in req)
+        if not per_shot and req.get("segmented") and len(chosen["image"]) > 8:
             raise ValueError("分段生成最多支持 8 张参考图，需预留一张用于上一段尾帧。")
-        if len(chosen["image"]) > (8 if extend_src else 9):
+        if not per_shot and len(chosen["image"]) > (8 if extend_src else 9):
             raise ValueError("参考图片最多 9 张（延伸视频时最多 8 张）。")
         if len(chosen["video"]) > 3:
             raise ValueError("参考视频最多 3 支。")
-        if len(chosen["audio"]) > 3:
+        if not per_shot and len(chosen["audio"]) > 3:
             raise ValueError("参考音频最多 3 段。")
 
         if extend_src and include_tail:
@@ -542,11 +546,9 @@ def run_rewrite(req: dict[str, Any]) -> dict[str, Any]:
         people = sum(bool(item.get("character")) for item in chosen["image"])
         shot = performance.plan(req["shot_cast"], 1, people)[0]
         owners = performance.slots(chosen)
-        performance.project(tagged, shot, owners, 0)
-        performance.check_speech(tagged, shot, 0)
+        performance.validate_shot(tagged, shot, owners, 0)
         result = rewrite_video_prompt(cfg, tagged, chosen, task, duration, extend_src, on_camera=shot, **logic)
-        performance.project(result["prompt"], shot, owners, 0)
-        performance.check_speech(result["prompt"], shot, 0)
+        performance.validate_shot(result["prompt"], shot, owners, 0)
         return result
     return rewrite_video_prompt(cfg, tagged, chosen, task, duration, extend_src, **logic)
 
@@ -1246,6 +1248,12 @@ def _finish_transfer(job: dict[str, Any]) -> None:
 
 
 def _check_series_worker(job: dict, audio: bool) -> None:
+    if audio and job.get("shot_cast"):
+        # An off-screen actor's bound voice does not require an audio reference node.
+        start = job["segment_index"]
+        end = start + 1 if job.get("retake_only") else len(job["segments"])
+        audio = any(performance.numbers(job["cast_slots"], job["shot_cast"][i])["Audio"]
+                    for i in range(start, end) if not job.get("repair_existing") or i in job["repair_existing"])
     if job.get("single_take"):
         if job.get("extend"):
             COMFY.ensure_video_support(job["colab_url"], job["settings"], audio=audio, intensity=job["intensity"])

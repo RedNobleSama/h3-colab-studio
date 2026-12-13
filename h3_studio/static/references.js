@@ -31,6 +31,55 @@ globalThis.studioReferences = (() => {
     parent.appendChild(button);
   }
 
+  function assetLine(ref, totals, close, limit, actual) {
+    const row = node("div", "ref-row", "");
+    const info = node("div", "ref-info", "");
+    const origin = ref.tag ? ref.tag + " → " : "";
+    const title = [ref.role, ref.name, ref.seconds && ref.seconds + " 秒"].filter(Boolean).join(" · ");
+    const number = actual && actual !== ref.label ? "全片 " + ref.label + " → 本段 " + actual : ref.label;
+    info.append(node("strong", "", actual ? title : origin + number),
+      node("span", "muted", actual ? number : title));
+    row.appendChild(info);
+    const asset = assetById(ref.id);
+    if (asset && ref.kind !== "image") {
+      const spare = limit - (totals[ref.kind] - ref.seconds);
+      trimButton(row, asset, close, spare >= 2 && spare < limit ? spare : limit);
+    }
+    return row;
+  }
+
+  function addShots(box, take, report, close) {
+    const byLabel = new Map(take.references.map(ref => [ref.label, ref]));
+    const used = new Set();
+    take.shot_usage.forEach((shot, i) => {
+      const card = node("details", "ref-shot", "");
+      const cast = shot.subjects == null ? "跟随分镜" : shot.subjects.length ? "人物 " + shot.subjects.join("、") : "空镜";
+      const parts = ["第 " + (i + 1) + " 段", cast, shot.peak_files + " 份"];
+      for (const [kind, seconds] of Object.entries(shot.durations)) {
+        parts.push((kind === "audio" ? "音频" : "视频") + (seconds == null ? "时长未知" : " " + seconds + " 秒"));
+      }
+      card.open = !i || !!shot.warnings.length || (take.shot_usage.length <= 3 && take.peak_files <= 4);
+      card.append(node("summary", shot.warnings.length ? "refs-warn" : "", parts.join(" · ")));
+      take.shot_references[i].forEach((label, n) => {
+        used.add(label);
+        card.append(assetLine(byLabel.get(label), shot.durations, close, report.max_seconds, shot.render_labels[n]));
+      });
+      if (shot.tail_label) {
+        const from = i ? "上一段末帧" : "延伸原片的末帧";
+        card.append(node("div", "ref-tail", from + " → 本段 " + shot.tail_label));
+      }
+      if (!shot.peak_files) card.append(node("div", "muted", "本段不上传参考素材。"));
+      box.append(card);
+    });
+    const unused = take.references.filter(r => !used.has(r.label));
+    if (unused.length) {
+      const card = node("details", "ref-shot", "");
+      card.append(node("summary", "muted", "不参与本次拍摄 · " + unused.length + " 份"));
+      for (const ref of unused) card.append(node("div", "muted", [ref.label, ref.role, ref.name].filter(Boolean).join(" · ")));
+      box.append(card);
+    }
+  }
+
   function renderTake(take, index, report, close) {
     const multi = report.takes.length > 1;
     const box = document.createElement(multi ? "details" : "section");
@@ -38,7 +87,7 @@ globalThis.studioReferences = (() => {
     box.open = !multi || !!take.warnings.length;
     const summary = [
       multi ? "第 " + (index + 1) + " 条" : "",
-      (take.tail_label ? "含接续帧 " : "共 ") + take.peak_files + " / " + report.max_files + " 份",
+      (take.shot_usage ? "单段最多 " : take.tail_label ? "含接续帧 " : "共 ") + take.peak_files + " / " + report.max_files + " 份",
     ];
     for (const [kind, length] of Object.entries(take.durations)) {
       const name = kind === "video" ? "视频" : "音频";
@@ -47,21 +96,12 @@ globalThis.studioReferences = (() => {
     box.appendChild(node(multi ? "summary" : "strong", take.warnings.length ? "refs-warn" : "refs-ok",
       summary.filter(Boolean).join(" · ")));
     for (const warning of take.warnings) box.appendChild(node("div", "refs-warn", warning));
-    for (const ref of take.references) {
-      const row = node("div", "ref-row", "");
-      const info = node("div", "ref-info", "");
-      const origin = ref.tag ? ref.tag + " → " : "";
-      info.append(node("strong", "", origin + ref.label),
-        node("span", "muted", [ref.role, ref.name, ref.seconds && ref.seconds + " 秒"].filter(Boolean).join(" · ")));
-      row.appendChild(info);
-      const asset = assetById(ref.id);
-      if (asset && ref.kind !== "image") {
-        const spare = report.max_seconds - (take.durations[ref.kind] - ref.seconds);
-        const limit = spare >= 2 && spare < report.max_seconds ? spare : report.max_seconds;
-        trimButton(row, asset, close, limit);
-      }
-      box.appendChild(row);
+    if (take.shot_usage) {
+      if (take.extension) box.append(node("div", "ref-tail", "接续原片 · " + take.extension));
+      addShots(box, take, report, close);
+      return box;
     }
+    for (const ref of take.references) box.appendChild(assetLine(ref, take.durations, close, report.max_seconds));
     if (take.tail_label) {
       const note = take.extension ? "延伸「" + take.extension + "」，原片时长不占参考视频额度。" : "从第 2 段起自动接入上一段的末帧。";
       box.appendChild(node("div", "ref-tail", take.tail_label + " · " + note));
@@ -74,6 +114,8 @@ globalThis.studioReferences = (() => {
     $("refsTitle").textContent = submitting ? "部分素材超出建议范围或时长未知" : "核对实际使用的素材";
     $("refsNote").textContent = submitting
       ? "还没上传。可返回调整，或继续提交给当前算力端。点击「截取」会取消本次提交。"
+      : report.takes[0].shot_usage
+      ? "展开分段查看实际使用的图片、声音与衔接帧。写分镜时请用全片编号，拍摄时自动换成本段编号。"
       : "按主描述或批量各行的 @ 标签选择素材。箭头右侧是分镜编号，人物附图和声音自动加入。";
     $("refsBack").textContent = submitting ? "返回修改" : "关闭";
     $("refsSubmit").classList.toggle("hidden", !submitting);
@@ -124,6 +166,15 @@ globalThis.studioReferences = (() => {
     const button = $(batch ? "checkBatchRefs" : "checkRefs");
     button.disabled = true;
     try {
+      if (!batch) {
+        Object.assign(payload, globalThis.studioPerformance?.fields());
+        if (payload.segmented && payload.shot_cast) {
+          if (!state.storyboard || state.storyboard.source !== rewriteSource(payload)) {
+            throw new Error("请先核对分镜与当前素材、时长和描述，再查看逐段清单。");
+          }
+          payload.segment_prompts = state.storyboard.segments.map(s => s.prompt.trim());
+        }
+      }
       await check(payload, false);
     } catch (error) {
       toast(error.message, "err");

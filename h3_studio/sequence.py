@@ -56,7 +56,7 @@ def create_job(
     continuity = storyboard.continuity_options(req)
     # Opted-in one-shot films share the version journal but retain their native workflow.
     single = single_prompt is not None
-    if not single and len(chosen["image"]) > 8:
+    if not single and "shot_cast" not in req and len(chosen["image"]) > 8:
         raise ValueError("分段生成最多支持 8 张参考图，需预留一张用于上一段尾帧。")
     if single:
         context = int(cfg["extend"]["context_length"]) if source else 0
@@ -82,13 +82,14 @@ def create_job(
         counts = storyboard.numbered_references(task, counts)
     for i, prompt in enumerate(prompts, 1):
         shot = shots[i - 1]
+        if "shot_cast" in req:
+            performance.checked_numbers(owners, shot, i - 1, continuing=i > 1 or source is not None)
         if shot is not None:
-            performance.check_speech(with_character_reference(prompt, chosen, active=set()), shot, i - 1)
+            performance.validate_shot(with_character_reference(prompt, chosen, active=set()), shot, owners, i - 1)
         if not single or shot is not None:
             prompt = with_character_reference(prompt, chosen, active=performance.visible(shot))
             prompts[i - 1] = prompt
         storyboard.validate_references(prompt, i, counts, continuing=i > 1 or source is not None)
-        performance.project(prompt, shot, owners, i - 1)
     # Fail before using a GPU if this host cannot prepare or assemble the clips.
     media.ffmpeg_exe()
     media.ffprobe_exe()
@@ -243,8 +244,8 @@ def validate_part_prompt(job: dict[str, Any], index: int, prompt: Any, assets: d
         prompt = with_character_reference(prompt, {"image": people}, active=performance.visible(shot))
     storyboard.validate_references(prompt, index + 1, counts, continuing=index > 0 or bool(job.get("extend")))
     if shot is not None:
-        performance.check_speech(with_character_reference(prompt, {"image": job["cast_guidance"]}, active=set()), shot, index)
-        performance.project(prompt, shot, job["cast_slots"], index)
+        story = with_character_reference(prompt, {"image": job["cast_guidance"]}, active=set())
+        performance.validate_shot(story, shot, job["cast_slots"], index)
     return prompt.strip()
 
 
@@ -437,17 +438,10 @@ def build_workflow(job: dict[str, Any], assets: dict[str, dict[str, Any]], clien
     shot = performance.at(job, index)
     if shot is not None:
         prompt = performance.project(prompt, shot, job["cast_slots"], index)
-        slots = performance.numbers(job["cast_slots"], shot)
-        used = {"Picture": 0, "Audio": 0}
-        selected = []
-        for ref in references:
-            kind = LABEL[assets[ref["id"]]["kind"]]
-            if kind in used:
-                used[kind] += 1
-                if used[kind] not in slots[kind]:
-                    continue
-            selected.append(ref)
-        references = selected
+        slots = performance.checked_numbers(job["cast_slots"], shot, index,
+                                            continuing=bool(index or job.get("extend")))
+        labels = performance.render_labels(slots, (assets[ref["id"]]["kind"] for ref in references))
+        references = [ref for ref, label in zip(references, labels) if label]
     keyed = job["mode"] == "frames" and not job.get("single_take")
     if keyed:
         # Keep the opening portrait (or the only image) as the identity reference.

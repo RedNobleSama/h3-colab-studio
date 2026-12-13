@@ -11,6 +11,11 @@
 .refs-ok { color: var(--primary); }
 .refs-warn { color: #ffd390; }
 .ref-take div.refs-warn { margin-top: 7px; font-size: 13px; overflow-wrap: anywhere; }
+.ref-shot { background: var(--panel); padding: 10px 12px; border-radius: 9px; margin-top: 10px; overflow-wrap: anywhere; }
+.ref-shot summary { cursor: pointer; font-size: 13px; line-height: 1.65; font-weight: 600; }
+.ref-shot summary::marker { color: var(--primary); }
+.ref-shot > .muted { margin-top: 6px; }
+.ref-shot .ref-row { padding-top: 7px; margin-top: 7px; }
 .ref-row, .trim-duration { display: flex; gap: 12px; align-items: center; justify-content: space-between; }
 .ref-row, .ref-tail { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 10px; }
 .ref-row .btn-link { flex-shrink: 0; }
