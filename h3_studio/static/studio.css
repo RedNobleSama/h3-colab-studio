@@ -293,6 +293,10 @@ button[aria-busy="true"]::before {
 }
 .package-edit { overflow-wrap: anywhere; line-height: 1.6; }
 .package-edit .package-recipe { font-weight: 600; }
+#packageVersions { margin: 10px 0; padding: 10px 12px; background: var(--bg); border-radius: 8px; }
+#packageVersions .package-overview { margin: 0 0 4px; flex-wrap: wrap; }
+#packageVersionItems { max-height: min(220px, 32vh); }
+#packageVersionItems .package-item { padding: 7px 0; }
 .package-edit:has(input:checked), .package-edit:has(strong:not(.hidden)) { border-color: #418271; }
 #packageEditSummary { margin-block: 4px; font-variant-numeric: tabular-nums; }
 #packageEditVideos .package-item { margin-top: 4px; padding-block: 6px 2px; }

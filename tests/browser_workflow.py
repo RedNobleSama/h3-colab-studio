@@ -15,7 +15,7 @@ from urllib.parse import urlparse
 from playwright.sync_api import expect, sync_playwright
 from PIL import Image
 
-from h3_studio import config, edit_queue, jobs, media, recovery, rewriter, server
+from h3_studio import config, edit_drafts, edit_queue, editing, jobs, media, projects, recovery, rewriter, server
 from tests import test_character_pipeline as fixture
 
 
@@ -158,6 +158,70 @@ class BrowserWorkflow(unittest.TestCase):
         get("#historyReset").click()
         expect(get(".job-card")).to_have_count(50)
         self.assertNotIn("/api/jobs", calls)
+        self.assertFalse(self.errors + self.outside)
+
+    def test_select_export_import_and_restore_named_cuts_on_mobile(self):
+        self.clip(1)
+        asset = jobs.add_asset_file(config.DATA_DIR / "synthetic.mp4")
+        self.worker.loras = ["sdxl/lead.safetensors", "sdxl/ink.safetensors"]
+        page = self.open(390)
+        get = page.locator
+        get('[data-start="person"]').click()
+        get("#imageAdvanced summary").first.click()
+        get("#sdLora").select_option(self.worker.loras[0])
+        get("#sdStyleLora").select_option(self.worker.loras[1])
+        get("#sdStyleLoraWeight").fill("0.45")
+        get("#projectOpen").click()
+        get("#projectName").fill("剪辑原项目")
+        get("#saveProject").click()
+        expect(get("#projectStatus")).to_contain_text("已保存")
+        pid = projects.summaries()[0]["id"]
+        ref = dict(source="asset", id=asset["id"])
+        clip = dict(ref, start=0, end=12, muted=True, stamp=editing.prepare(ref)["stamp"])
+        (config.OUTPUTS_DIR / "shot.mp4").write_bytes(self.worker.video)
+        jobs._record_job(dict(id="shot", project_id=pid, mode="text", task="T2VA", engine="enhanced", status="done",
+                              width=240, height=240, seconds=1, prompt="旅行", local_file="shot.mp4"))
+        head = dict(source="job", id="shot", start=0, end=24, muted=False,
+                    stamp=editing.prepare(dict(source="job", id="shot"))["stamp"])
+        for i, (cut, title) in enumerate([(clip, "清晨版"), (dict(clip, id="missing"), "缺失版"), (head, "交付版")]):
+            draft = dict(title=title, canvas="original", fit="contain", subtitles=True, clips=[cut])
+            edit_drafts.save(dict(project_id=pid, revision=i, draft=draft))
+            edit_drafts.label(dict(project_id=pid, revision=i + 1, target=i + 1, previous="", label=title))
+        get("#packageExport").click()
+        expect(get("#packageIncludeEdit")).not_to_be_checked()
+        expect(get("#packageVersions")).to_be_hidden()
+        get("#packageIncludeEdit").check()
+        expect(get("#packageVersionTitle")).to_contain_text("0 / 3")
+        get("#packageVersionAll").check()
+        expect(get("#packageStatus")).to_contain_text("缺失版")
+        expect(get("#packageAction")).to_be_hidden()
+        get("#packageVersionItems label").filter(has_text="缺失版").get_by_role("checkbox").uncheck()
+        expect(get("#packageVersionTitle")).to_contain_text("2 / 3")
+        expect(get("#packageItems")).to_contain_text("历史版本原片")
+        self.assertFalse(get("#packageDialog").evaluate("el => el.scrollWidth > el.clientWidth + 2"))
+        with page.expect_download() as download:
+            get("#packageAction").click()
+        backup = config.DATA_DIR / "archive.zip"
+        download.value.save_as(backup)
+        get("#packageCancel").click()
+        get("#packageFile").set_input_files(backup)
+        expect(get("#packageVersionTitle")).to_contain_text("含 2 个命名版本")
+        expect(get("#packageVersionItems")).not_to_contain_text("缺失版")
+        expect(get("#packageVersionItems")).to_contain_text("清晨版")
+        get("#packageName").fill("剪辑副本")
+        get("#packageAction").click()
+        get("#packageOpenEdit").click()
+        expect(get("#editTitle")).to_have_value("交付版")
+        expect(get("#sdStyleLora")).to_have_value(self.worker.loras[1])
+        expect(get("#sdStyleLoraWeight")).to_have_value("0.45")
+        get("#editHistory").click()
+        expect(get("#editHistoryList button")).to_have_count(2)
+        get("#editHistoryList button").filter(has_text="清晨版").click()
+        expect(get("#editHistoryWarning")).to_be_empty()
+        get("#editHistoryRestore").click()
+        expect(get("#editTitle")).to_have_value("清晨版")
+        expect(get("#editExport")).to_be_enabled()
+        self.assertFalse(self.worker.prompts)
         self.assertFalse(self.errors + self.outside)
 
     def test_post_timing_and_preset_between_videos(self):

@@ -71,6 +71,19 @@ class PackageTests(StudioTestCase):
     def states(stream):
         return [a["status"] for a in package.inspect(stream)["assets"]]
 
+    def test_unused_style_controls_do_not_change_the_legacy_manifest(self):
+        body = record()
+        body["draft"]["values"] = {"imgEngineInput": "sdxl", "sdLora": "lead.safetensors",
+                                   "sdStyleLora": "", "sdStyleLoraWeight": "0.5"}
+        with zipfile.ZipFile(archive(body)) as z:
+            manifest = json.loads(z.read("manifest.json"))
+        self.assertEqual(manifest["version"], 1)
+        self.assertEqual(manifest["draft"]["values"], {"imgEngineInput": "sdxl", "sdLora": "lead.safetensors"})
+        self.assertEqual(body["draft"]["values"]["sdStyleLoraWeight"], "0.5")
+        body["draft"]["values"]["sdStyleLora"] = "ink.safetensors"
+        restored = package.restore(archive(body))
+        self.assertEqual(restored["draft"]["values"], body["draft"]["values"])
+
     def test_cross_machine_round_trip_including_inactive_editor_profile_cycles_and_sd(self):
         hero = photo("主角", source_job_id="private-job")
         left = photo("侧面", "red", sd_recipe={"engine": "sdxl", "task": "I2I",

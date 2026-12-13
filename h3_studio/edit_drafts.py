@@ -91,7 +91,7 @@ def _current(versions: list[dict]) -> dict:
 
 
 def read(project_id: str | None) -> dict:
-    # Keep history out of package exports and routine autosave responses.
+    # Keep history out of ordinary package exports and routine autosave responses.
     return _current(_versions(project_id))
 
 
@@ -187,15 +187,42 @@ def restore(req: dict) -> dict:
         return _commit(req["project_id"], versions, target["draft"])
 
 
-def create_locked(project_id: str, draft: dict) -> None:
-    """Start a separate history alongside a newly created project in the same transaction."""
+def validate_import_headers(versions: list[dict]) -> None:
+    """A portable history starts with the current cut. Every older row must be named."""
+    if not isinstance(versions, list) or not 1 <= len(versions) <= MAX_NAMED + 1:
+        raise ValueError("项目包的剪辑版本数量无效。")
+    named = 0
+    for i, item in enumerate(versions):
+        if (not isinstance(item, dict) or set(item) != {"label", "saved_at", "draft"}
+                or not _valid_label(item["label"]) or (i > 0 and not item["label"])
+                or type(item["saved_at"]) not in (float, int) or not 0 <= item["saved_at"] < 253402300800):
+            raise ValueError("项目包中的剪辑版本名称、时间或字段无效。")
+        named += bool(item["label"])
+    if not 1 <= named <= MAX_NAMED:
+        raise ValueError(f"请在项目包中选择 1–{MAX_NAMED} 个命名剪辑版本。")
+
+
+def _create(project_id: str, versions: list[dict]) -> None:
     if project_id is None:
         raise ValueError("请先创建项目。")
-    _validate(draft)
     path = _path(project_id)
-    if path.exists():
+    if path.exists() or path.is_symlink():
         raise ValueError("已有同名剪辑草稿，请重新导入。")
-    _write(project_id, [_version(1, draft)])
+    _write(project_id, versions)
+
+
+def create_locked(project_id: str, draft: dict) -> None:
+    """Start a separate history alongside a newly created project in the same transaction."""
+    _validate(draft)
+    _create(project_id, [_version(1, draft)])
+
+
+def create_history_locked(project_id: str, versions: list[dict]) -> None:
+    """Local revision numbers are independent of the exporting installation."""
+    validate_import_headers(versions)
+    for item in versions:
+        _validate(item["draft"])
+    _create(project_id, [dict(item, revision=len(versions) - i) for i, item in enumerate(versions)])
 
 
 def remove(project_id: str) -> None:

@@ -1382,6 +1382,51 @@ async function editPackagePage() {
   return page;
 }
 
+test("命名版本需要主动勾选，取消携带剪辑时清空，旧窗口的关闭事件不会清除新清单", async () => {
+  const {ctx, $, calls, responses} = await editPackagePage();
+  const versions = [7, 3].map(revision => ({...packageEdit, current: revision === 7,
+    label: "<strong>候选 " + revision + "</strong>", revision, saved_at: 1765000000}));
+  responses[packageApi + "plan"] = call => {
+    const report = planEdit(call);
+    report.available_edit_versions = versions;
+    const chosen = call.body.edit_versions || [];
+    if (chosen.length) report.edit_versions = versions.filter(v => chosen.includes(v.revision));
+    if (chosen.includes(3)) report.videos.push({title: "老素材", size: 1024, edit_source: true, version_source: true});
+    return report;
+  };
+  await $("packageExport").onclick();
+  assert.ok($("packageVersions").classList.hidden);
+  const edit = $("packageIncludeEdit");
+  edit.checked = true;
+  await edit.onchange();
+  assert.equal(calls.at(-1).body.edit_versions, undefined);
+  assert.equal($("packageVersions").classList.hidden, false);
+  const item = i => $("packageVersionItems").children[i];
+  assert.equal(item(1).children[1].children[0].textContent, "<strong>候选 3</strong>");
+  const old = item(1).children[0];
+  old.checked = true;
+  await old.onchange();
+  assert.deepEqual(calls.at(-1).body.edit_versions, [3]);
+  assert.equal($("packageVersionAll").indeterminate, true);
+  assert.match($("packageVersionTitle").textContent, /1 \/ 2/);
+  assert.match($("packageEditVideos").children[2].children[0].children[1].textContent, /历史版本原片/);
+  $("packageVersionAll").checked = true;
+  await $("packageVersionAll").onchange();
+  assert.deepEqual(calls.at(-1).body.edit_versions, [7, 3]);
+  edit.checked = false;
+  await edit.onchange();
+  assert.equal(calls.at(-1).body.edit_versions, undefined);
+  assert.equal($("packageVersionItems").children.length, 0);
+  $("packageDialog").open = false;
+  await $("packageExport").onclick();
+  $("packageDialog").onclose();
+  edit.checked = true;
+  await edit.onchange();
+  assert.equal(item(1).children[0].checked, false);
+  assert.equal(calls.at(-1).body.edit_versions, undefined);
+  assert.equal(ctx.document.body.children.length, 0);
+});
+
 test("剪辑草稿默认不导出，选择时提示完整原片、外部引用和字幕，重复勾选同一成片只计算一次大小", async () => {
   const {ctx, $, calls} = await editPackagePage();
   const saves = [];

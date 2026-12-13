@@ -24,6 +24,72 @@ class EditPackageSafetyTests(StudioTestCase):
     def snapshot(self):
         return {p: p.read_bytes() for p in self.data_dir.rglob("*") if p.is_file()}
 
+    def with_history(self):
+        scope = dict(project_id=self.pid)
+        edit_drafts.label(dict(scope, revision=1, target=1, label="保留镜头", previous=""))
+        edit_drafts.save(dict(scope, revision=1, draft=dict(self.edit, title="当前")))
+        return dict(self.body, edit_versions=[1])
+
+    def test_only_named_versions_are_selectable_and_label_changes_invalidate_preview(self):
+        body = self.with_history()
+        for ids in (None, True, 1, "1", [1, 1], ["1"], [False], [1.0], [{}], [-1], [2], [3], list(range(1, 12))):
+            with self.subTest(ids=ids), self.assertRaises(ValueError):
+                package.plan(dict(body, edit_versions=ids))
+        with self.assertRaises(ValueError):
+            package.plan(dict(body, include_edit=False))
+        chosen = dict(body, stamp=package.plan(body)["stamp"])
+        default = dict(self.body, stamp=package.plan(self.body)["stamp"])
+        edit_drafts.label(dict(project_id=self.pid, revision=2, target=1, label="新标题", previous="保留镜头"))
+        with self.assertRaisesRegex(ValueError, "重新核对"):
+            archive(chosen)
+        self.assertNotIn("edit_versions", package.inspect(archive(default)))
+
+    def test_missing_historical_clip_only_blocks_the_selected_version(self):
+        missing = dict(self.clip, id="missing")
+        scope = dict(project_id=self.pid)
+        edit_drafts.save(dict(scope, revision=1, draft=dict(self.edit, clips=[missing])))
+        edit_drafts.label(dict(scope, revision=2, target=2, label="坏旧版", previous=""))
+        edit_drafts.save(dict(scope, revision=2, draft=self.edit))
+        edit_drafts.label(dict(scope, revision=3, target=3, label="新版", previous=""))
+        with self.assertRaisesRegex(ValueError, "坏旧版.*缺失"):
+            package.plan(dict(self.body, edit_versions=[2, 3]))
+        one = package.inspect(archive(dict(self.body, edit_versions=[3])))
+        self.assertEqual([item["label"] for item in one["edit_versions"]], ["新版"])
+        self.assertNotIn("edit_versions", package.inspect(archive(self.body)))
+
+    def test_reject_bad_history_on_inspect_and_restore_without_publishing(self):
+        saved = archive(self.with_history())
+        cases = [
+            lambda v: v.clear(), lambda v: v.extend(v[1:] * 10), lambda v: v[1].update(label=""),
+            lambda v: v[1].update(label="bad\nname"), lambda v: v[1].update(label="a" * 41),
+            lambda v: v[0].update(saved_at=True), lambda v: v[1].update(saved_at=-1),
+            lambda v: v[1].update(revision=1), lambda v: v[0].update(token="secret"),
+            lambda v: v[1]["draft"].update(canvas="bad"), lambda v: v[1]["draft"]["clips"][0].update(ref=2),
+            lambda v: v[1]["draft"]["clips"][0].update(stamp=self.clip["stamp"]),
+        ]
+        before = self.snapshot()
+        for i, change in enumerate(cases):
+            bad = rebuild(saved, lambda m, files: change(m["edit_versions"]))
+            for operation in (package.inspect, package.restore):
+                with self.subTest(i=i, op=operation.__name__), self.assertRaises(ValueError):
+                    operation(bad)
+        # The same source is valid on the current timeline, but not on this historical one.
+        bad = rebuild(saved, lambda m, files: m["edit_versions"][1]["draft"]["clips"][0].update(end=25))
+        with self.assertRaisesRegex(ValueError, "保留镜头.*超出"):
+            package.restore(bad)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_failure_after_history_publication_rolls_back_versions_jobs_and_assets(self):
+        saved = archive(self.with_history())
+        jobs.delete_job(self.job["id"])
+        jobs.delete_asset(self.post["music_id"])
+        before = self.snapshot()
+        with patch.object(edit_drafts, "create_history_locked", wraps=edit_drafts.create_history_locked) as created, \
+                patch.object(post_drafts, "create_locked", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            package.restore(saved)
+        created.assert_called_once()
+        self.assertEqual(self.snapshot(), before)
+
     def test_export_requires_a_new_preview_even_after_reverting_a_cut(self):
         req = dict(self.body, stamp=package.plan(self.body)["stamp"])
         changed = dict(self.edit, clips=[dict(self.clip, start=5)])

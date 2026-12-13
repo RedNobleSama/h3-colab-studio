@@ -637,6 +637,8 @@ def _cmd_projects(args: argparse.Namespace) -> int:
     elif args.action == "videos":
         projects.read(args.project_id)
         result = portable_videos.choices(args.project_id)
+    elif args.action == "edit-versions":
+        result = project_package.version_choices(args.project_id)
     elif args.action == "export":
         record = projects.read(args.project_id)
         video_ids = args.video_ids or []
@@ -647,6 +649,13 @@ def _cmd_projects(args: argparse.Namespace) -> int:
         if args.with_edit:
             # The saved timeline may add source videos beyond the explicit selection.
             record["include_edit"] = True
+            if args.with_edit_versions:
+                choices = project_package.version_choices(args.project_id)
+                if not choices:
+                    raise ValueError("没有可携带的命名剪辑版本。请先在本地剪辑的版本历史中命名。")
+                record["edit_versions"] = [item["revision"] for item in choices]
+            elif args.edit_version:
+                record["edit_versions"] = args.edit_version
             plan = project_package.plan(record)
             record = dict(record, stamp=plan["stamp"])
         if args.manifest_only:
@@ -664,6 +673,8 @@ def _cmd_projects(args: argparse.Namespace) -> int:
         result = {"path": str(args.path), "size": args.path.stat().st_size}
         if args.with_edit:
             result.update(video_count=len(plan["videos"]), edit=plan["edit"])
+            if "edit_versions" in plan:
+                result["edit_versions"] = plan["edit_versions"]
         elif args.all_videos or video_ids:
             result["video_count"] = len(video_ids)
     else:
@@ -714,6 +725,8 @@ def build_parser() -> argparse.ArgumentParser:
     actions.add_parser("list", help="列出项目名称及 ID")
     videos = actions.add_parser("videos", help="列出本项目可打包的成片，显示任务 ID、字幕和后期草稿状态")
     videos.add_argument("project_id", metavar="PROJECT_ID")
+    versions = actions.add_parser("edit-versions", help="列出可备份的命名剪辑版本和本机版本编号")
+    versions.add_argument("project_id", metavar="PROJECT_ID")
     pack = actions.add_parser("export", allow_abbrev=False, help="将已保存项目导出为 ZIP，默认含引用原文件，成片按需选入",
                               description="默认导出已保存的创作草稿及其引用素材。选入成片时会同时导出该视频的字幕、后期草稿和关联音频。")
     pack.add_argument("project_id", metavar="PROJECT_ID")
@@ -726,6 +739,11 @@ def build_parser() -> argparse.ArgumentParser:
     pack.add_argument("--with-edit", action="store_true",
                       help="带上已保存的剪辑草稿和所用的完整原视频，可能包含未使用的画面及其他项目的成片。"
                            "可与 --video 或 --all-videos 合用，与 --manifest-only 互斥")
+    history = pack.add_mutually_exclusive_group()
+    history.add_argument("--with-edit-versions", action="store_true",
+                         help="带上当前剪辑、全部命名版本和所用完整原视频。未命名的旧版本不会加入")
+    history.add_argument("--edit-version", type=int, action="append", metavar="REVISION",
+                         help="带上当前剪辑和指定的命名版本及完整原片。可重复使用，编号见 projects edit-versions")
     pack.add_argument("--without-post-drafts", dest="include_drafts", action="store_false",
                       help="省略所选成片的后期草稿及其专用音频，保留随成片保存的字幕")
     pack.add_argument("--omit-sd-recipes", action="store_true", help="省略素材的 SD 配方和仅被配方使用的底图")
@@ -908,8 +926,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.func is _cmd_projects and args.action == "export" and args.with_edit and args.manifest_only:
-        parser.error("--with-edit 和 --manifest-only 不能同时使用。")
+    if args.func is _cmd_projects and args.action == "export":
+        args.with_edit = bool(args.with_edit or args.with_edit_versions or args.edit_version)
+        if args.with_edit and args.manifest_only:
+            parser.error("--with-edit、--with-edit-versions、--edit-version 都不能与 --manifest-only 同时使用。")
     try:
         return int(args.func(args))
     except KeyboardInterrupt:

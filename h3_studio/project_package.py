@@ -92,46 +92,75 @@ def _audio_ids(videos: list[dict], index: dict) -> list[str]:
 def _edit_summary(edit: dict) -> dict:
     clips = edit["clips"]
     return dict(title=edit["title"], clips=len(clips), frames=sum(c["end"] - c["start"] for c in clips),
-                sources=len({(c["source"], c["ref"]) for c in clips}))
+                sources=len({(c["source"], c.get("ref", c.get("id"))) for c in clips}))
 
 
-def _mark_sources(report: dict, edit: dict, external: set[int] | None = None) -> None:
+def _named_summaries(versions: list[dict]) -> list[dict]:
+    result = []
+    for i, version in enumerate(versions):
+        if version["label"]:
+            item = dict(_edit_summary(version["draft"]), current=i == 0, label=version["label"],
+                        saved_at=version["saved_at"])
+            if "revision" in version:  # Only the local selection list exposes local revision numbers.
+                item["revision"] = version["revision"]
+            result.append(item)
+    return result
+
+
+def version_choices(project_id: str) -> list[dict]:
+    return _named_summaries(edit_drafts.history({"project_id": project_id})["versions"])
+
+
+def _mark_sources(report: dict, edit: dict, external: set[int] | None = None,
+                  versions: list[dict] | None = None) -> None:
     """Use the same clip numbering on the two machines. Never publish a local job ID."""
     report["edit"] = _edit_summary(edit)
     if external is not None:
         report["edit"]["external"] = len(external)
     library = {a["id"]: a for a in report["assets"]}
-    for clip in edit["clips"]:
-        ref = clip["ref"]
-        if clip["source"] == "asset":
-            library[ref]["edit_source"] = True
-        else:
-            video = report["videos"][ref - 1]
-            video["edit_source"] = True
-            if external and ref in external:
-                video["external"] = True
+    if versions:
+        report["edit_versions"] = _named_summaries(versions)
+    timelines = [v["draft"] for v in versions] if versions else [edit]
+    for i, timeline in enumerate(timelines):
+        for clip in timeline["clips"]:
+            ref = clip["ref"]
+            if clip["source"] == "asset":
+                row = library[ref]
+            else:
+                row = report["videos"][ref - 1]
+                if external and ref in external:
+                    row["external"] = True
+            if i and not row.get("edit_source"):
+                row["version_source"] = True
+            row["edit_source"] = True
 
 
 @dataclass
 class _Timeline:
     edit: dict
     revision: int
+    versions: list[dict]
+    choices: list[dict]
     assets: dict
     videos: list[dict]
     extra: list[tuple[dict, Path]]
     external: set[int]
 
 
-def _timeline(project_id: str, selected: list[str], library: dict) -> _Timeline | None:
+def _timeline(project_id: str, selected: list[str], library: dict, history: list[dict],
+              revisions: list[int]) -> _Timeline | None:
     """Resolve persisted cuts without decoding media or attaching other projects' drafts."""
-    saved = edit_drafts.read(project_id)
-    draft = saved["draft"]
-    if not draft or not draft["clips"]:
+    choices = _named_summaries(history)
+    if not set(revisions) <= {item["revision"] for item in choices}:
+        raise ValueError("所选的命名版本已变化或已取消保留，请重新打开导出清单。")
+    if not history or not (history[0]["draft"]["clips"] or revisions):
         return None
+    rows = [history[0]] + [v for v in history[1:] if v["revision"] in revisions]
     records = {j["id"]: j for j in jobs._read_jobs()}
     video_ids = list(selected)
     extra, external, assets, resolved = [], set(), {}, {}
-    for number, cut in enumerate(draft["clips"], 1):
+
+    def resolve(cut: dict, number: int, context: str) -> None:
         source, key = cut["source"], cut["id"]
         if (source, key) not in resolved:
             item = (library if source == "asset" else records).get(key)
@@ -140,7 +169,7 @@ def _timeline(project_id: str, selected: list[str], library: dict) -> _Timeline 
                     raise ValueError
                 clip = editing._describe(source, item)
             except (OSError, ValueError) as exc:
-                raise ValueError(f"剪辑第 {number} 段原视频缺失或无法读取，请在本地剪辑中重新关联。") from exc
+                raise ValueError(f"{context}第 {number} 段原视频缺失或无法读取，请重新关联或取消选择该版本。") from exc
             resolved[source, key] = clip["stamp"]
             if source == "asset":
                 assets[key] = item
@@ -150,12 +179,25 @@ def _timeline(project_id: str, selected: list[str], library: dict) -> _Timeline 
                 if item.get("project_id") != project_id:
                     external.add(len(video_ids))
         if resolved[source, key] != cut["stamp"]:
-            raise ValueError(f"剪辑第 {number} 段的原视频或字幕已变化，请在本地剪辑中核对并重新关联。")
+            raise ValueError(f"{context}第 {number} 段的原视频或字幕已变化，请重新关联或取消选择该版本。")
+
+    for i, row in enumerate(rows):
+        for number, cut in enumerate(row["draft"]["clips"], 1):
+            resolve(cut, number, f"版本「{row['label']}」" if i else "剪辑")
     if any(key not in records for key in selected):
         raise ValueError("成片清单已变化，请重新选择。")
-    edit = portable_edit.pack(draft, video_ids)
-    portable_edit.validate(edit, assets, len(video_ids))
-    return _Timeline(edit, saved["revision"], assets, [records[key] for key in video_ids], extra, external)
+    versions = []
+    if revisions:
+        # Row zero always represents the current cut. Export its name only when explicitly selected.
+        versions = [dict(label=v["label"] if v["revision"] in revisions else "", saved_at=v["saved_at"],
+                         draft=portable_edit.pack(v["draft"], video_ids, allow_empty=True)) for v in rows]
+        portable_edit.validate_versions(versions, assets, len(video_ids))
+        edit = versions[0]["draft"]
+    else:
+        edit = portable_edit.pack(rows[0]["draft"], video_ids)
+        portable_edit.validate(edit, assets, len(video_ids))
+    return _Timeline(edit, rows[0]["revision"], versions, choices, assets,
+                     [records[key] for key in video_ids], extra, external)
 
 
 @dataclass
@@ -194,7 +236,8 @@ class _Snapshot:
             [s.item, s.identity] for s in self.assets + self.videos
         ]]
         if self.timeline:
-            data.extend([self.timeline.edit, self.timeline.revision, sorted(self.timeline.external)])
+            data.extend([self.timeline.versions or self.timeline.edit, self.timeline.revision,
+                         sorted(self.timeline.external)])
         return hashlib.sha256(_json(data)).hexdigest()
 
 
@@ -208,6 +251,11 @@ def _snapshot(body: dict) -> _Snapshot:
     include_edit = body.get("include_edit", False)
     if type(include_edit) is not bool:
         raise ValueError("请选择是否携带剪辑草稿。")
+    revisions = body.get("edit_versions", [])
+    if (not isinstance(revisions, list) or len(revisions) > edit_drafts.MAX_NAMED
+            or any(type(r) is not int or not 0 < r < 2**53 for r in revisions)
+            or len(set(revisions)) != len(revisions) or (revisions and not include_edit)):
+        raise ValueError("携带命名版本时请包含当前剪辑，并选择有效且不重复的版本编号。")
     if selected or include_edit:
         if not project_id:
             raise ValueError("先保存并打开项目，再选择成片或剪辑草稿。")
@@ -217,7 +265,8 @@ def _snapshot(body: dict) -> _Snapshot:
     library = {a["id"]: a for a in jobs.list_assets()}
     timeline = None
     if include_edit:
-        timeline = _timeline(project_id, selected, library)
+        history = edit_drafts.history({"project_id": project_id})["versions"]
+        timeline = _timeline(project_id, selected, library, history, revisions)
         if not timeline:
             raise ValueError("该项目没有已保存的剪辑片段。请先保存剪辑草稿，或取消携带剪辑。")
         roots.extend(timeline.assets)
@@ -231,6 +280,12 @@ def _snapshot(body: dict) -> _Snapshot:
     index = {a["id"]: a for a in assets}
     portable_draft.validate_links(draft, index)
     clean = portable_draft.sanitize_sources(draft, index)
+    # Older importers use an exact field allowlist. Do not raise the required Studio
+    # version just because the new, optional adapter controls exist in the editor.
+    values = clean.get("values", {})
+    if not values.get("sdStyleLora"):
+        values.pop("sdStyleLora", None)
+        values.pop("sdStyleLoraWeight", None)
     projects.validate(dict(name=name, draft=clean))
     sources = []
     for aid, asset in index.items():
@@ -262,14 +317,20 @@ def plan(body: dict) -> dict:
                   available_videos=portable_videos.choices(project_id),
                   videos=[_video_summary(s.item, s.size) for s in snap.videos])
     if snap.timeline:
-        _mark_sources(report, snap.timeline.edit, snap.timeline.external)
+        _mark_sources(report, snap.timeline.edit, snap.timeline.external, snap.timeline.versions)
         report["available_edit"] = report["edit"]
+        if snap.timeline.choices:
+            report["available_edit_versions"] = snap.timeline.choices
     elif project_id:
         # A broken timeline should not prevent an ordinary project backup.
         try:
-            option = _timeline(project_id, [], {a["id"]: a for a in jobs.list_assets()})
+            history = edit_drafts.history({"project_id": project_id})["versions"]
+            option = _timeline(project_id, [], {a["id"]: a for a in jobs.list_assets()}, history, [])
             if option:
                 report["available_edit"] = dict(_edit_summary(option.edit), external=len(option.external))
+            if choices := _named_summaries(history):
+                report["available_edit_versions"] = choices
+                report.setdefault("available_edit", _edit_summary(history[0]["draft"]))
         except (OSError, ValueError) as exc:
             report["available_edit"] = {"error": str(exc) if isinstance(exc, ValueError) else "读取剪辑草稿失败。"}
     return report
@@ -285,7 +346,9 @@ def export(body: dict, output: BinaryIO) -> None:
         raise ValueError("请选择本项目的素材。")
     # Keep writing v1 for ordinary projects so older installations can still open them.
     manifest = dict(format=FORMAT, version=1, name=snap.name, draft=snap.draft, assets=[])
-    if snap.timeline:
+    if snap.timeline and snap.timeline.versions:
+        portable_edit.unpack_versions(snap.timeline.versions, snap.timeline.assets, snap.timeline.videos)
+    elif snap.timeline:
         portable_edit.check_ranges(snap.timeline.edit, snap.timeline.assets, snap.timeline.videos)
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED) as archive:
         for source in snap.assets:
@@ -299,7 +362,10 @@ def export(body: dict, output: BinaryIO) -> None:
                 digest = source.write(archive, _video_entry(number, source.item))
                 manifest["videos"].append(dict(video=source.item, size=source.size, sha256=digest))
         if snap.timeline:
-            manifest.update(version=3, edit=snap.timeline.edit)
+            if snap.timeline.versions:
+                manifest.update(version=4, edit_versions=snap.timeline.versions)
+            else:
+                manifest.update(version=3, edit=snap.timeline.edit)
             manifest.setdefault("videos", [])
         data = _json(manifest)
         if len(data) > MAX_MANIFEST:
@@ -340,11 +406,13 @@ def _manifest(archive: zipfile.ZipFile) -> dict:
     root = json.loads(archive.read(meta).decode("utf-8"), object_pairs_hook=_unique)
     version = root.get("version") if isinstance(root, dict) else None
     keys = {"format", "version", "name", "draft", "assets"}
-    if version in (2, 3):
+    if version in (2, 3, 4):
         keys.add("videos")
     if version == 3:
         keys.add("edit")
-    if (type(version) is not int or version not in (1, 2, 3) or set(root) != keys or root["format"] != FORMAT
+    if version == 4:
+        keys.add("edit_versions")
+    if (type(version) is not int or version not in (1, 2, 3, 4) or set(root) != keys or root["format"] != FORMAT
             or not isinstance(root["assets"], list)
             or not isinstance(root.get("videos", []), list) or version == 2 and not root["videos"]
             or len(root["assets"]) + len(root.get("videos", [])) > MAX_FILES):
@@ -376,6 +444,8 @@ def _manifest(archive: zipfile.ZipFile) -> dict:
     if entries or total > MAX_MEDIA:
         raise ValueError("项目包包含未声明文件或素材总大小超过 32 GiB。")
     edit_ids = portable_edit.validate(root["edit"], index, len(videos)) if version == 3 else []
+    if version == 4:
+        edit_ids = portable_edit.validate_versions(root["edit_versions"], index, len(videos))
     linked = portable_assets.collect(portable_draft.collect(draft) + audio_ids + edit_ids, index)
     if len(linked) != len(index):
         raise ValueError("清单中有未被项目使用的素材。")
@@ -521,6 +591,8 @@ def _resolve(root: dict):
         result["videos"] = [_video_summary(r["video"], r["size"]) for r in root["videos"]]
     if "edit" in root:
         _mark_sources(result, root["edit"])
+    elif "edit_versions" in root:
+        _mark_sources(result, root["edit_versions"][0]["draft"], versions=root["edit_versions"])
     return result, mapping, reuse, sources
 
 
@@ -543,7 +615,7 @@ def _stage_videos(archive, rows: list[dict], mapping: dict, cleanup: ExitStack):
 
 
 def _publish(name: str, draft: dict, prepared: list[dict], reused: dict, videos: list,
-             edit: dict | None = None) -> dict:
+             edit: dict | None = None, versions: list[dict] | None = None) -> dict:
     with config.storage_transaction(), ExitStack() as staged:
         prior = config.load_json(config.ASSETS_PATH, [])
         index = {a["id"]: a for a in prior}
@@ -553,14 +625,17 @@ def _publish(name: str, draft: dict, prepared: list[dict], reused: dict, videos:
                 raise ValueError("本机素材已改变，请重新检查项目包。")
         if len({a["id"] for a in prepared}) != len(prepared) or any(a["id"] in index for a in prepared):
             raise ValueError("素材编号冲突，请重新导入。")
-        if not prepared and not videos and edit is None:
+        if not prepared and not videos and edit is None and not versions:
             return projects.save_locked(name, draft)
         # Publish the job list last. Prepare both indexes and any required rollback
         # copy before replacing either, so recovery never needs another JSON write.
         if prepared:
             assets = staged.enter_context(config.staged_json(config.ASSETS_PATH, prepared + prior))
         with projects.create_locked(name, draft) as project, ExitStack() as rollback:
-            if edit is not None:
+            if versions:
+                edit_drafts.create_history_locked(project["id"], versions)
+                rollback.callback(edit_drafts.remove, project["id"])
+            elif edit is not None:
                 edit_drafts.create_locked(project["id"], edit)
                 rollback.callback(edit_drafts.remove, project["id"])
             if videos:
@@ -622,8 +697,10 @@ def restore(source: BinaryIO, *, name: str | None = None, expected: dict | None 
             prepared.append(new)
             local_assets[aid] = new
         videos = _stage_videos(archive, root.get("videos", []), mapping, cleanup)
-        edit = (portable_edit.unpack(root["edit"], local_assets, [job for job, _ in videos])
-                if "edit" in root else None)
-        project = _publish(name, draft, prepared, reused, videos, edit)
+        records = [job for job, _ in videos]
+        edit = portable_edit.unpack(root["edit"], local_assets, records) if "edit" in root else None
+        versions = (portable_edit.unpack_versions(root["edit_versions"], local_assets, records)
+                    if "edit_versions" in root else None)
+        project = _publish(name, draft, prepared, reused, videos, edit, versions)
         cleanup.pop_all()
         return project

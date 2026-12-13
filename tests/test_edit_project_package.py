@@ -150,6 +150,108 @@ class TestEditProjectPackage(StudioTestCase):
         self.assertEqual(check["assets"][0]["status"], "reuse")
         self.assertFalse(worker.mock_calls)
 
+    def test_named_history_round_trip_mixed_media_without_unselected_or_implicit_drafts(self):
+        self.start_server()
+        project = projects.save(record())
+        other = projects.save(dict(record(), name="private-other"))
+        own = self.make_job(project, "own", "blue")
+        external = self.make_job(other, "external", "lime")
+        path = self.data_dir / "外景.mp4"
+        self.make_video(path, "red")
+        asset = jobs.add_asset_file(path)
+        scope = dict(project_id=project["id"])
+        old = dict(title="开场版本", canvas="original", fit="cover", subtitles=True,
+                   clips=[self.clip(external, 5, 17), self.clip(asset, 0, 12, True), self.clip(own, 2, 14)])
+        head = dict(old, title="成片", clips=[self.clip(own, 0, 24)], fit="contain", subtitles=False)
+        for revision, (draft, label) in enumerate([(old, "带外景"), (dict(old, title="private-auto"), ""),
+                                                  (dict(head, title="private-cut"), "private-label"),
+                                                  (head, "最终版")], 1):
+            self.request("editing/draft/save", dict(scope, revision=revision - 1, draft=draft))
+            if label:
+                self.request("editing/draft/label", dict(scope, revision=revision, previous="", target=revision, label=label))
+        body = dict(record(), **scope, include_edit=True)
+        default = self.request("project-packages/plan", body)
+        self.assertEqual([v["revision"] for v in default["available_edit_versions"]], [4, 3, 1])
+        self.assertEqual(len(default["videos"]), 1)
+        self.assertFalse(default["assets"])
+        self.assertNotIn("edit_versions", default)
+        body.update(edit_versions=[1, 4], video_ids=[own["id"]])
+        plan = self.request("project-packages/plan", body)
+        self.assertEqual(plan["edit"]["external"], 1)
+        self.assertEqual([(v["label"], v["current"]) for v in plan["edit_versions"]],
+                         [("最终版", True), ("带外景", False)])
+        self.assertFalse(plan["videos"][0].get("version_source"))
+        self.assertTrue(plan["videos"][1]["version_source"] and plan["videos"][1]["external"])
+        self.assertTrue(plan["assets"][0]["version_source"])
+        with patch.object(editing, "_probe_clip", wraps=editing._probe_clip) as probe:
+            download = self.request("project-packages/export", dict(body, stamp=plan["stamp"]))
+            self.assertEqual(probe.call_count, 3)
+        raw = self.request("project-packages/download/" + download["ticket"])
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            self.assertEqual(len(z.namelist()), 4)
+            text = z.read("manifest.json").decode()
+            meta = json.loads(text)
+            self.assertEqual(meta["version"], 4)
+            self.assertEqual(len(meta["edit_versions"]), 2)
+            self.assertNotIn("edit", meta)
+            for secret in ("private-", "private.invalid", "unfinished-external", project["id"], other["id"],
+                           *[clip["stamp"] for clip in old["clips"]]):
+                self.assertNotIn(secret, text)
+        for item in (project, other):
+            projects.remove(item["id"], 1)
+        for item in (own, external):
+            jobs.delete_job(item["id"])
+        jobs.delete_asset(asset["id"])
+        self.assertFalse(jobs.list_assets() or jobs.list_jobs() or projects.summaries())
+        inspected = self.request("project-packages/inspect", raw)
+        self.assertEqual(inspected["edit_versions"], plan["edit_versions"])
+        new = self.request("project-packages/import", dict(ticket=inspected["ticket"], name="新项目"))["project"]
+        scope = dict(project_id=new["id"])
+        versions = self.request("editing/draft/history", scope)["versions"]
+        self.assertEqual([(v["label"], v["revision"]) for v in versions], [("最终版", 2), ("带外景", 1)])
+        self.assertEqual([v["saved_at"] for v in versions], [r["saved_at"] for r in plan["edit_versions"]])
+        current, previous = [v["draft"] for v in versions]
+        self.assertEqual(current["clips"][0]["id"], previous["clips"][-1]["id"])
+        self.assertTrue(post_drafts.read(current["clips"][0]["id"])["draft"])
+        self.assertIsNone(post_drafts.read(previous["clips"][0]["id"])["draft"])
+        for actual, expected in ((current, head), (previous, old)):
+            self.assertEqual(dict(actual, clips=[]), dict(expected, clips=[]))
+            for cut, prior in zip(actual["clips"], expected["clips"], strict=True):
+                stamp = editing.prepare(dict(source=cut["source"], id=cut["id"]))["stamp"]
+                self.assertNotEqual(cut["id"], prior["id"])
+                self.assertEqual(cut, dict(prior, id=cut["id"], stamp=stamp))
+        restored = self.request("editing/draft/restore", dict(scope, revision=2, target=1))
+        self.assertEqual(restored["draft"], previous)
+        job = editing.export_video(dict(previous, **scope))
+        self.assertEqual(media.validate_video_output(config.OUTPUTS_DIR / job["local_file"], 36, exact=True), 36)
+        self.assertIn("external", job["postprocess"]["srt"])
+        again = package.inspect(archive(dict(new, **scope, include_edit=True, edit_versions=[1, 2])))
+        self.assertEqual(len(again["videos"]), 2)
+        self.assertEqual(len(again["edit_versions"]), 2)
+
+    def test_named_empty_head_and_asset_only_history_can_move_without_job_files(self):
+        project = projects.save(record())
+        scope = dict(project_id=project["id"])
+        source = self.data_dir / "素材.mp4"
+        self.make_video(source, "cyan")
+        asset = jobs.add_asset_file(source)
+        cut = dict(title="镜头", canvas="original", fit="cover", subtitles=False, clips=[self.clip(asset, 0, 24)])
+        for i, draft in enumerate([cut, dict(cut, clips=[])]):
+            edit_drafts.save(dict(scope, revision=i, draft=draft))
+            edit_drafts.label(dict(scope, revision=i+1, target=i+1, label=("选段", "空白")[i], previous=""))
+        body = dict(record(), **scope)
+        self.assertEqual(package.plan(body)["available_edit"]["clips"], 0)
+        for ids, expected in [([1], ["", "选段"]), ([2], ["空白"]), ([1, 2], ["空白", "选段"])]:
+            with self.subTest(ids=ids):
+                stream = archive(dict(body, include_edit=True, edit_versions=ids))
+                inspected = package.inspect(stream)
+                self.assertEqual(len(inspected["assets"]), int(1 in ids))
+                new = package.restore(stream)
+                versions = edit_drafts.history({"project_id": new["id"]})["versions"]
+                self.assertEqual([v["label"] for v in versions], expected)
+                self.assertFalse(versions[0]["draft"]["clips"])
+                self.assertFalse(jobs.list_jobs())
+
     def check_render(self, output):
         # Decode every frame. The repeated source is intentionally cut in reverse shot order.
         base = ["ffmpeg", "-v", "error", "-nostdin", "-i", output]

@@ -46,6 +46,32 @@ class TestEditPackageCLI(StudioTestCase):
         self.assertEqual(set(summary), {"path", "size"})
         self.assertNotIn("edit", self.invoke("inspect", str(path)))
 
+    def test_cli_list_select_and_all_named_versions(self):
+        pid = projects.save(record())["id"]
+        path = self.data_dir / "versions.zip"
+        self.assertIn("没有", self.invoke("export", pid, str(path), "--with-edit-versions", status=1))
+        self.assertFalse(path.exists())
+        draft = dict(title="空时间轴", canvas="original", fit="contain", subtitles=True, clips=[])
+        for i in range(3):
+            edit_drafts.save(dict(project_id=pid, revision=i, draft=dict(draft, title="草稿" + str(i))))
+            if i != 1:
+                edit_drafts.label(dict(project_id=pid, revision=i+1, target=i+1, previous="", label="版本" + str(i+1)))
+        self.assertEqual([i["revision"] for i in self.invoke("edit-versions", pid)], [3, 1])
+        self.invoke("export", pid, str(path), "--edit-version", "2", status=1)
+        for flags in [("--with-edit-versions", "--manifest-only"), ("--with-edit-versions", "--edit-version", "3"),
+                      ("--edit-version", "1", "--manifest-only")]:
+            self.invoke("export", pid, str(path), *flags, status=2)
+            self.assertFalse(path.exists())
+        for i, (flags, labels) in enumerate([(["--edit-version", "1"], ["版本1"]),
+                                             (["--edit-version", "1", "--edit-version", "3"], ["版本3", "版本1"]),
+                                             (["--with-edit-versions"], ["版本3", "版本1"])]):
+            path = str(self.data_dir / f"named{i}.zip")
+            report = self.invoke("export", pid, path, *flags)
+            self.assertEqual([r["label"] for r in report["edit_versions"]], labels)
+            self.assertEqual(report["edit_versions"], self.invoke("inspect", path)["edit_versions"])
+            new = self.invoke("import", path)
+            self.assertEqual([r["label"] for r in self.invoke("edit-versions", new["id"])], labels)
+
     def test_changed_edit_after_planning_does_not_leave_a_partial_archive(self):
         pid = projects.save(record())["id"]
         filename = "clip.mp4"

@@ -6,10 +6,10 @@ from . import edit_drafts, editing, portable_assets
 _CLIP = {"source", "ref", "start", "end", "muted"}
 
 
-def pack(draft: dict, video_ids: list[str]) -> dict:
+def pack(draft: dict, video_ids: list[str], *, allow_empty: bool = False) -> dict:
     """Use the archive's one-based video numbering, including explicitly selected videos."""
     edit_drafts._validate(draft)
-    if not draft["clips"]:
+    if not draft["clips"] and not allow_empty:
         raise ValueError("当前项目没有可打包的剪辑片段。")
     if not isinstance(video_ids, list):
         raise ValueError("项目包的成片列表无效。")
@@ -31,11 +31,11 @@ def pack(draft: dict, video_ids: list[str]) -> dict:
     return dict(draft, clips=clips)
 
 
-def validate(edit: dict, assets: dict, video_count: int) -> list[str]:
+def validate(edit: dict, assets: dict, video_count: int, *, allow_empty: bool = False) -> list[str]:
     """Check the manifest without reading files. Return distinct library roots in cut order."""
     if (not isinstance(assets, dict) or type(video_count) is not int or video_count < 0
             or not isinstance(edit, dict) or not isinstance(edit.get("clips"), list)
-            or not 1 <= len(edit["clips"]) <= 16):
+            or not (0 if allow_empty else 1) <= len(edit["clips"]) <= 16):
         raise ValueError("项目包的剪辑草稿须包含 1–16 段视频。")
     # The header uses the same exact fields and constraints as an editable local draft.
     edit_drafts._validate(dict(edit, clips=[]))
@@ -61,7 +61,11 @@ def unpack(edit: dict, assets: dict, videos: list[dict]) -> dict:
     if not isinstance(videos, list):
         raise ValueError("项目包的成片列表无效。")
     validate(edit, assets, len(videos))
-    cache, clips = {}, []
+    return _bind(edit, assets, videos, {})
+
+
+def _bind(edit: dict, assets: dict, videos: list[dict], cache: dict) -> dict:
+    clips = []
     for i, item in enumerate(edit["clips"], 1):
         source, ref = item["source"], item["ref"]
         key = (source, ref)
@@ -86,3 +90,26 @@ def unpack(edit: dict, assets: dict, videos: list[dict]) -> dict:
 def check_ranges(edit: dict, assets: dict, videos: list[dict]) -> None:
     """Verify cuts against current media during export using the same clock as restoration."""
     unpack(edit, assets, videos)
+
+
+def validate_versions(versions: list[dict], assets: dict, video_count: int) -> list[str]:
+    """A named empty draft is meaningful, including an empty current cut above older versions."""
+    edit_drafts.validate_import_headers(versions)
+    roots = {}
+    for item in versions:
+        for aid in validate(item["draft"], assets, video_count, allow_empty=True):
+            roots[aid] = None
+    return list(roots)
+
+
+def unpack_versions(versions: list[dict], assets: dict, videos: list[dict]) -> list[dict]:
+    """Share one probe per file, while verifying every cut against the actual frame count."""
+    validate_versions(versions, assets, len(videos))
+    cache, local = {}, []
+    for item in versions:
+        try:
+            draft = _bind(item["draft"], assets, videos, cache)
+        except ValueError as exc:
+            raise ValueError(f"「{item['label'] or '当前剪辑'}」{exc}") from exc
+        local.append(dict(item, draft=draft))
+    return local

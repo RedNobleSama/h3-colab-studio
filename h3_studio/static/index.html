@@ -106,6 +106,16 @@
         <div id="packageEditSummary" aria-live="polite"></div>
         <div id="packageEditNote" class="muted"></div>
         <div id="packageEditExternal" class="refs-warn"></div>
+        <section id="packageVersions" class="hidden" aria-labelledby="packageVersionTitle">
+          <div class="package-overview">
+            <strong id="packageVersionTitle" aria-live="polite"></strong>
+            <label id="packageVersionAllRow" class="package-recipe">
+              <input type="checkbox" id="packageVersionAll" /> 全选
+            </label>
+          </div>
+          <div class="muted" id="packageVersionNote"></div>
+          <div id="packageVersionItems" class="package-list"></div>
+        </section>
         <div id="packageEditVideos" class="package-list"></div>
       </section>
       <section id="packageVideos" class="package-videos hidden" aria-labelledby="packageVideoCount">
