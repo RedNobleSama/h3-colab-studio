@@ -100,9 +100,60 @@ def _sd(rw: dict, req: dict) -> dict:
     return {"prompt": positive, "negative_prompt": _negative(pair.get("negative"))}
 
 
+def _action_plan(rw: dict, req: dict, settings: dict) -> dict:
+    """Fill only empty interaction notes and shared cut states on an existing storyboard."""
+    seconds = req.get("seconds")
+    if type(seconds) not in (int, float):
+        raise ValueError("请先核对分镜时长。")
+    schedule = storyboard.plan_frames(seconds)
+    count = len(schedule)
+    prompts = req["segment_prompts"]
+    if (not settings["action_logic"] or not isinstance(prompts, list) or len(prompts) != count
+            or not all(_text(value) for value in prompts)):
+        raise ValueError(f"请开启动作逻辑并补齐 {count} 段分镜描述。")
+    options = storyboard.continuity_options(req)
+    plan = storyboard.shot_plan(req, count)
+    existing = {
+        "shot_actions": action_logic.shot_actions(req, count),
+        "shot_states": plan.get("shot_states", [""] * (count + 1)),
+    }
+    if all(all(lines) for lines in existing.values()):
+        raise ValueError("动作和起止状态已填满。请先清空想重新补充的字段。")
+    data = {
+        "shots": [{"seconds": frames / config.FPS, "description": prompt} for frames, prompt in zip(schedule, prompts)],
+        "intentional_repeats": plan.get("intentional_repeats", []),
+        "action_notes": settings.get("action_notes", ""),
+        **options, **existing,
+    }
+    instructions = action_logic.instructions(settings) + storyboard.continuity_instructions(options) + f"""
+Fill the blanks of an existing storyboard. Do not rewrite the descriptions. Return one JSON object:
+"shot_actions" with {count} strings, one concrete interaction constraint per shot, and "shot_states"
+with {count + 1} strings for the opening, each shared boundary once, and the ending. Use only these keys.
+Each nonempty input entry is fixed. Return an empty string at its index. Fill every blank with
+a single line of Simplified Chinese under 60 characters. No dialogue, numbering, labels or markup.
+Place essential prerequisites before contact and show the intended result, with only the relevant
+step in each shot. A boundary is a visible state, not a new action. Track what is where and held
+by whom, which parts are joined, open or closed, and how much remains, only when relevant.
+Respect intentional_repeats (1-based shot numbers). For still scenes preserve the composition.
+Use no information from a later shot as if it had already happened."""
+    answer = _parse(_call(rw, instructions, data))
+    error = "AI 未按分镜数量补齐动作和起止状态。已保留原稿。"
+    if set(answer) != set(existing):
+        raise ValueError(error)
+    filled = {}
+    for key, lines in existing.items():
+        values = answer[key]
+        if not isinstance(values, list) or len(values) != len(lines) or any(not isinstance(v, str) for v in values):
+            raise ValueError(error)
+        filled[key] = [old or action_logic.note(_line(new, 180)) for old, new in zip(lines, values)]
+    return filled
+
+
 def _action(rw: dict, req: dict) -> dict:
     """A text-only suggestion. Never attach cast images, upload media or rewrite the story."""
     settings = action_logic.options(req)
+    if "segment_prompts" in req:
+        return _action_plan(rw, req, settings)
     idea = _text(req.get("prompt", ""))
     if not settings["action_logic"] or not idea:
         raise ValueError("请开启动作逻辑并先写下视频内容。")

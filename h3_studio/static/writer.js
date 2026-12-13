@@ -56,7 +56,8 @@ globalThis.studioWriter = (() => {
           destination(initial).title !== recipient.title) {
         throw new Error("内容或服务已变化，已保留你的修改。请重新生成提示词。");
       }
-      if (typeof result.prompt !== "string" || !result.prompt.trim()) throw new Error("AI 没有返回可用的提示词，请重试。");
+      const plan = initial.kind === "action" && initial.segment_prompts;
+      if (!plan && (typeof result.prompt !== "string" || !result.prompt.trim())) throw new Error("AI 没有返回可用的提示词，请重试。");
       apply(result);
     } catch (err) {
       error(err.message);
@@ -83,6 +84,9 @@ globalThis.studioWriter = (() => {
   }
 
   function disclose(req) {
+    if (req.kind === "action" && req.segment_prompts) {
+      return "全部分镜文字、时长、已有动作要求和起止状态、连续性设置及有意重复的段号（仅文字，不发送素材）";
+    }
     if (req.kind === "action") return "当前使用的描述或分镜、已有全片动作要求（仅文字）";
     const media = req.tray?.length || req.first_id || req.last_id;
     const extra = {batch: "和当前各行文字", segment: "、本段和相邻分镜、已填起止状态", shared: "和共用提示词",

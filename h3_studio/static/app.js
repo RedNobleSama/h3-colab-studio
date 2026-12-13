@@ -890,6 +890,7 @@ function setStoryboard(segments, source, plan) {
   if (segments) Object.assign(state.storyboard, globalThis.studioContinuity?.fields(plan));
   const list = $("storyboardList");
   list.innerHTML = "";
+  $("undoActionPlan").hidden = true;
   if (segments) {
     $("storyboardTitle").textContent = `分镜 · ${segments.length} 段（可编辑）`;
     $("storyboardRefs").classList.toggle("hidden", state.mode !== "ref");

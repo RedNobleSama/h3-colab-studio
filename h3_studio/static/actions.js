@@ -105,6 +105,55 @@ globalThis.studioActions = (() => {
       $("actionNotes").focus();
     });
   }
+  function readPlan() {
+    const board = state.storyboard;
+    if (!state.segmented || !enabled() || !board) return null;
+    const error = continuityError();
+    if (error) throw new Error(error);
+    const payload = collectRequestPayload();
+    if (board.source !== rewriteSource(payload)) {
+      throw new Error("分镜和当前设置不一致。请先核对并保留分镜，或重新分镜。");
+    }
+    const segment_prompts = board.segments.map(s => s.prompt);
+    if (segment_prompts.some(p => !p.trim())) throw new Error("请先写好每一段的描述。");
+    const plan = studioContinuity.fields(board);
+    if (plan.shot_actions?.every(Boolean) && plan.shot_states?.every(Boolean)) {
+      throw new Error("动作和起止状态已填满。请先清空想重新补充的字段。");
+    }
+    return {kind:"action", segment_prompts, seconds:payload.seconds, action_notes:payload.action_notes,
+      ...continuityFields(), ...plan};
+  }
+  function put(input, value) {
+    input.value = value;
+    input.dispatchEvent(new Event("input", {bubbles:true}));
+  }
+  function applyPlan(result) {
+    const count = state.storyboard.segments.length;
+    const changes = [];
+    for (const [key, prefix, size] of [["shot_actions", "shotInteraction", count], ["shot_states", "shotState", count + 1]]) {
+      const values = result[key];
+      const error = "AI 未按分镜数量补齐动作和起止状态。已保留原稿。";
+      if (!Array.isArray(values) || values.length !== size) throw new Error(error);
+      for (let i = 0; i < size; i++) {
+        const input = $(prefix + i), text = values[i];
+        if (!input) throw new Error(error);
+        if (input.value.trim()) continue;
+        if (typeof text !== "string" || !text.trim() || Array.from(text).length > 180 || invalid(text)) throw new Error(error);
+        changes.push({input, text});
+      }
+    }
+    // Validate the complete response before modifying even the first blank.
+    for (const {input, text} of changes) {
+      const previous = input.value;
+      put(input, text);
+      input.dataset.actionFill = previous;
+    }
+    $("undoActionPlan").hidden = !changes.length;
+    changes[0]?.input.focus();
+  }
+  function undoPlan() {
+    for (const input of $("storyboardList").querySelectorAll("[data-action-fill]")) put(input, input.dataset.actionFill);
+  }
   function init() {
     $("guideActions").onclick = () => {
       $("guideDialog").close();
@@ -116,6 +165,13 @@ globalThis.studioActions = (() => {
     };
     $("checkActions").onclick = check;
     $("writeActions").onclick = write;
+    $("fillActionPlan").onclick = () => studioWriter.compose($("fillActionPlan"), readPlan,
+      "分镜中空白的本段要求、起点和终点", applyPlan);
+    $("undoActionPlan").onclick = undoPlan;
+    $("storyboardList").addEventListener("input", event => {
+      delete event.target.dataset.actionFill;
+      $("undoActionPlan").hidden = !$("storyboardList").querySelector("[data-action-fill]");
+    });
     $("actionLogic").onchange = $("actionNotes").oninput = () => {
       refresh();
       updateStoryboardWarning();

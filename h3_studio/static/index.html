@@ -511,6 +511,11 @@
             <button id="keepStoryboard" class="btn-link">保留分镜并应用当前设置</button>
           </div>
           <div class="muted" id="shotSummary" role="status"></div>
+          <div class="action-tools" id="shotActionTools">
+            <button class="btn-link" id="fillActionPlan">AI 补齐动作与起止状态</button>
+            <span class="muted">只填空白，保留已有分镜</span>
+            <button class="btn-link" id="undoActionPlan" hidden>撤销未改动的补全</button>
+          </div>
           <div id="storyboardList" class="storyboard-list"></div>
         </div>
 

@@ -54,6 +54,47 @@ class LocalRules(unittest.TestCase):
             self.assertNotIn("point of arrival", logic.analyze(text, {})["cue"])
         self.assertTrue(logic.analyze("倒入牛奶。", {})["warnings"])
 
+    def test_transfer_target_is_not_the_surface_under_a_vessel_or_a_negated_location(self):
+        for text in ("咖啡粉直接倒在台子上了", "粉末落在地面上啦。", "把豆子往地上倒。", "油滴落在桌面。",
+                     "They pour paint on the floor.", "Pour milk onto the counter."):
+            with self.subTest(text=text):
+                self.assertIn("平面", str(logic.analyze(text, {})["warnings"]))
+        for text in ("不要倒在台面上。", "倒入瓶子。", "倒入量杯，不要洒到桌上。", "他把糖倒进碗里，再放在桌上。",
+                     "Pour into a glass on the counter.", "Pour into the mug and set it down on the table."):
+            with self.subTest(text=text):
+                self.assertFalse(logic.analyze(text, {})["warnings"])
+        report = logic.analyze("把水倒进量杯后放到桌面上。", {})
+        self.assertIn("核对落点 · 量杯", report["hints"])
+        self.assertNotIn("桌面", report["cue"])
+
+    def test_separate_transfers_do_not_share_a_single_inferred_destination(self):
+        for prompt in ("倒出一些粉，接着把水倒进壶里。", "先倒出黄粉再把水倒进壶里。",
+                       "Pour out some powder. Then pour water into a kettle."):
+            report = logic.analyze(prompt, {})
+            self.assertIn("多次转移", str(report["warnings"]))
+            self.assertNotIn("point of arrival", report["cue"])
+        two = logic.analyze("把油倒进锅里，再把酱汁倒入碗中。", {})
+        self.assertIn("each transfer separately", two["cue"])
+        self.assertFalse(two["warnings"])
+        one = logic.analyze("倒出蜂蜜，流进碗里。", {})
+        self.assertFalse(one["warnings"])
+        self.assertNotIn("separately", one["cue"])
+        self.assertIn("碗里", one["cue"])
+        self.assertNotIn("point of arrival", logic.analyze("倒入红杯子放回桌面上。", {})["cue"])
+        self.assertNotIn("开合", str(logic.analyze("Close-up of the open door.", {})["hints"]))
+        self.assertNotIn("物料去向", str(logic.analyze("大树倒下了。", {})["hints"]))
+
+    def test_catching_in_flight_is_distinct_from_a_handoff_and_consumption_requires_contact(self):
+        for text in ("她扔出书，他伸手接住。", "小狗接住球。", "He caught the ball."):
+            with self.subTest(text=text):
+                cue = logic.analyze(text, {})["cue"]
+                self.assertIn("after release", cue)
+                self.assertNotIn("handoff", cue)
+        self.assertIn("handoff", logic.analyze("把球递给他，他接稳了。", {})["cue"])
+        for text in ("他拿起来喝了一口。", "She takes a bite.", "她抿了一口水。"):
+            self.assertIn("lips", logic.analyze(text, {})["cue"])
+        self.assertNotIn("receiv", logic.analyze("她做出后空翻。", {})["cue"])
+
     def test_dialogue_metadata_soundtrack_and_ambiguous_words_do_not_trigger_actions(self):
         for text in ("他摔倒在地。", "她看着倒影。", "反倒是他先笑了。", "Her hand touches the handle.",
                      "The open door of an empty cabin.", "A mountain stream flows gently.",
@@ -187,6 +228,54 @@ class ActionPipeline(StudioTestCase):
         self.assertNotIn("visible cause and effect", self.model.call_args.args[2])
         drafts.generate(dict(self.base, kind="description", mode="image", consent=True, expected_provider="gemini"))
         self.assertNotIn("visible cause and effect", self.model.call_args.args[2])
+
+    def test_fill_existing_board_uses_one_text_request_and_preserves_locked_notes_and_boundaries(self):
+        config.save_config({"rewriter": {"vision_provider": "openai", "vision_model": "not-the-text-service"}})
+        req = dict(kind="action", consent=True, expected_provider="gemini", seconds=30, mode="ref",
+                   colab_url=URL, tray=[{"id": "hidden-source"}], character_id="hidden-person", prompt="hidden-story",
+                   segment_prompts=["引出包裹", "递给乙", "乙离开"], action_notes="只传一个包裹",
+                   shot_actions=["贴有标签", "", ""], shot_states=["", "甲持包裹", "", ""],
+                   continuity_notes="保持方向", intentional_repeats=[2])
+        actions = ["换掉已有的标签", "乙先接稳，甲才松手", "乙双手托稳"]
+        states = ["包裹放在桌上", "错误状态", "乙拿稳，甲双手空着", "乙抱着包裹离开"]
+        self.model.return_value = json.dumps(dict(shot_actions=actions, shot_states=states))
+        result = drafts.generate(req)
+        self.assertEqual(result, dict(shot_actions=["贴有标签", *actions[1:]],
+                                      shot_states=[states[0], "甲持包裹", *states[2:]]))
+        self.model.assert_called_once()
+        system, parts = self.model.call_args.args[2:4]
+        self.assertIn("visible cause and effect", system)
+        self.assertEqual([p[0] for p in parts], ["text"])
+        self.assertNotIn("hidden-", str(parts))
+        self.assertNotIn(URL, str(parts))
+        data = json.loads(parts[0][1])
+        self.assertEqual(data["shot_states"], req["shot_states"])
+        self.assertEqual(data["intentional_repeats"], [2])
+        self.assertEqual(data["continuity_notes"], "保持方向")
+        self.assertEqual(data["action_notes"], "只传一个包裹")
+        self.assertEqual([p["description"] for p in data["shots"]], req["segment_prompts"])
+        self.assertEqual([p["seconds"] for p in data["shots"]], [10, 10, 10])
+        self.assertFalse(self.worker.mock_calls)
+        self.assertEqual(jobs.list_jobs(), [])
+
+    def test_invalid_or_already_complete_board_never_calls_the_model_or_returns_partial_notes(self):
+        req = dict(kind="action", consent=True, expected_provider="gemini", seconds=20, segment_prompts=["拿起", "放下"])
+        for change in (dict(action_logic=False), dict(seconds=15), dict(seconds=30), dict(shot_actions=["one"]),
+                       dict(segment_prompts=["a", " "]), dict(segment_prompts=["a", 1]), dict(shot_states=["a"]),
+                       dict(shot_states=["开场", "手中", "桌面"], shot_actions=["抓稳", "轻放"])):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                drafts.generate(req | change)
+        self.model.assert_not_called()
+        complete = dict(shot_actions=["稳稳拿起", "平稳放下"], shot_states=["空手", "手中", "桌面"])
+        for change in (dict(shot_actions=["错位"]), dict(shot_states=["", "手中", "桌面"]), dict(prompt="override"),
+                       dict(shot_actions=["<d>台词</d>", "调整"]), dict(shot_states=["x", None, "z"]),
+                       dict(shot_states=["x", "＠图片 １", "z"]), dict(shot_actions=["a\nb", "c"])):
+            self.model.return_value = json.dumps(complete | change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                drafts.generate(req)
+        self.model.return_value = json.dumps(complete)
+        self.assertEqual(drafts.generate(req), complete)
+        self.assertFalse(self.worker.mock_calls)
 
     def test_ai_shot_constraints_validated_independently_and_scoped_to_the_correct_clip(self):
         notes = ["量杯保持直立", "只在碗上方倾斜", "碗里只留一份"]
