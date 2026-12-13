@@ -40,8 +40,9 @@ class TestSDNotebook(unittest.TestCase):
         path.write_bytes(b"?" * len(path.name) if path.name in self.corrupt else path.name.encode())
         return str(path)
 
-    def install(self, **flags):
+    def install(self, profile="自定义", **flags):
         source = build_notebook.CELLS[2]["source"].replace("/content", self.root.as_posix())
+        source = source.replace('MODEL_PROFILE = "自定义"', f'MODEL_PROFILE = "{profile}"')
         for flag, enabled in flags.items():
             source = source.replace(f"{flag} = {not enabled} ", f"{flag} = {enabled} ")
         for name, (size, digest) in CHECKPOINTS.items():
@@ -63,6 +64,17 @@ class TestSDNotebook(unittest.TestCase):
         fresh = build_notebook.build(self.root / "worker.ipynb")
         notebook = build_notebook.COLAB_DIR / "H3_Colab_Worker.ipynb"
         self.assertEqual(fresh.read_bytes(), notebook.read_bytes())
+
+    def test_only_picture_and_sd_video_presets_keep_downloads_incremental(self):
+        picture = self.install("只生图 · SDXL", INSTALL_SD15=True)
+        self.assertEqual([line[1] for line in picture["MODEL_LIST"]], [XL])
+        self.assertEqual(picture["H3_STARTUP_REPORT"]["models"]["downloaded_bytes"], len(XL))
+        movie = self.install("SDXL 人物到 H3 视频")
+        self.assertEqual(len(movie["MODEL_LIST"]), 13)
+        self.assertEqual(movie["H3_STARTUP_REPORT"]["models"]["reused_bytes"], len(XL))
+        self.assertEqual(len(self.downloads), 13)
+        with self.assertRaisesRegex(ValueError, "预设"):
+            self.install("incorrect")
 
     def test_default_and_incremental_download(self):
         state = self.install()

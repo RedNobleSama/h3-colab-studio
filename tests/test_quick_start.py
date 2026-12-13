@@ -207,6 +207,7 @@ class TestQuickStart(unittest.TestCase):
         self.tunnel_link = "https://replacement.trycloudflare.com"
         self.run_cell()
         self.assertEqual(self.active["tunnel_url"], self.tunnel_link)
+        self.assertEqual(self.active["H3_STARTUP_REPORT"]["service"], "tunnel")
         self.assertEqual(self.active["_worker_token"], token)
         self.assertIs(self.active["comfy_proc"], worker)
         worker.terminate.assert_not_called()
@@ -261,8 +262,32 @@ class TestQuickStart(unittest.TestCase):
         self.git.reset_mock()
         self.download.reset_mock()
 
+    def test_preset_overrides_manual_flags_and_ignores_unused_changes_while_busy(self):
+        self.source = self.source.replace('MODEL_PROFILE = "自定义"', 'MODEL_PROFILE = "仅 H3 增强视频"')
+        self.run_cell()
+        self.assertEqual(self.download.call_count, 12)
+        self.assertEqual(self.active["H3_STARTUP_REPORT"]["profile"], "仅 H3 增强视频")
+        self.queue["queue_running"] = [[1, "paid"]]
+        self.source = self.source.replace("INSTALL_IMAGE = False ", "INSTALL_IMAGE = True ")
+        self.run_cell()
+        self.assertEqual(self.active["H3_STARTUP_REPORT"]["service"], "reused")
+        self.assertEqual(self.download.call_count, 12)
+        self.source = self.source.replace('MODEL_PROFILE = "仅 H3 增强视频"', 'MODEL_PROFILE = "只生图 · SDXL"')
+        with self.assertRaisesRegex(RuntimeError, "未重启"):
+            self.run_cell()
+        self.active["comfy_proc"].terminate.assert_not_called()
+        self.assertEqual(self.download.call_count, 12)
+
     def test_cold_start_new_vm_then_live_reconnect(self):
         self.run_cell()
+        report = self.active["H3_STARTUP_REPORT"]
+        self.assertEqual(report["environment"]["action"], "install")
+        self.assertEqual(report["environment"]["backup"], "saved")
+        self.assertIn("没有环境备份", report["environment"]["reason"])
+        self.assertEqual(report["models"]["downloaded_bytes"], 4 * len(b"small fixture"))
+        self.assertEqual(report["service"], "started")
+        for secret in (self.active["_worker_token"], "hf-private", self.tunnel_link):
+            self.assertNotIn(secret, json.dumps(report))
         self.assertEqual(self.download.call_count, 4)
         self.assertEqual(self.git.call_count, 4)
         self.assertTrue(self.archive.is_file())
@@ -283,6 +308,12 @@ class TestQuickStart(unittest.TestCase):
         self.assertEqual(len(weights), 4)
         self.assertTrue(all(p.is_symlink() for p in weights))
         self.assertIn("已从 Drive 恢复环境", self.log.getvalue())
+        report = self.active["H3_STARTUP_REPORT"]
+        self.assertEqual(report["environment"]["action"], "restore")
+        self.assertEqual(report["models"]["downloaded_bytes"], 0)
+        self.assertEqual(report["models"]["reused_bytes"], 4 * len(b"small fixture"))
+        self.assertEqual({item["source"] for item in report["models"]["files"]}, {"linked"})
+        self.assertGreaterEqual(report["run_seconds"], 0)
         self.assertEqual(self.drive.mount.call_count, 2)
         token = self.active["_worker_token"]
         with patch("urllib.request.build_opener") as opener:
@@ -290,6 +321,7 @@ class TestQuickStart(unittest.TestCase):
             self.run_cell()
         self.assertEqual(self.active["_worker_token"], token)
         self.assertIn("复用当前", self.log.getvalue())
+        self.assertEqual(self.active["H3_STARTUP_REPORT"]["service"], "reused")
         self.assertEqual(self.drive.mount.call_count, 2)
         self.assertEqual(self.process.call_count, 4)
         self.assertEqual(self.output.eval_js.call_count, 2)
@@ -299,6 +331,7 @@ class TestQuickStart(unittest.TestCase):
         self.fresh_vm()
         self.archive.write_bytes(b"truncated")
         self.run_cell()
+        self.assertIn("备份大小不符", self.active["H3_STARTUP_REPORT"]["environment"]["reason"])
         self.assertEqual(self.git.call_count, 4)
         self.download.assert_not_called()
         self.assertGreater(self.archive.stat().st_size, 16)

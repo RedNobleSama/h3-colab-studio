@@ -1110,7 +1110,7 @@ async function doRewrite() {
   const replace = state.segmented && state.storyboard;
   let recipient;
   try {
-    recipient = globalThis.studioWriter.destination();
+    recipient = globalThis.studioWriter.destination(collectRequestPayload());
   } catch (error) {
     return toast(error.message, "err");
   }
@@ -1136,7 +1136,7 @@ async function doRewrite() {
     const res = await api("/api/rewrite", { method: "POST", body: JSON.stringify({
       ...payload, ...recipient.params, ...(blank ? {from_scratch:true} : {}),
     }) });
-    if (project !== state.projectId || recipient.title !== globalThis.studioWriter.destination().title ||
+    if (project !== state.projectId || recipient.title !== globalThis.studioWriter.destination(payload).title ||
         source !== rewriteSource(collectRequestPayload()) || text !== $("finalPromptInput").value ||
         previous !== JSON.stringify(state.storyboard)) {
       status.textContent = "创作内容已变化，已保留你的修改。请重新请求改写或分镜。";
@@ -1172,7 +1172,7 @@ async function doRewrite() {
 
 function confirmDirector(payload) {
   if (!payload.segmented || !$("autoDirectInput").checked) return true;
-  const {title, params} = globalThis.studioWriter.destination();
+  const {title, params} = globalThis.studioWriter.destination({kind: "director"});
   const {expected_provider: provider, expected_model: model, expected_url: url} = params;
   if (!model?.trim()) throw new Error("请先在「设置」中填写支持看图的模型名称。");
   const count = segmentCount(payload.seconds) - 1;
@@ -1883,6 +1883,9 @@ function openSettings() {
   state.clearOpenaiKey = false;
   $("autoFree").checked = !!state.config.auto_free_on_switch;
   $("setProvider").value = rw.provider || "gemini";
+  $("setVisionProvider").value = rw.vision_provider || "same";
+  $("setVisionModel").value = rw.vision_model || "";
+  $("visionTestMsg").textContent = "";
   $("setGeminiKey").value = "";
   $("setGeminiModel").value = rw.gemini?.model || "gemini-2.5-flash";
   $("geminiKeyPill").textContent = rw.gemini?.has_key ? "✓ 已保存 Key" : "未设置 Key";
@@ -1905,6 +1908,8 @@ async function saveSettings() {
     auto_free_on_switch: !!$("autoFree").checked,
     rewriter: {
       provider: $("setProvider").value,
+      vision_provider: $("setVisionProvider").value || "same",
+      vision_model: $("setVisionModel").value.trim(),
       gemini: {
         api_key: state.clearGeminiKey ? "__CLEAR__" : $("setGeminiKey").value,
         model: $("setGeminiModel").value.trim(),
@@ -1922,27 +1927,48 @@ async function saveSettings() {
   toast("设置已保存", "ok");
 }
 
-async function testLlm(provider) {
-  const msgEl = provider === "gemini" ? $("geminiTestMsg") : $("openaiTestMsg");
+function testConfig(provider, vision) {
+  if (vision) provider = $("setVisionProvider").value === "same" ? $("setProvider").value : $("setVisionProvider").value;
+  const conf = provider === "gemini"
+    ? {api_key: state.clearGeminiKey ? "__CLEAR__" : $("setGeminiKey").value, model: $("setGeminiModel").value.trim()}
+    : {base_url: $("setOpenaiBase").value.trim(),
+      api_key: state.clearOpenaiKey ? "__CLEAR__" : $("setOpenaiKey").value, model: $("setOpenaiModel").value.trim()};
+  if (vision && $("setVisionProvider").value !== "same") conf.model = $("setVisionModel").value.trim() || conf.model;
+  return {provider, conf};
+}
+
+async function testLlm(provider, vision = false) {
+  const msgEl = vision ? $("visionTestMsg") : provider === "gemini" ? $("geminiTestMsg") : $("openaiTestMsg");
+  const button = vision ? $("btnTestVision") : provider === "gemini" ? $("btnTestGemini") : $("btnTestOpenai");
+  if (button.disabled) return;
+  const request = testConfig(provider, vision);
+  const {conf} = request;
+  if (!conf.model) return toast("请先填写需要测试的模型名称。", "err");
+  const to = [request.provider === "gemini" ? "Google Gemini" : conf.base_url, conf.model].join(" · ");
+  if (!confirm("将向 " + to + (vision ? " 发送本机生成的测试色条" : " 发送一条短消息并获取模型列表") +
+      "，可能产生费用。确认测试吗？")) return;
+  button.disabled = true;
   msgEl.className = "test-msg";
   msgEl.textContent = "测试连接中...";
   try {
-    const conf =
-      provider === "gemini"
-        ? { api_key: state.clearGeminiKey ? "__CLEAR__" : $("setGeminiKey").value, model: $("setGeminiModel").value.trim() }
-        : {
-            base_url: $("setOpenaiBase").value.trim(),
-            api_key: state.clearOpenaiKey ? "__CLEAR__" : $("setOpenaiKey").value,
-            model: $("setOpenaiModel").value.trim(),
-          };
-    const res = await api("/api/rewriter/test", { method: "POST", body: JSON.stringify({ provider, conf }) });
+    const res = await api("/api/rewriter/test", {method:"POST", body:JSON.stringify({...request, vision, consent:true})});
+    if (JSON.stringify(request) !== JSON.stringify(testConfig(provider, vision))) {
+      msgEl.textContent = "设置已变化，请重新测试。";
+      return;
+    }
     msgEl.className = "test-msg ok";
-    msgEl.textContent = `✓ 验证通过 (${res.ms}ms，返回: ${res.reply})，获取到 ${res.models.length} 个模型`;
+    if (vision) {
+      msgEl.textContent = `✓ ${conf.model} 识别了测试色条（${res.ms} ms）。实际分镜仍需核对。`;
+      return;
+    }
+    msgEl.textContent = `✓ 文字请求通过（${res.ms} ms），获取到 ${res.models.length} 个模型。看图能力请单独测试。`;
     const dl = $(provider === "gemini" ? "geminiModelsList" : "openaiModelsList");
     dl.innerHTML = res.models.map((m) => `<option value="${escapeHtml(m)}"></option>`).join("");
   } catch (e) {
     msgEl.className = "test-msg err";
     msgEl.textContent = `✗ ${e.message}`;
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -2118,6 +2144,7 @@ function init() {
   $("btnClearOpenaiKey").addEventListener("click", () => { state.clearOpenaiKey = true; $("setOpenaiKey").value = ""; $("openaiKeyPill").textContent = "保存后将清除"; });
   $("btnTestGemini").addEventListener("click", () => testLlm("gemini"));
   $("btnTestOpenai").addEventListener("click", () => testLlm("openai"));
+  $("btnTestVision").addEventListener("click", () => testLlm(null, true));
   $("btnSyncGuides").addEventListener("click", async () => {
     const btn = $("btnSyncGuides");
     btn.disabled = true;

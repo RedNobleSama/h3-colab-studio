@@ -237,7 +237,7 @@ def generate(req: dict) -> dict:
     """Resolve the provider from local settings only, before reading any source images."""
     if not isinstance(req, dict) or req.get("consent") is not True:
         raise ValueError("请先确认发送内容和改写服务。")
-    cfg = config.load_config()
+    cfg = jobs.prompt_config(config.load_config(), req, draft=True)
     rw = cfg["rewriter"]
     provider = rw["provider"]
     rewriter.check_destination(rw, req)

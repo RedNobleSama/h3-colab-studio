@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import io
 import json
 import re
+import secrets
 import time
 import urllib.error
 import urllib.parse
@@ -23,6 +25,24 @@ GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta"
 HF_GUIDE_BASE = "https://huggingface.co/MiniMaxAI/MiniMax-H3/resolve/main/docs"
 _DEEPSEEK_FLASH = {"deepseek-flash", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp"}
 BILLING_ERROR = "改写服务返回 HTTP 402，请检查 API 账户余额和计费状态，或在设置中切换改写服务。"
+RATE_ERROR = "改写服务返回 HTTP 429，已达到调用限制。请稍后手动重试，或检查服务配额。"
+TIMEOUT_ERROR = "改写服务响应超时，可能已计费。请先核对服务用量，确认后再手动重试。"
+CONNECTION_ERROR = "与改写服务的连接中断，请检查网络和接口地址。已停止请求，请核对后手动重试。"
+SAFE_ERRORS = (BILLING_ERROR, RATE_ERROR, TIMEOUT_ERROR, CONNECTION_ERROR)
+
+
+def for_vision(rw: dict) -> dict:
+    """Route a visual request once, without changing the text provider or its key."""
+    provider = rw.get("vision_provider", "same")
+    if provider == "same":
+        return rw
+    if provider not in ("gemini", "openai") or not isinstance(rw.get(provider), dict):
+        raise ValueError("请在设置中配置看图模型。")
+    model = (rw.get("vision_model") or "").strip()
+    conf = dict(rw[provider])
+    if model:
+        conf["model"] = model
+    return {**rw, "provider": provider, provider: conf}
 
 GUIDE_FILES = {
     "ref": "VIDEO_PROMPT_WRITING_GUIDE_ref_en.md",
@@ -325,9 +345,19 @@ def _http_json(url: str, payload: dict[str, Any] | None = None, headers: dict[st
         if exc.code == 402:
             exc.close()
             raise RuntimeError(BILLING_ERROR) from None
-        if exc.code in (500, 502, 503) and retries > 0:
+        if exc.code == 429:
+            exc.close()
+            raise RuntimeError(RATE_ERROR) from None
+        if exc.code in (408, 504):
+            exc.close()
+            raise RuntimeError(TIMEOUT_ERROR) from None
+        if exc.code in (500, 502, 503) and retries > 0 and payload is None:
+            exc.close()
             time.sleep(2.5)
             return _http_json(url, payload, headers, timeout, retries - 1)
+        if exc.code >= 500:
+            exc.close()
+            raise RuntimeError(f"改写服务返回 HTTP {exc.code}，服务暂不可用。请核对用量后手动重试。") from None
         detail = exc.read().decode("utf-8", "replace")
         try:
             parsed = json.loads(detail)
@@ -339,7 +369,11 @@ def _http_json(url: str, payload: dict[str, Any] | None = None, headers: dict[st
             pass
         raise RuntimeError(f"LLM HTTP {exc.code}：{str(detail)[:600]}") from exc
     except urllib.error.URLError as exc:
-        raise RuntimeError(f"无法连接 LLM 接口：{exc.reason}") from exc
+        raise RuntimeError(TIMEOUT_ERROR if isinstance(exc.reason, TimeoutError) else CONNECTION_ERROR) from None
+    except TimeoutError:
+        raise RuntimeError(TIMEOUT_ERROR) from None
+    except (http.client.HTTPException, OSError):
+        raise RuntimeError(CONNECTION_ERROR) from None
 
 
 def check_destination(rw: dict[str, Any], request: dict[str, Any]) -> None:
@@ -657,7 +691,8 @@ def rewrite_sd_prompt(
     return result
 
 
-def test_provider(cfg: dict[str, Any], provider: str, override: dict[str, Any] | None = None) -> dict[str, Any]:
+def test_provider(cfg: dict[str, Any], provider: str, override: dict[str, Any] | None = None, *,
+                  vision: bool = False) -> dict[str, Any]:
     if provider not in ("gemini", "openai"):
         raise ValueError(f"不支持的改写后端：{provider}")
     conf = dict(cfg["rewriter"].get(provider) or {})
@@ -677,6 +712,20 @@ def test_provider(cfg: dict[str, Any], provider: str, override: dict[str, Any] |
         elif v not in ("", None):
             conf[k] = v
     rw = {"temperature": 0.2, "top_p": 0.9}
+    if vision:
+        # A random pattern distinguishes a multimodal reply from a generic "OK".
+        colors = {"R": "#ff0000", "B": "#0000ff", "Y": "#ffff00", "G": "#00ff00"}
+        answer = "".join(secrets.SystemRandom().sample(list(colors), 4))
+        picture = Image.new("RGB", (256, 96))
+        for i, letter in enumerate(answer):
+            picture.paste(colors[letter], (i * 64, 0, (i + 1) * 64, 96))
+        question = "Read four vertical stripes from left to right. R=red B=blue Y=yellow G=green. Return only four letters."
+        call = _call_gemini if provider == "gemini" else _call_openai
+        started = time.monotonic()
+        reply = call(conf, rw, "", [("text", question), ("image", picture)], max_tokens=256)
+        if re.sub(r"[\s,，.。-]", "", reply).upper() != answer:
+            raise ValueError("未能正确识别测试色条，请核对模型名称和看图能力。文字功能可单独验证。")
+        return {"ok": True, "vision": True, "ms": int((time.monotonic() - started) * 1000)}
     ping = [("text", "Reply with the single word OK.")]
     t0 = time.time()
     models: list[str] = []

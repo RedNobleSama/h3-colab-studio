@@ -52,6 +52,35 @@ class TestDrafts(StudioTestCase):
         self.assertNotIn("private", str(payload))
         self.assertEqual(json.loads(payload["contents"][0]["parts"][0]["text"])["shot_seconds"], [10, 10, 10])
 
+    def test_media_and_text_use_separately_confirmed_services(self):
+        cfg = config.save_config({"rewriter": {
+            "provider": "openai", "vision_provider": "gemini", "vision_model": "visual-test",
+            "openai": {"model": "writing", "base_url": "https://test.invalid/v1", "api_key": "text-only"}}})
+        photo = self.data_dir / "still.png"
+        Image.new("RGB", (64, 48), "green").save(photo)
+        asset = jobs.add_asset_file(photo)
+        visual = dict(mode="ref", tray=[{"id": asset["id"]}], prompt="打开窗户", expected_model="visual-test")
+        self.answer("走到窗边。")
+        self.write("description", **visual)
+        url, data, headers = self.http.call_args.args
+        self.assertIn("/visual-test:", url)
+        self.assertNotIn("text-only", str(headers))
+        self.assertIn("inline_data", str(data))
+        self.http.reset_mock()
+        consent = dict(expected_provider="openai", expected_model="writing", expected_url="https://test.invalid/v1")
+        with self.assertRaisesRegex(ValueError, "服务已改变"):
+            self.write("description", **{**visual, **consent})
+        self.http.assert_not_called()
+        self.http.return_value = {"choices": [{"message": {"content": "走到窗边。"}}]}
+        self.write("description", **consent)
+        self.assertEqual(self.http.call_args.args[1]["model"], "writing")
+        self.assertNotIn("image_url", str(self.http.call_args.args))
+        self.assertEqual(cfg["rewriter"]["provider"], "openai")
+        with patch.object(jobs, "list_assets", return_value=[{"id": "voice", "kind": "audio"}]):
+            self.assertIs(jobs.prompt_config(cfg, dict(mode="ref", tray=["voice"])), cfg)
+        for kind in ("retake", "trigger", "negative"):
+            self.assertIs(jobs.prompt_config(cfg, dict(kind=kind), draft=True), cfg)
+
     def test_images_from_library_and_preserved_mentions(self):
         photo = self.data_dir / "portrait.png"
         Image.new("RGB", (64, 48), "green").save(photo)

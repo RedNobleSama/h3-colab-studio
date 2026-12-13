@@ -149,8 +149,25 @@ def _source_ignore(source):
     return ignore
 
 
-def prepare(root, cache, pins, cuda, rebuild, installer):
+def _cache_miss(archive, key):
+    """Give a hint only. Restore always performs its own full validation."""
+    if not archive.is_file():
+        return "Drive 上没有环境备份，首次使用或备份已移走"
+    index = archive.with_name(archive.name + ".json")
+    try:
+        if not index.is_symlink() and index.stat().st_size <= 32768:
+            meta = json.loads(index.read_text(encoding="utf8"))
+            if isinstance(meta, dict) and meta.get("key") and meta["key"] != key:
+                return "Colab 基础环境、节点固定版本、安装路径或安装程序已变化"
+    except (OSError, ValueError):
+        pass
+    return "Drive 环境索引缺失、损坏或与备份大小不符"
+
+
+def prepare(root, cache, pins, cuda, rebuild, installer, *, report=None):
+    report = {} if report is None else report
     if cache is None:
+        report.update(action="install", reason="未启用环境持久化，下次可开启 PERSIST_STUDIO")
         comfy = root / "ComfyUI"
         if (comfy / ".h3-managed-source").exists():
             comfy = root / "H3-Classic-ComfyUI"
@@ -170,6 +187,7 @@ def prepare(root, cache, pins, cuda, rebuild, installer):
     local = not rebuild and _valid(home, key, pins)
     created = False
     if local:
+        report.update(action="local", reason="当前实例环境自检通过")
         print("✅ 沿用当前实例的 Python 环境和节点，跳过安装。")
     else:
         # Only replace the disposable installer-owned directory. The user's
@@ -177,16 +195,24 @@ def prepare(root, cache, pins, cuda, rebuild, installer):
         if home.exists():
             shutil.rmtree(home)
         hit = False
+        reason = "已勾选 REBUILD_ENV，完成后请取消勾选"
         if not rebuild:
             try:
                 print("正在检查 Drive 环境缓存…")
                 if restore_tree(archive, home, key):
                     hit = (home / marker).is_file() and _valid(home, key, pins)
+                    reason = "备份恢复后未通过运行检查"
+                else:
+                    reason = _cache_miss(archive, key)
             except (OSError, ValueError) as exc:
+                reason = "备份读取或完整性校验失败，请检查 Drive 挂载和剩余空间"
                 print(f"⚠️ 环境缓存不可用，将重新安装。{exc}")
         if hit:
+            report.update(action="restore", reason="Drive 环境匹配并通过自检")
             print("✅ 已从 Drive 恢复环境、ComfyUI 节点和隧道程序，跳过 Git 和 pip。")
         else:
+            report.update(action="install", reason=reason)
+            print(f"[环境] {reason}")
             if home.exists():
                 shutil.rmtree(home)
             home.mkdir()
@@ -199,8 +225,10 @@ def prepare(root, cache, pins, cuda, rebuild, installer):
             print("正在将环境写入私人 Drive，模型缓存单独保存…")
             save_tree(home, archive, key, exclude=("source/models", "source/input", "source/output",
                                                    "source/user", "source/temp"))
+            report["backup"] = "saved"
             print(f"✅ 已保存环境 {archive.stat().st_size / 2**30:.2f} GiB。")
     except (OSError, ValueError) as exc:
+        report["backup"] = "failed"
         print(f"⚠️ 环境未能备份到 Drive，当前实例仍可使用。请检查空间和挂载。{exc}")
     revisions = json.loads((home / "ready.json").read_text())["revisions"]
     return _activate(root, home, revisions, key, force=not local)

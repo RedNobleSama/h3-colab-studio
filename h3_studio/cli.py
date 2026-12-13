@@ -320,7 +320,7 @@ def _cmd_rewrite(args: argparse.Namespace) -> int:
         raise ValueError("--with-negative 仅适用于 --mode image 且 --engine 为 sdxl 或 sd15。")
     req = _build_request(args)
     if args.with_negative:
-        rw = load_config()["rewriter"]
+        rw = jobs.prompt_config(load_config(), req)["rewriter"]
         req.update(kind="pair", consent=True, expected_provider=rw["provider"],
                    expected_model=rw[rw["provider"]].get("model"), expected_url=rw["openai"]["base_url"])
         pair = drafts.generate(req)

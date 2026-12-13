@@ -77,7 +77,7 @@ def _sample_cut(path: Path, frames: int, width: int, height: int, side: int) -> 
 
 def director_target(cfg: dict) -> dict[str, str]:
     """Public service identity only. Never persist credentials or a client-supplied object."""
-    rw = cfg["rewriter"]
+    rw = rewriter.for_vision(cfg["rewriter"])
     provider = rw.get("provider")
     if provider not in ("gemini", "openai"):
         raise ValueError("请在设置中选择支持图片的改写服务。")
@@ -139,7 +139,7 @@ def suggest_next(job: dict[str, Any], cfg: dict[str, Any], *,
     if any(type(n) is not int or n < 1 for n in (frames, target, width, height)):
         raise ValueError("分段时长或画面尺寸无效，请检查任务。")
 
-    rw = cfg.get("rewriter") or {}
+    rw = rewriter.for_vision(cfg.get("rewriter") or {})
     provider = rw.get("provider", "gemini")
     if provider not in ("gemini", "openai"):
         raise ValueError("请在设置中选择支持图片的改写服务。")
@@ -177,7 +177,7 @@ def suggest_next(job: dict[str, Any], cfg: dict[str, Any], *,
         raw = call(conf, rw, system, parts, **({"automatic": True} if automatic else {}))
     except (RuntimeError, OSError, json.JSONDecodeError) as exc:
         # A proxy may echo credentials or private request content in its error body.
-        if str(exc) == rewriter.BILLING_ERROR:
+        if str(exc) in rewriter.SAFE_ERRORS:
             raise
         code = re.match(r"LLM HTTP (\d{3})", str(exc))
         status = f"（HTTP {code[1]}）" if code else ""

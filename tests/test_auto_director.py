@@ -125,6 +125,24 @@ class TestAutoDirector(StudioTestCase):
         self.assertNotIn("auto_direct", new)
         self.assertNotIn("director_target", new)
 
+    def test_director_uses_approved_visual_route_and_pins_it_before_sending(self):
+        config.save_config({"rewriter": {"provider": "gemini", "vision_provider": "openai",
+                                         "vision_model": "visual-route"}})
+        target = dict(TARGET, model="visual-route")
+        first = self.submit(director_consent=target, shot_states=["入口", "屋内", "落座", "离开"])
+        second = self.poll(first)
+        self.assertEqual(second["status"], "queued")
+        self.assertEqual(second["director_target"], target)
+        payload = self.llm.call_args.args[1]
+        self.assertEqual(payload["model"], "visual-route")
+        context = json.loads(payload["messages"][-1]["content"][0]["text"])
+        self.assertEqual([context["next_start"], context["next_end"]], ["屋内", "落座"])
+        self.llm.reset_mock()
+        config.save_config({"rewriter": {"vision_model": "other"}})
+        paused = self.poll(second)
+        self.assertEqual(paused["review_reason"], "director_error")
+        self.llm.assert_not_called()
+
     def test_long_take_cut_pause_precedes_next_director_and_gpu_request(self):
         jump = {"available": True, "kind": "cut", "warning": "疑似跳切", "previous_segment": 1}
         self.inspect.side_effect = [CLEAN, jump]
@@ -191,7 +209,8 @@ class TestAutoDirector(StudioTestCase):
         self.llm.assert_not_called()
 
     def test_billing_error_or_untrusted_response_preserves_draft_no_automatic_retries(self):
-        for failure in (RuntimeError(rewriter.BILLING_ERROR), RuntimeError("LLM HTTP 403：private-data"),
+        for failure in (RuntimeError(rewriter.BILLING_ERROR), RuntimeError(rewriter.RATE_ERROR),
+                        RuntimeError(rewriter.TIMEOUT_ERROR), RuntimeError("LLM HTTP 403：private-data"),
                         answer("bad <Picture 8>"), answer("missing dialogue"), answer("new 「你好」", "length")):
             with self.subTest(failure=failure):
                 self.llm.side_effect = [failure]

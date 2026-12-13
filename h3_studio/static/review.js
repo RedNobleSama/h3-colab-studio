@@ -156,7 +156,7 @@
   // Mirror the saved rewriter configuration. Never infer the destination from
   // unsaved form values or pass credentials to the review API.
   function service() {
-    const rw = typeof state !== "undefined" && state.config?.rewriter;
+    const rw = globalThis.studioWriter?.route?.(true) || (typeof state !== "undefined" && state.config?.rewriter);
     if (rw?.provider === "gemini") {
       if (!rw.gemini?.has_key) throw new Error("请先在设置中保存 Gemini API Key，也可直接手动修改。");
       const model = rw.gemini.model?.trim() || "gemini-2.5-flash";

@@ -8,12 +8,13 @@ import shutil
 import subprocess
 import threading
 import unittest
+from unittest.mock import patch
 from http.server import ThreadingHTTPServer
 from urllib.parse import urlparse
 
 from playwright.sync_api import expect, sync_playwright
 
-from h3_studio import config, edit_queue, jobs, media, recovery, server
+from h3_studio import config, edit_queue, jobs, media, recovery, rewriter, server
 from tests import test_character_pipeline as fixture
 
 
@@ -78,6 +79,44 @@ class BrowserWorkflow(unittest.TestCase):
                         f"testsrc2=s=240x240:r=24:d={duration}", "-c:v", "libx264", "-threads", "1",
                         "-preset", "ultrafast", str(path)], check=True, timeout=15)
         self.worker.video = path.read_bytes()
+
+    def test_independent_ai_routes_and_preserved_draft(self):
+        page = self.open(390)
+        get = page.locator
+        get("#btnOpenSettings").click()
+        get("#useDeepSeek").click()
+        get("#setOpenaiKey").fill("offline-only-text")
+        get("#setVisionProvider").select_option("gemini")
+        get("#setGeminiKey").fill("offline-only-photo")
+        get("#setVisionModel").fill("vision-model")
+        expect(get("#visionTarget")).to_contain_text("vision-model")
+        self.assertFalse(get("#settingsModal .modal-body").evaluate("el => el.scrollWidth > el.clientWidth + 2"))
+        with patch.object(rewriter, "_call_gemini", return_value="OK") as visual, \
+                patch.object(rewriter, "_call_openai", side_effect=RuntimeError(rewriter.BILLING_ERROR)) as text:
+            get("#btnTestVision").click()
+            expect(get("#visionTestMsg")).to_contain_text("未能正确识别")
+            visual.assert_called_once()
+            self.assertEqual(visual.call_args.args[0]["model"], "vision-model")
+            self.assertEqual(visual.call_args.args[3][1][0], "image")
+            get("#btnSaveSettings").click()
+            expect(get("#settingsModal")).not_to_be_visible()
+            get('[data-start="story"]').click()
+            get("#promptInput").fill("留在本机的初稿")
+            get("#writeIdea").click()
+            expect(get("#rewriteStatus")).to_contain_text("402")
+            expect(get("#promptInput")).to_have_value("留在本机的初稿")
+            text.assert_called_once()
+            self.assertEqual(text.call_args.args[0]["api_key"], "offline-only-text")
+            self.assertEqual(text.call_args.args[0]["base_url"], "https://api.deepseek.com")
+            self.assertEqual(text.call_args.args[3][0][0], "text")
+            text.side_effect = None
+            text.return_value = '{"lines":["开门","进屋","落座"]}'
+            get("#writeIdea").click()
+            expect(get("#promptInput")).to_have_value("开门\n进屋\n落座")
+            visual.assert_called_once()
+            self.assertEqual(text.call_count, 2)
+        self.assertFalse(self.worker.prompts)
+        self.assertFalse(self.errors + self.outside)
 
     def test_recovery_across_tabs(self):
         first = self.open(390)

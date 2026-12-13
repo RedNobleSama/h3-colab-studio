@@ -14,7 +14,7 @@ from typing import Any, BinaryIO
 
 from PIL import Image, UnidentifiedImageError
 
-from . import cast, continuity, direction, enhance, lora_jobs, media, post_drafts, projects, sd, sequence, storyboard
+from . import cast, continuity, direction, enhance, lora_jobs, media, post_drafts, projects, sd, sequence, storyboard, transfers
 from .comfy_client import COMFY, MONITOR, ComfyError, PromptRejected, verify_prompt_row
 from .config import (
     ASSETS_PATH,
@@ -41,7 +41,7 @@ from .config import (
 from .media import conform_video, detect_kind, extract_last_frame, join_clips, make_thumbnail, probe_media
 from .rewriter import (
     MENTION_RE,
-    BILLING_ERROR, check_destination, raw_video_prompt, replace_mentions, rewrite_image_prompt, rewrite_sd_prompt, rewrite_video_prompt,
+    SAFE_ERRORS, check_destination, for_vision, raw_video_prompt, replace_mentions, rewrite_image_prompt, rewrite_sd_prompt, rewrite_video_prompt,
     strip_sd_references, with_character_reference,
 )
 from .workflows import (
@@ -480,8 +480,29 @@ def _segmented(req: dict[str, Any]) -> bool:
     return value
 
 
+def prompt_config(cfg: dict, req: dict, *, draft: bool = False) -> dict:
+    """Resolve selected media from trusted library kinds before confirming the destination."""
+    kind = req.get("kind") if draft else None
+    if kind in ("negative", "trigger", "retake"):
+        return cfg
+    mode = req.get("mode", "ref")
+    vision = kind in ("profile", "appearance", "caption") or mode == "frames"
+    if mode == "ref" and req.get("character_id"):
+        vision = True
+    if mode in ("ref", "image") and req.get("tray"):
+        if not isinstance(req["tray"], list):
+            raise ValueError("请使用素材列表。")
+        audio = {item["id"] for item in list_assets() if item["kind"] == "audio"}
+        for item in req["tray"]:
+            key = item.get("id") if isinstance(item, dict) else item
+            if not isinstance(key, str) or key not in audio:
+                vision = True
+                break
+    return dict(cfg, rewriter=for_vision(cfg["rewriter"])) if vision else cfg
+
+
 def run_rewrite(req: dict[str, Any]) -> dict[str, Any]:
-    cfg = load_config()
+    cfg = prompt_config(load_config(), req)
     rw = cfg["rewriter"]
     if "expected_provider" in req:
         check_destination(rw, req)
@@ -1043,6 +1064,14 @@ def list_jobs() -> list[dict[str, Any]]:
     for job in jobs:
         if job["status"] in ACTIVE_STATES:
             progress = _progress(job, stats)
+            if job["status"] == "downloading" and (transfer := transfers.snapshot(job["id"])):
+                received, total = transfer["received"], transfer["total"]
+                amount = f"{received / 2**20:.2f} MiB"
+                if total:
+                    amount += f" / {total / 2**20:.2f} MiB（{received * 100 // total}%）"
+                label = "续传" if transfer["resumed_from"] else "已下载"
+                progress.update(download=transfer, live=True, eta=None,
+                                label=f"{progress['label']} · {label} {amount}")
             if job.get("sync_error"):
                 progress.update(live=False, eta=None)
             job["progress"] = progress
@@ -1225,8 +1254,9 @@ def _direct_next(job: dict, assets: dict, *, checked: bool) -> dict | None:
         # or service change in that window must win before the frames leave Studio.
         latest = load_config()
         provider = started["director_target"]["provider"]
-        if (_get_job(started["id"]) != started or latest["rewriter"]["provider"] != provider
-                or latest["rewriter"][provider] != cfg["rewriter"][provider]):
+        current = for_vision(latest["rewriter"])
+        if (_get_job(started["id"]) != started or current["provider"] != provider
+                or current[provider] != for_vision(cfg["rewriter"])[provider]):
             raise direction.DirectionChanged("任务或改写设置已改变，没有发送剪辑点画面。")
 
     try:
@@ -1235,8 +1265,8 @@ def _direct_next(job: dict, assets: dict, *, checked: bool) -> dict | None:
         prompt = direction.validate_directed(prompt, started["segments"][idx + 1]["prompt"])
     except Exception as exc:
         # Never persist raw errors from an external service.
-        if str(exc) == BILLING_ERROR:
-            message = BILLING_ERROR
+        if str(exc) in SAFE_ERRORS:
+            message = str(exc)
         elif isinstance(exc, direction.DirectionChanged):
             message = str(exc)
         elif isinstance(exc, ValueError):
@@ -1376,13 +1406,15 @@ def _download_worker(job_id: str) -> None:
             if job["status"] not in LOCAL_STATES:
                 return
             if job.get("segmented"):
-                _run_sequence(job)
+                with transfers.track(TMP_DIR, job_id):
+                    _run_sequence(job)
                 return
             if job["status"] == "submitting":
                 _mark_unconfirmed(job)
                 return
             try:
-                _finish_transfer(job)
+                with transfers.track(TMP_DIR, job_id):
+                    _finish_transfer(job)
             except Exception as exc:
                 logger.warning("任务 %s 拉取/合成失败：%s", job_id, exc)
                 # The worker may have advanced from downloading to joining.
@@ -1429,7 +1461,7 @@ def suggest_segment(job_id: str, req: dict[str, Any]) -> dict[str, Any]:
             or not 0 <= index < len(job["segments"]) - 1):
         raise ValueError("仅可在审核时为下一段生成建议，请刷新任务。")
     config = load_config()
-    rw = config["rewriter"]
+    rw = for_vision(config["rewriter"])
     if (req.get("provider") != rw["provider"]
             or ("expected_model" in req and req["expected_model"] != rw[rw["provider"]].get("model"))
             or (rw["provider"] == "openai" and req.get("base_url") != rw["openai"]["base_url"])):
@@ -1840,6 +1872,7 @@ def delete_job(job_id: str, *, forget: bool = False) -> None:
             files.difference_update(sequence.segment_files(other))
         save_json(JOBS_PATH, remaining)
         post_drafts.remove(job_id)
+    transfers.discard(TMP_DIR, job_id)
     if not forget:
         for filename in files:
             (OUTPUTS_DIR / filename).unlink(missing_ok=True)

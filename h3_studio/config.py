@@ -45,6 +45,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "auto_free_on_switch": False,
     "rewriter": {
         "provider": "gemini",  # "gemini" | "openai"
+        "vision_provider": "same",  # "same" | "gemini" | "openai"
+        "vision_model": "",
         "temperature": 0.7,
         "top_p": 0.85,
         "max_length": 8192,
@@ -298,6 +300,15 @@ def save_config(patch: dict[str, Any]) -> dict[str, Any]:
         ensure_dirs()
         old = _read_config()
         filtered = {k: copy.deepcopy(patch[k]) for k in DEFAULT_CONFIG if k in patch}
+        if "rewriter" in filtered:
+            rw = filtered["rewriter"]
+            if not isinstance(rw, dict) or rw.get("vision_provider", "same") not in ("same", "gemini", "openai"):
+                raise ValueError("请选择可用的看图服务。")
+            if "vision_model" in rw:
+                model = rw["vision_model"]
+                if not isinstance(model, str) or len(model) > 200 or not model.isprintable():
+                    raise ValueError("请填写 200 字以内的看图模型名称。")
+                rw["vision_model"] = model.strip()
         if "auto_free_on_switch" in filtered and not isinstance(filtered["auto_free_on_switch"], bool):
             raise ValueError("自动释放显存选项必须为布尔值。")
         if "colab_url" in filtered:

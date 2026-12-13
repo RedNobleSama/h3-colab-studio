@@ -21,6 +21,29 @@ ARCHIVE_SRC = (COLAB_DIR / "runtime_cache.py").read_text(encoding="utf-8")
 RUNTIME_SRC = (COLAB_DIR / "studio_runtime.py").read_text(encoding="utf-8")
 RECONNECT_SRC = (COLAB_DIR / "reconnect.py").read_text(encoding="utf-8")
 INSTALLER_ID = hashlib.sha256((ARCHIVE_SRC + RUNTIME_SRC).encode()).hexdigest()
+# v0.14 only added diagnostics to prepare(). Preserve v0.13 archives for this
+# exact source. Any future installer or archive change gets a fresh key.
+if INSTALLER_ID == "963184f1d75c9f6f7ca30b0dd3d1c053e37adb5b74f64e30842eaafc76a4dc30":
+    INSTALLER_ID = "46218d1850a74bd6adb253675ef76e8d959d28db3464d295393ec237bfe9ddbf"
+
+PROFILES = {
+    "只生图 · SDXL": {"INSTALL_SDXL"},
+    "SDXL 人物到 H3 视频": {"INSTALL_H3", "INSTALL_ENHANCED", "INSTALL_SDXL"},
+    "仅 H3 增强视频": {"INSTALL_H3", "INSTALL_ENHANCED"},
+    "仅视频后期 · 修复和补帧": {"INSTALL_SEEDVR2", "INSTALL_RIFE"},
+}
+PROFILE_FLAGS = ("INSTALL_H3", "INSTALL_ENHANCED", "INSTALL_IMAGE", "INSTALL_SDXL", "INSTALL_SD15",
+                 "INSTALL_SEEDVR2", "INSTALL_RIFE", "INSTALL_LATENTSYNC")
+PROFILE_LABEL = "选择预设会覆盖下方模型勾选，不删除已有模型。需要自行选择时用「自定义」。"
+PROFILE_FORM = ('MODEL_PROFILE = "自定义"  #@param ' +
+                json.dumps(["自定义", *PROFILES], ensure_ascii=False))
+PROFILE_APPLY = (
+    'if MODEL_PROFILE != "自定义":\n'
+    f'    _h3_profile = { {name: sorted(flags) for name, flags in PROFILES.items()}!r}.get(MODEL_PROFILE)\n'
+    '    if not _h3_profile:\n        raise ValueError("请选择有效的模型预设。")\n'
+    f'    for _h3_flag in {PROFILE_FLAGS!r}:\n'
+    '        globals()[_h3_flag] = _h3_flag in _h3_profile\n'
+)
 FIX_SRC = (COLAB_DIR / "userdata_slash_fix.py").read_text(encoding="utf-8")
 AUTH_SRC = (COLAB_DIR / "worker_auth.py").read_text(encoding="utf-8")
 ENHANCE_FILES = {
@@ -96,8 +119,10 @@ PERSIST_STUDIO = False  #@param {type:"boolean"}
 REBUILD_ENV = False  #@param {type:"boolean"}
 #@markdown **固定版本** · 可填上次输出的仓库版本 JSON。留空沿用缓存，重建时获取当前版本。
 NODE_REVISIONS_JSON = ""  #@param {type:"string"}
-import json, os, re, shutil, subprocess, sys, torch
+import json, os, re, shutil, subprocess, sys, time, torch
 from pathlib import Path
+_h3_environment_start = time.monotonic()
+H3_STARTUP_REPORT = {"environment": {}}
 
 if not torch.cuda.is_available():
     raise RuntimeError("未检测到 GPU：请到「代码执行程序 → 更改运行时类型」选择 L4 GPU 后重跑本单元格。")
@@ -146,7 +171,11 @@ if PERSIST_STUDIO:
 
 _H3_COMFY, _H3_PYTHON, _H3_TUNNEL_BIN, revisions = _h3_runtime["prepare"](
     Path("/content"), _h3_cache, pins, torch.version.cuda, REBUILD_ENV, INSTALLER_ID,
+    report=H3_STARTUP_REPORT["environment"],
 )
+_env_report = H3_STARTUP_REPORT["environment"]
+_env_report["seconds"] = round(time.monotonic() - _h3_environment_start, 2)
+print(f"[启动报告] 环境 {_env_report['seconds']} 秒 · {_env_report['reason']}")
 COMFY = _H3_COMFY
 revision_text = json.dumps(revisions)
 Path("/content/h3-node-revisions.json").write_text(revision_text, encoding="utf-8")
@@ -165,6 +194,7 @@ print("✅ ① 环境就绪，请继续运行 ② 准备模型。")
         "ARCHIVE_SRC = " + repr(ARCHIVE_SRC) + "\n"
         "MODEL_CACHE_SRC = " + repr(MODEL_CACHE_SRC) + "\n"
         "ENHANCE_FILES = " + repr(ENHANCE_FILES) + "\n"
+        "#@markdown " + PROFILE_LABEL + "\n" + PROFILE_FORM + "\n" +
         """#@markdown **H3 核心模型**（约 37 GB）。关闭时同时跳过下方依赖它的增强视频套件和 P-H3-Image。取消勾选不会删除已安装的模型。
 INSTALL_H3 = True  #@param {type:"boolean"}
 #@markdown **增强视频套件**（+约 13 GB）包含 SelfLift 两段放大、语义桥、动作/剧情 LoRA 和视频延伸所需组件。
@@ -191,8 +221,13 @@ VERIFY_DRIVE_MODELS = False  #@param {type:"boolean"}
 #@markdown **人物 LoRA 备份与恢复**（可选）。独立于大模型缓存。挂载 Drive 后，训练时可将选中的权重备份到 `MyDrive/H3_character_loras`。请勿共享此目录。
 USE_DRIVE_LORAS = False  #@param {type:"boolean"}
 
+""" + PROFILE_APPLY + """
 import os, shutil, subprocess, sys, time
 from pathlib import Path
+_h3_model_start = time.monotonic()
+H3_STARTUP_REPORT = globals().get("H3_STARTUP_REPORT", {})
+H3_STARTUP_REPORT.update(profile=MODEL_PROFILE, models={})
+print(f"[模型预设] {MODEL_PROFILE} · 本次仅准备选定权重，保留已安装的模型")
 
 COMFY = Path(globals().get("_H3_COMFY", "/content/ComfyUI"))
 if not COMFY.exists():
@@ -321,6 +356,7 @@ total_bytes, needed = _cache_tools["install_models"](
     COMFY, MODEL_LIST, MODEL_CHECKS, CACHE, DRIVE_DIRECT, VERIFY_DRIVE_MODELS,
     37 + (13 if INSTALL_ENHANCED else 0) + (10 if INSTALL_IMAGE else 0),
     persistent=bool(globals().get("_H3_DRIVE_ACTIVE")), before_download=_prepare_hf,
+    report=H3_STARTUP_REPORT["models"],
 )
 
 def install_studio_node(name, filename):
@@ -345,6 +381,12 @@ if INSTALL_LATENTSYNC:
     install_studio_node("h3_latentsync", "ai_lipsync.py")
 
 print(f"\\n✅ 模型就绪！ComfyUI 模型共 {total_bytes / 2**30:.1f} GiB，耗时 {(time.time() - t0) / 60:.1f} 分钟。")
+_model_report = H3_STARTUP_REPORT["models"]
+_model_report["seconds"] = round(time.monotonic() - _h3_model_start, 2)
+_downloads = sum(f["source"] == "downloaded" for f in _model_report["files"])
+print(f"[启动报告] 模型 {_model_report['seconds']} 秒 · 复用 {len(MODEL_LIST) - _downloads} 个 "
+      f"({_model_report['reused_bytes']/2**30:.2f} GiB) · 新获取 {_downloads} 个 "
+      f"({_model_report['downloaded_bytes']/2**30:.2f} GiB，按权重文件大小统计，独立口型环境另计)")
 print("请运行 ③ 重启后端，在工作台点击连接检测以查看已安装的功能。")
 """
     ),
@@ -520,7 +562,7 @@ def guarded_start(title, form, body, *, quick=False):
     if quick:
         settings = ", ".join(
             name for name in re.findall(r"^([A-Z_0-9]+) = ", form, re.M)
-            if name not in ("USE_CUSTOM_TOKEN", "REBUILD_ENV", "VERIFY_DRIVE_MODELS", "RESTART_WORKER", "RECONNECT_TUNNEL")
+            if name not in ("MODEL_PROFILE", "USE_CUSTOM_TOKEN", "REBUILD_ENV", "VERIFY_DRIVE_MODELS", "RESTART_WORKER", "RECONNECT_TUNNEL")
         )
     else:
         # Cell ③ may follow a change of runtime, model suite or Drive settings in ①–②.
@@ -528,14 +570,18 @@ def guarded_start(title, form, body, *, quick=False):
                     "'INSTALL_LATENTSYNC', 'LORA_DRIVE', 'DRIVE_DIRECT'))")
     source = [
         title,
+        "import time",
+        "_h3_run_start = time.monotonic()",
         '_h3_old_auth = globals().get("ENABLE_TOKEN", True), globals().get("USE_CUSTOM_TOKEN", False)',
         form,
+        PROFILE_APPLY if quick else "",
         f'_h3_next_auth = {"True" if quick else "ENABLE_TOKEN"}, USE_CUSTOM_TOKEN',
         'ENABLE_TOKEN, USE_CUSTOM_TOKEN = _h3_old_auth',
         RECONNECT_SRC, "import hashlib",
         f"_h3_signature = hashlib.sha256(repr(({version!r}, _h3_next_auth, {settings})).encode()).hexdigest()",
         "_h3_restart = RESTART_WORKER" + (" or REBUILD_ENV or VERIFY_DRIVE_MODELS" if quick else ""),
-        "if not reuse_worker(globals(), _h3_signature, restart=_h3_restart, reconnect=RECONNECT_TUNNEL):",
+        "_h3_reused = reuse_worker(globals(), _h3_signature, restart=_h3_restart, reconnect=RECONNECT_TUNNEL)",
+        "if not _h3_reused:",
     ]
     if not quick:
         source += [
@@ -548,6 +594,17 @@ def guarded_start(title, form, body, *, quick=False):
         "    _worker_token = prepare_worker(globals(), *_h3_next_auth)",
         "    ENABLE_TOKEN, USE_CUSTOM_TOKEN = _h3_next_auth",
         textwrap.indent(body, "    "),
+        "if _h3_reused:",
+        '    H3_STARTUP_REPORT = {"models": {"downloaded_bytes": 0, "files": []}}' if quick else
+        '    H3_STARTUP_REPORT = globals().get("H3_STARTUP_REPORT", {})',
+        '    print("[启动报告] 保留原服务和队列，跳过启动步骤。")',
+        "else:",
+        '    H3_STARTUP_REPORT = globals().get("H3_STARTUP_REPORT", {})',
+        '    _h3_service_action = "started"',
+        'H3_STARTUP_REPORT.update(service=_h3_service_action, run_seconds=round(time.monotonic() - _h3_run_start, 2))',
+        'H3_STARTUP_REPORT["profile"] = globals().get("MODEL_PROFILE", "自定义")',
+        '_service_label = {"started":"服务就绪", "reused":"复用原服务", "tunnel":"重连隧道"}[_h3_service_action]',
+        'print(f"[启动报告] {_service_label} · 本单元共 {H3_STARTUP_REPORT[\'run_seconds\']} 秒。查看明细可运行 H3_STARTUP_REPORT。")',
     ]
     return code("\n".join(source) + "\n")
 
@@ -559,7 +616,8 @@ CELLS[3] = guarded_start("#@title ③ 启动 ComfyUI 算力后端 + Cloudflare T
 QUICK_INTRO = """# H3 Colab Studio · 一格启动
 选择 **L4 / A100**，保存笔记本到自己的 Drive。选择需要的模型，运行下方唯一的代码单元，按提示挂载私人 Google Drive。使用上次的设置时，只需运行这一格。
 
-- **首次**准备环境并缓存所选模型。默认 H3、增强套件、P-H3 和 SDXL 约需 **67 GB**，环境另计。只用 SDXL 可关闭 `INSTALL_H3`，只做视频后期可再关闭 `INSTALL_SDXL`。
+- **选预设**。从人物图开始拍片选「SDXL 人物到 H3 视频」，先出图选「只生图 · SDXL」，仅对成片修复、补帧选「仅视频后期」。自定义保留下方每项勾选。
+- **首次**准备环境并缓存所选模型。自定义默认 H3、增强套件、P-H3 和 SDXL 约需 **67 GB**，环境另计。启动后运行 `H3_STARTUP_REPORT` 可查看耗时、复用来源和新获取的权重字节数。
 - **新实例**从 `MyDrive/H3_environment` 恢复与 Colab 匹配的 Python 依赖和节点。默认直接读取 `H3_models` 中的权重，首次加载模型可能较慢。Drive 较慢时可关闭 `DRIVE_DIRECT`，先把缓存复制到本机磁盘。请勿共享环境缓存或使用他人提供的归档，其中包含可执行程序。
 - **同一内核**重复运行会尝试复用原服务和地址。若链接失效，保持原配置，只勾选 `RECONNECT_TUNNEL` 重跑，成功后取消勾选。用新地址和原令牌连接工作台，断线任务可点「查找原任务」。只重连隧道会保留队列和成品。
 - **完整重启**前先下载成品。修改启动配置或勾选 `RESTART_WORKER`、`REBUILD_ENV`、`VERIFY_DRIVE_MODELS` 时，只有确认原队列空闲后才会重启。维护完成后取消勾选。换实例无法恢复未备份的成品。
@@ -581,12 +639,13 @@ def quick_cells():
                 options[name] = (default, spec)
                 continue
             lines.append(line)
-        bodies.append("\n".join(lines))
+        bodies.append("\n".join(lines).replace(PROFILE_APPLY, ""))
     # Keep token protection on in the convenience notebook. Read the old
     # worker's settings before binding the new ones, including the token mode.
     fixed = {"PERSIST_STUDIO": "True", "USE_DRIVE_CACHE": "False"}
     options["DRIVE_DIRECT"] = ("True", options["DRIVE_DIRECT"][1])
     labels = {
+        "MODEL_PROFILE": PROFILE_LABEL,
         "INSTALL_H3": "H3 核心视频模型约 37 GB，下方增强套件和 P-H3 依赖它。",
         "INSTALL_ENHANCED": "增强视频套件约 13 GB，P-H3 生图约 10 GB。",
         "INSTALL_SDXL": "SDXL 约 7 GB，SD 1.5 约 4.3 GB。",
@@ -598,8 +657,7 @@ def quick_cells():
         "VERIFY_DRIVE_MODELS": "维护选项：完整复核模型、重建环境或强制重启。完成后取消勾选。",
         "RECONNECT_TUNNEL": "仅链接失效时勾选，重建隧道并保留队列、令牌和成品。完成后取消勾选。",
     }
-    order = ["INSTALL_H3", "INSTALL_ENHANCED", "INSTALL_IMAGE", "INSTALL_SDXL", "INSTALL_SD15",
-             "INSTALL_SEEDVR2", "INSTALL_RIFE", "INSTALL_LATENTSYNC", "DRIVE_DIRECT",
+    order = ["MODEL_PROFILE", *PROFILE_FLAGS, "DRIVE_DIRECT",
              "USE_DRIVE_LORAS", "USE_CUSTOM_TOKEN", "NODE_REVISIONS_JSON",
              "RECONNECT_TUNNEL", "VERIFY_DRIVE_MODELS", "REBUILD_ENV", "RESTART_WORKER"]
     if set(options) != set(order) | fixed.keys() | {"ENABLE_TOKEN"}:

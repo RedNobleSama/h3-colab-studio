@@ -158,7 +158,9 @@ def reuse_worker(scope: dict, signature: str, *, restart: bool = False, reconnec
             raise RuntimeError("无法确认原 ComfyUI 的运行状态，未重启。请检查日志，确认队列空闲后可用 RESTART_WORKER。")
         if reconnect or not _alive(scope.get("tunnel_proc")) or not _tunnel_url(scope.get("tunnel_url")):
             _restore_tunnel(scope)
+            scope["_h3_service_action"] = "tunnel"
         else:
+            scope["_h3_service_action"] = "reused"
             print("已复用当前 ComfyUI 和隧道，原任务继续运行。请在本地工作台检测连接。")
         print(scope["tunnel_url"].rstrip("/"))
         if not scope.get("ENABLE_TOKEN", True):

@@ -1003,16 +1003,29 @@
         </div>
         <div class="settings-section">
           <h4>1. AI 提示词与分镜（选填）</h4>
-          <p class="muted">写描述、分镜、负面词和训练说明都会使用这里保存的服务。使用参考图、视频抽帧或看图填写时，请选择支持图片的模型。</p>
+          <p class="muted">手写无需配置。可用 DeepSeek 写故事，另选看图模型处理参考图、视频抽帧、人物档案和 AI 导演。发送前会显示实际服务和模型。</p>
           <button type="button" class="btn btn-sm btn-secondary" id="useDeepSeek">填入 DeepSeek 配置</button>
           <label class="field-inline">
-            <span>默认改写服务</span>
+            <span>文字服务</span>
             <select id="setProvider">
               <option value="gemini">Google Gemini API</option>
               <option value="openai">OpenAI 兼容接口（含 DeepSeek）</option>
             </select>
           </label>
 
+          <label class="field-inline">
+            <span>看图服务</span>
+            <select id="setVisionProvider">
+              <option value="same">沿用文字服务和模型</option>
+              <option value="gemini">Google Gemini API</option>
+              <option value="openai">OpenAI 兼容接口</option>
+            </select>
+          </label>
+          <label class="field-stack hidden" id="visionModelRow">
+            <span>看图模型名称（选填）</span>
+            <input type="text" id="setVisionModel" maxlength="200" placeholder="留空使用下方对应服务的模型" />
+            <small class="muted">沿用对应服务的地址和密钥。发生错误时保留原稿，不会自动换服务。</small>
+          </label>
           <div class="subcard" id="geminiOptions">
             <div class="subcard-head">
               <strong>Gemini</strong>
@@ -1030,7 +1043,7 @@
               <div class="inline-row">
                 <input type="text" id="setGeminiModel" list="geminiModelsList" placeholder="gemini-2.5-flash" />
                 <datalist id="geminiModelsList"></datalist>
-                <button class="btn btn-sm btn-secondary" id="btnTestGemini">验证并拉取模型</button>
+                <button class="btn btn-sm btn-secondary" id="btnTestGemini">测文字并获取模型</button>
               </div>
             </label>
             <div class="test-msg" id="geminiTestMsg"></div>
@@ -1057,10 +1070,16 @@
               <div class="inline-row">
                 <input type="text" id="setOpenaiModel" list="openaiModelsList" placeholder="gpt-4o-mini" />
                 <datalist id="openaiModelsList"></datalist>
-                <button class="btn btn-sm btn-secondary" id="btnTestOpenai">验证并拉取模型</button>
+                <button class="btn btn-sm btn-secondary" id="btnTestOpenai">测文字并获取模型</button>
               </div>
             </label>
             <p class="muted">选择 DeepSeek 时使用自己的 DeepSeek API Key。验证会发送一条短消息，可能计费。</p><div class="test-msg" id="openaiTestMsg"></div>
+          </div>
+          <div class="subcard">
+            <div id="visionTarget" class="muted"></div>
+            <button type="button" class="btn btn-sm btn-secondary" id="btnTestVision">测试看图能力</button>
+            <p class="muted">确认后发送一张本机生成的测试色条，不使用人物或素材。文字和看图测试都会请求模型，可能计费。</p>
+            <div class="test-msg" id="visionTestMsg" role="status"></div>
           </div>
         </div>
 

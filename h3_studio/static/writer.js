@@ -2,8 +2,22 @@
 globalThis.studioWriter = (() => {
   let composing = false;
 
-  function destination() {
+  function route(vision) {
     const rw = state.config?.rewriter;
+    const provider = rw?.vision_provider;
+    if (!vision || !provider || provider === "same") return rw;
+    const model = rw.vision_model?.trim() || rw[provider]?.model;
+    return {...rw, provider, [provider]: {...rw[provider], model}};
+  }
+  function needsVision(req) {
+    if (["negative", "trigger", "retake"].includes(req.kind)) return false;
+    if (["profile", "appearance", "caption"].includes(req.kind) || req.mode === "frames") return true;
+    if (req.mode === "text") return false;
+    return !!req.character_id || !!req.tray?.some(t =>
+      state.assets?.find(a => a.id === (t.id || t))?.kind !== "audio");
+  }
+  function destination(req = {}) {
+    const rw = route(req.kind === "director" || needsVision(req));
     const provider = rw?.provider;
     if (!["gemini", "openai"].includes(provider)) throw new Error("请先在「设置」中选择 AI 服务。");
     const conf = rw[provider];
@@ -23,9 +37,9 @@ globalThis.studioWriter = (() => {
     if (button.disabled) return;
     let started = false;
     try {
-      const recipient = destination();
       const initial = read();
       if (!initial) return;
+      const recipient = destination(initial);
       const snapshot = JSON.stringify(initial);
       const oldGuard = guard?.();
       const project = state.projectId;
@@ -39,7 +53,7 @@ globalThis.studioWriter = (() => {
         method: "POST", body: JSON.stringify({...initial, ...recipient.params}),
       });
       if (project !== state.projectId || JSON.stringify(read()) !== snapshot || oldGuard !== guard?.() ||
-          destination().title !== recipient.title) {
+          destination(initial).title !== recipient.title) {
         throw new Error("内容或服务已变化，已保留你的修改。请重新生成提示词。");
       }
       if (typeof result.prompt !== "string" || !result.prompt.trim()) throw new Error("AI 没有返回可用的提示词，请重试。");
@@ -192,5 +206,5 @@ globalThis.studioWriter = (() => {
     };
     refresh();
   }
-  return {request, init, refresh, shotButton, writePair, destination, composing: () => composing};
+  return {request, init, refresh, shotButton, writePair, destination, route, composing: () => composing};
 })();

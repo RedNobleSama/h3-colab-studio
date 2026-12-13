@@ -500,7 +500,10 @@ class StudioHandler(BaseHTTPRequestHandler):
 
             if path == "/api/rewriter/test":
                 cfg = load_config()
-                res = test_provider(cfg, str(body.get("provider") or ""), body.get("conf"))
+                vision = body.get("vision", False)
+                if type(vision) is not bool or (vision and body.get("consent") is not True):
+                    raise ValueError("请先确认发送本地生成的测试色条。")
+                res = test_provider(cfg, str(body.get("provider") or ""), body.get("conf"), vision=vision)
                 self._send_json(res)
                 return
 

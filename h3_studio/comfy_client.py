@@ -8,7 +8,6 @@ import json
 import mimetypes
 import os
 import re
-import shutil
 import socket
 import ssl
 import struct
@@ -21,7 +20,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import USER_AGENT, enhance_graph, sd
+from . import USER_AGENT, enhance_graph, sd, transfers
 from .config import checked_worker_token, load_config, normalize_url, worker_token
 from .workflows import (
     N_IMG_SAMPLER, build_enhanced_video_workflow, build_lite_video_workflow,
@@ -491,24 +490,16 @@ class ComfyClient:
                 "type": fileinfo.get("type", "output"),
             }
         )
-        req = urllib.request.Request(base + "/view?" + q, headers={"User-Agent": USER_AGENT})
+        endpoint = base + "/view?" + q
+
+        def fetch(extra):
+            headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity", **extra}
+            return _open_worker(base, urllib.request.Request(endpoint, headers=headers), 600)
+
         try:
-            with _open_worker(base, req, 600) as resp, open(dest_path, "wb") as fh:
-                if max_bytes is None:
-                    shutil.copyfileobj(resp, fh)
-                else:
-                    while data := resp.read(1024 * 1024):
-                        if fh.tell() + len(data) > max_bytes:
-                            raise ValueError("远端 LoRA 文件超过 1 GiB。")
-                        fh.write(data)
-                received = fh.tell()
-                expected = resp.headers.get("Content-Length")
-                if not received:
-                    raise ValueError("远端返回空文件。")
-                if expected is not None and int(expected) != received:
-                    raise ValueError(f"文件大小不符，收到 {received} 字节，预期 {expected} 字节。")
+            transfers.download(endpoint, dest_path, fetch, max_bytes)
         except Exception as exc:
-            raise ComfyError(f"从 Colab 下载结果失败：{exc}") from exc
+            raise ComfyError(f"从 Colab 下载结果失败：{exc}{transfers.retry_hint()}") from exc
         return dest_path
 
 

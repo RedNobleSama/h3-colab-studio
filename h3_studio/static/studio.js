@@ -189,8 +189,16 @@ globalThis.studioUI = (() => {
 
   function settings() {
     const compatible = $("setProvider").value === "openai";
-    $("geminiOptions").classList.toggle("hidden", compatible);
-    $("openaiOptions").classList.toggle("hidden", !compatible);
+    const visual = $("setVisionProvider").value || "same";
+    $("geminiOptions").classList.toggle("hidden", compatible && visual !== "gemini");
+    $("openaiOptions").classList.toggle("hidden", !compatible && visual !== "openai");
+    $("visionModelRow").classList.toggle("hidden", visual === "same");
+    const provider = visual === "same" ? $("setProvider").value : visual;
+    const model = (visual !== "same" && $("setVisionModel").value.trim()) ||
+      $(provider === "gemini" ? "setGeminiModel" : "setOpenaiModel").value.trim();
+    $("visionTarget").textContent = "看图将使用 " +
+      (provider === "gemini" ? "Google Gemini" : $("setOpenaiBase").value.trim()) + " · " + (model || "未选模型");
+    $("visionTestMsg").textContent = "";
   }
 
   function init() {
@@ -224,6 +232,8 @@ globalThis.studioUI = (() => {
       $(id).addEventListener("change", () => refresh());
     }
     $("setProvider").onchange = settings;
+    $("setVisionProvider").onchange = () => { $("setVisionModel").value = ""; settings(); };
+    for (const id of ["setVisionModel", "setOpenaiModel", "setGeminiModel"]) $(id).oninput = settings;
     for (const key of ["Gemini", "Openai"]) {
       $("set" + key + "Key").oninput = () => {
         if (!$("set" + key + "Key").value) return;
@@ -232,6 +242,7 @@ globalThis.studioUI = (() => {
       };
     }
     $("setOpenaiBase").oninput = () => {
+      settings();
       $("setOpenaiKey").value = "";
       $("openaiKeyPill").textContent = "新地址请重新填写 Key";
       $("openaiTestMsg").textContent = "";
@@ -243,6 +254,7 @@ globalThis.studioUI = (() => {
       if (base.value.trim().replace(/\/+$/, "") !== "https://api.deepseek.com") base.oninput();
       base.value = "https://api.deepseek.com";
       $("setOpenaiModel").value = "deepseek-flash";
+      settings();
       $("setOpenaiKey").focus();
     };
     pane("composer");

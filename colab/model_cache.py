@@ -132,18 +132,18 @@ def _install_one(repo, filename, dest, local, cached, digest, checks, direct, pe
                 if persistent:
                     raise RuntimeError("Drive 模型写入失败，已保留本地副本并暂停后续下载，请检查剩余空间。") from exc
                 print(f"⚠️ 本地模型可用，Drive 备份未完成：{exc}")
-        return
+        return "local"
     if digest:
         if direct:
             try:
                 _link(cached, dest)
-                return
+                return "linked"
             except OSError as exc:
                 print(f"⚠️ 直连失败，尝试复制到本地：{exc}")
         try:
             print(f"[Drive] 恢复 {dest.name}")
             _copy(cached, dest, checks, digest)
-            return
+            return "copied"
         except (OSError, ValueError) as exc:
             if persistent and isinstance(exc, OSError):
                 raise RuntimeError("无法复制缓存，请检查 Drive 连接和本地剩余空间，已暂停下载。") from exc
@@ -170,13 +170,17 @@ def _install_one(repo, filename, dest, local, cached, digest, checks, direct, pe
                 if direct:
                     try:
                         _link(cached, dest)
-                        return
+                        return "downloaded"
                     except OSError as exc:
                         print(f"⚠️ Drive 直连失败，保留本地模型：{exc}")
         _publish(got, dest)
+    return "downloaded"
 
 
-def install_models(comfy, models, checks, cache, direct, verify, h3_gb, *, persistent=False, before_download=None):
+def install_models(comfy, models, checks, cache, direct, verify, h3_gb, *, persistent=False, before_download=None,
+                   report=None):
+    report = {} if report is None else report
+    report.update(files=[], downloaded_bytes=0, reused_bytes=0)
     if comfy.is_symlink():
         raise RuntimeError("ComfyUI 必须位于本机目录。")
     if persistent and not cache:
@@ -244,10 +248,25 @@ def install_models(comfy, models, checks, cache, direct, verify, h3_gb, *, persi
     for entry in plan:
         dest = entry[2]
         dest.parent.mkdir(parents=True, exist_ok=True)
+        reason = ""
+        if not entry[3] and not entry[5]:
+            if not cache:
+                reason = "未开启 Drive 缓存"
+            elif not entry[4]:
+                reason = "Drive 读取失败"
+            elif entry[4].exists():
+                reason = "Drive 文件未通过校验"
+            else:
+                reason = "Drive 中还没有该文件"
+            print(f"[模型 {len(report['files']) + 1}/{len(plan)}] {dest.name} · {reason}")
         if not entry[3] and not entry[5] and dest.name in checks and shutil.disk_usage(comfy).free < checks[dest.name][0]:
             raise RuntimeError(f"剩余空间不足以下载 {dest.name}，请释放空间或取消勾选后重跑 ②。")
-        _install_one(*entry, checks, direct, persistent, before_download)
+        source = _install_one(*entry, checks, direct, persistent, before_download)
         size = dest.stat().st_size
+        if source == "downloaded" and not reason:
+            reason = "Drive 缓存恢复失败"
+        report["files"].append(dict(name=dest.name, source=source, bytes=size, reason=reason))
+        report["downloaded_bytes" if source == "downloaded" else "reused_bytes"] += size
         total += size
         location = "Drive 直连" if dest.is_symlink() else "本地"
         print(f"  ✓ [{location}] {dest.name} {size / 2**30:.2f} GiB")

@@ -1,5 +1,6 @@
 """OpenAI-compatible providers must not inherit each other's credentials."""
 import io
+import urllib.error
 import urllib.request
 from unittest.mock import patch
 
@@ -33,6 +34,51 @@ class TestRewriterCredentials(StudioTestCase):
         self.assertEqual(listing.kwargs["headers"], headers)
         self.assertEqual(ping.args[0].removesuffix("/chat/completions") + "/models", listing.args[0])
         self.assertEqual(self.cfg["rewriter"]["openai"]["api_key"], SECRET)
+
+    def test_vision_probe_only_accepts_the_pattern_and_never_sends_saved_media_or_wrong_key(self):
+        def read_pixels(conf, rw, system, parts, **kwargs):
+            self.assertFalse(conf.get("api_key"))
+            self.assertEqual(conf["base_url"], LOCAL)
+            self.assertEqual([p[0] for p in parts], ["text", "image"])
+            im = parts[1][1]
+            self.assertEqual(im.size, (256, 96))
+            colors = {(255, 0, 0): "R", (0, 255, 0): "G", (0, 0, 255): "B", (255, 255, 0): "Y"}
+            return "".join(colors[im.getpixel((x, 45))] for x in (32, 96, 160, 224))
+
+        with patch.object(rewriter, "_call_openai", side_effect=read_pixels) as mock:
+            result = rewriter.test_provider(self.cfg, "openai", {"base_url": LOCAL}, vision=True)
+            self.assertTrue(result["vision"])
+            mock.assert_called_once()
+        with patch.object(rewriter, "_call_gemini", return_value="OK"):
+            with self.assertRaisesRegex(ValueError, "未能正确识别"):
+                rewriter.test_provider(self.cfg, "gemini", vision=True)
+
+    def test_billable_requests_are_never_automatically_repeated_or_switched(self):
+        for status in (402, 408, 429, 500, 502, 503, 504):
+            failure = urllib.error.HTTPError(BASE, status, "test", {}, io.BytesIO(SECRET.encode()))
+            with self.subTest(status=status), patch("urllib.request.urlopen", side_effect=failure) as call:
+                with self.assertRaises(RuntimeError) as error:
+                    rewriter._http_json(BASE, {})
+                self.assertNotIn(SECRET, str(error.exception))
+                self.assertIn("超时" if status in (408, 504) else str(status), str(error.exception))
+                call.assert_called_once()
+        for err in (TimeoutError(), urllib.error.URLError(TimeoutError()), ConnectionResetError()):
+            with patch("urllib.request.urlopen", side_effect=err) as call:
+                with self.assertRaisesRegex(RuntimeError, "手动重试"):
+                    rewriter._http_json(BASE, {})
+                call.assert_called_once()
+
+    def test_vision_override_is_scoped_and_validated(self):
+        for value in (None, "bad\nmodel", 123, "m" * 201):
+            with self.assertRaises(ValueError):
+                config.save_config({"rewriter": {"vision_model": value}})
+        with self.assertRaises(ValueError):
+            config.save_config({"rewriter": {"vision_provider": "unknown"}})
+        text = self.cfg["rewriter"]
+        routed = rewriter.for_vision(dict(text, vision_provider="openai", vision_model="other-model"))
+        self.assertEqual(routed["openai"]["model"], "other-model")
+        self.assertNotEqual(text["openai"]["model"], "other-model")
+        self.assertEqual(routed["openai"]["api_key"], SECRET)
 
     def test_test_provider_never_inherits_key_on_new_endpoint(self):
         for url in (LOCAL, "https://api.deepseek.com", BASE + "/other",
