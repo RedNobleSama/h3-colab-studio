@@ -468,6 +468,9 @@ class StudioHandler(BaseHTTPRequestHandler):
             if path == "/api/editing/export":
                 self._send_json({"ok": True, "job": editing.export_video(body)})
                 return
+            if path == "/api/dialogue/extract":
+                self._send_json({"ok": True, **drafts.extract_dialogue(body)})
+                return
             if path == "/api/action-portraits":
                 self._send_json({"ok": True, **cast_review.preview(body)})
                 return

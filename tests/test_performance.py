@@ -154,3 +154,86 @@ class TestPerformance(unittest.TestCase):
             result = storyboard.rewrite_storyboard(config.load_config(), tagged, chosen, task, 20)
             self.assertIn("cast_warning", result)
             self.assertNotIn("shot_cast", result)
+
+    def test_turn_order_two_bound_voices_one_appearance_per_person(self):
+        turns = [dict(subject=1, action="伸手", dialogue="有票吗？"),
+                 dict(subject=2, action="点头", dialogue="还有。"),
+                 dict(subject=1, action="扫码", dialogue="两张。")]
+        job = self.create(segment_prompts=["两人买票", "进入大厅", "灯光特写"], shot_cast=[turns, None, []])
+        graph, prompt = self.render(job, 0)
+        self.assertEqual(graph["ra1"]["inputs"]["audio"], "lead_voice.wav")
+        self.assertEqual(graph["ra2"]["inputs"]["audio"], "other_voice.wav")
+        self.assertNotIn("ra3", graph)
+        self.assertNotIn("third.png", str(graph))
+        self.assertEqual(prompt.count("Match <Subject 1>"), 1)
+        self.assertIn("Only these performers appear in this interval: <Subject 1>, <Subject 2>.", prompt)
+        self.assertEqual(performance.speech(prompt),
+                         [(1, "有票吗？"), (2, "还有。"), (1, "两张。")])
+        self.assertLess(prompt.index("点头"), prompt.index("扫码"))
+        self.assertEqual(sequence.fork_plan(job)["shot_cast"][0], turns)
+        self.assertIn("Turn 3.", prompt)
+        words = '<Picture 1> 问「有票吗？」 人物 2 回答“还有。” (S1) replies: <d>[Chinese] 两张。</d>'
+        prompt = sequence.validate_part_prompt(job, 0, words, self.assets)
+        job["segments"][0]["prompt"] = prompt
+        rendered = self.render(job, 0)[1]
+        self.assertIn("Spoken line 3 belongs only to <Subject 1>", rendered)
+        for line in turns:
+            self.assertEqual(rendered.count(line["dialogue"]), 1)
+        for changed in (words.replace("(S1)", "(S2)"), words.replace("两张。", "一张。"),
+                        words.replace("还有。","还有！"), words.split("(S1)")[0]):
+            with self.assertRaisesRegex(ValueError, "说话人"):
+                sequence.validate_part_prompt(job, 0, changed, self.assets)
+
+    def test_extraction_requires_unambiguous_attribution_and_preserves_silent_listeners(self):
+        original = '<Picture 2> 问「我们看默片吗？」 <Picture 1> 保持沉默。门口写着“剧场”。'
+        existing = [None, None, []]
+        req = dict(self.req, shot_cast=existing,
+                   segment_prompts=[original, '他说「出发。」 <Picture 1> 回答“好。”', "门口特写"])
+        with patch.object(rewriter, "_http_json") as call, patch.object(jobs, "COMFY") as worker:
+            result = drafts.extract_dialogue(req)
+            self.assertEqual(result["shot_cast"], [[dict(subject=2, dialogue="我们看默片吗？"),
+                                                       dict(subject=1), dict(subject=3)], None, []])
+            self.assertEqual(result["filled"], [1])
+            self.assertEqual(result["unclear"], [2])
+            self.assertEqual(existing, [None, None, []])
+            for text in ('她说「早！」', '「走吧。」', '<Picture 3> 说「在这。」', '海报写着「开门」。'):
+                with self.assertRaisesRegex(ValueError, "说话人"):
+                    performance.extract([text], [None], 2)
+            call.assert_not_called()
+            worker.upload_file.assert_not_called()
+
+    def test_silence_is_scoped_to_one_listener_when_explicit(self):
+        cue = '<Subject 1> 说「我不说话了。」 <Subject 2> 一直不说话。'
+        first, second = dict(subject=1, dialogue="我不说话了。"), dict(subject=2, dialogue="好。")
+        performance.check_speech(cue, [first, dict(subject=2)], 0)
+        for text in ("人物 2 保持沉默", "<Subject 2>不出声", "(S2) remains silent"):
+            performance.check_speech(text, [first], 0)
+            with self.assertRaisesRegex(ValueError, "人物 2"):
+                performance.check_speech(text, [first, second], 0)
+        with self.assertRaisesRegex(ValueError, "无对白"):
+            performance.check_speech("本段无对白，只有脚步声", [first], 0)
+        with self.assertRaisesRegex(ValueError, "说话人未出场"):
+            performance.check_speech("(S2) replies: <d>[English] Yes.</d>", [dict(subject=1)], 0)
+
+    def test_ai_casting_keeps_repeated_speaker_and_rejects_unapproved_extra_turn(self):
+        story = "@图片1 问「几点？」 @图片2 回答「三点。」 @图片1 追问「下午？」"
+        rows = [dict(subject=1, dialogue="几点？"),dict(subject=2, dialogue="三点。"),dict(subject=1, dialogue="下午？")]
+        req = dict(self.req, kind="casting", consent=True, prompt=story, expected_provider="gemini",
+                   segment_prompts=["路上交谈", "上车", "车站特写"], shot_cast=[None, [dict(subject=2)], []])
+        with patch.object(rewriter, "_call_gemini", return_value=json.dumps({"shot_cast":[rows,None,None]})) as call:
+            response = drafts.generate(req)
+            self.assertEqual(response["shot_cast"], [rows, [dict(subject=2)], []])
+            self.assertIn("several turns", call.call_args.args[2])
+            for bad in (rows[::-1], rows[:2], rows + [dict(subject=2, dialogue="新增")],
+                        [*rows[:2], dict(rows[2], subject=2)]):
+                call.return_value = json.dumps({"shot_cast":[bad, None, None]})
+                with self.assertRaisesRegex(ValueError, "说话人"):
+                    drafts.generate(req)
+
+    def test_turn_limits_and_duplicate_empty_slots(self):
+        rows = [dict(subject=1, action="点头 " + str(n)) for n in range(performance.MAX_TURNS)]
+        self.assertEqual(performance.plan([rows], 1, 1), [rows])
+        with self.assertRaisesRegex(ValueError, "轮"):
+            performance.plan([rows + [dict(subject=1, dialogue="结束")]], 1, 1)
+        with self.assertRaisesRegex(ValueError, "空白"):
+            performance.plan([[dict(subject=1), dict(subject=1, action="挥手"), dict(subject=1)]], 1, 1)

@@ -5,7 +5,7 @@ import math
 from pathlib import Path
 
 from . import batch, clips, jobs, performance, storyboard
-from .rewriter import CHINESE_NAME, LABEL
+from .rewriter import CHINESE_NAME, LABEL, with_character_reference
 
 # MiniMax H3-Base-Ref2VA model card. Community workflows may differ, so
 # advise about these limits without changing the worker's acceptance policy.
@@ -101,9 +101,10 @@ def _take(req: dict, index: dict) -> dict:
         counts = {LABEL[k]: len(items) for k, items in chosen.items()}
         result["shot_references"] = []
         for i, shot in enumerate(shots):
-            storyboard.validate_references(scripts[i], i + 1, counts, continuing=bool(i or source))
-            performance.project(scripts[i], shot, owners, i)
-            performance.check_speech(scripts[i], shot, i)
+            text = with_character_reference(scripts[i], chosen, active=set())
+            storyboard.validate_references(text, i + 1, counts, continuing=bool(i or source))
+            performance.project(text, shot, owners, i)
+            performance.check_speech(text, shot, i)
             mapping = performance.numbers(owners, shot)
             result["shot_references"].append([
                 f"<{LABEL[k]} {n}>" for k, pool in chosen.items() for n in range(1, len(pool) + 1)

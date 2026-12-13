@@ -108,7 +108,9 @@ globalThis.studioFlow = (() => {
       const lines = take.references.map(ref => [ref.label, ref.role, ref.name].filter(Boolean).join(" · "));
       if (take.extension) lines.push("接续原片 · " + take.extension);
       if (take.tail_label) lines.push(take.tail_label + " · 自动接入上一段末帧");
-      if (take.shot_references) lines.push("这里显示全片编号。各段只上传出场者的绑定素材，按段重新编号。上一段的衔接画面仍会保留。");
+      if (take.shot_references) lines.push(payload.segmented
+        ? "这里显示全片编号。各段只上传出场者的绑定素材，按段重新编号。上一段的衔接画面仍会保留。"
+        : "下方列出本镜实际使用的素材原编号。未出场人物的主图、附图和绑定声音不会上传。");
       return lines;
     }
     const name = id => state.assets.find(a => a.id === id)?.name || "素材已移除";
@@ -178,9 +180,19 @@ globalThis.studioFlow = (() => {
       }
       if (payload.intentional_repeats?.includes(i + 1)) row.append(el("div", "已标记有意重复，仍检查画面。"));
       if (payload.shot_cast) {
-        const cast = el("div", "出场 · " + studioPerformance.describe(payload.shot_cast[i]));
+        const shot = payload.shot_cast[i];
+        const cast = el("div", shot?.length > 1
+          ? "按顺序表演\n" + shot.map((person, j) => (j+1) + ". " + studioPerformance.describe([person])).join("\n")
+          : "出场 · " + studioPerformance.describe(shot));
         cast.className = "plan-edge";
         row.append(cast);
+        const seconds = (Math.floor(total / count) + (i < total % count ? 1 : 0)) / 24;
+        const reading = studioPerformance.timing(payload.shot_cast[i], seconds);
+        if (reading) {
+          const line = el("small", reading.value + "。原文已有的台词只写入提示词一次。");
+          if (reading.long) line.className = "caution";
+          row.append(line);
+        }
         const labels = report?.takes?.[0]?.shot_references?.[i];
         if (labels) row.append(el("small", "原素材编号 · " + (labels.join("  ") || "无独立参考")));
       }

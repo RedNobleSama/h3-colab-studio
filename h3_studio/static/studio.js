@@ -70,6 +70,8 @@ globalThis.studioUI = (() => {
     $("modeNote").textContent = usingCharacter() ? (castIds().length > 1
       ? "点击各人的 @图片 编号写动作和对白。点「多人选角」可改主次、造型和性格。"
       : "已选主角。点「多人选角」加人，或直接写动作和对白。") : notes[mode];
+    $("useExample").textContent = usingCharacter() && castIds().length > 1
+      ? (castIds().length === 2 ? "填入双人示例" : "填入三人示例") : "填入示例";
     $("promptTitle").textContent = img ? "描述图片" : state.segmented ? "写下故事" : "描述画面";
     $("trayTitle").textContent = img ? (usingSD() ? "底图（可选，限 1 张）" : "参考图（可选）") : usingCharacter() || state.tray.length ? "已选素材" : "添加参考素材";
     $("btnClearTray").classList.toggle("hidden", !usingCharacter() && !state.tray.length);
@@ -165,21 +167,30 @@ globalThis.studioUI = (() => {
     const previous = switching ? mediaDrafts.get("video")?.prompt : $("promptInput").value;
     const final = switching ? promptDrafts.get("video")?.text : $("finalPromptInput").value;
     const board = (long || !img) && state.storyboard;
-    if ((previous || final || board) && !confirm("示例会替换当前描述、最终提示词和相关分镜。确定继续吗？")) return;
-    if (long && $("btnRewrite").disabled) return toast("请等本次 AI 请求结束再试。");
+    const cast = !!globalThis.studioPerformance && usingCharacter() && castIds().length > 1;
+    const single = (long || !img) && globalThis.studioPerformance?.snapshot().singleCasting;
+    if ($("btnRewrite").disabled) return toast("请等本次 AI 请求结束再试。");
+    if ((previous || final || board || single) && !confirm("示例会替换当前描述、最终提示词、相关分镜和对应的出场台词。确定继续吗？")) return;
     if (long) {
-      setMode("text");
+      setMode(cast ? "ref" : "text");
       $("engineInput").value = "enhanced";
       state.segmentPreference = true;
       syncSecondsUI(30);
       updateEngineUI();
     }
+    if (single) studioPerformance.restore();
     if (board) setStoryboard(null);
     $("btnClearFinalPrompt").click();
-    $("promptInput").value = examplePrompt();
+    const seconds = clampSeconds($("secondsNumberInput").value || $("secondsInput").value);
+    const exampleRows = cast && studioPerformance.example(state.segmented ? segmentCount(seconds) : 1, seconds, castIds().length);
+    $("promptInput").value = exampleRows ? exampleRows.map(item => item.prompt).join("\n") : examplePrompt();
     syncPromptReferences(true);
-    if (long) createManualStoryboard();
-    else {
+    if (long || (cast && state.segmented)) createManualStoryboard();
+    if (cast) {
+      studioPerformance.loadExample(exampleRows);
+      $("rewriteStatus").textContent = "已在本机填入示例。可在人物行直接调整动作、说话顺序和台词。";
+      $(state.segmented ? "shotCastTools" : "singleCasting").scrollIntoView({block:"nearest"});
+    } else if (!long) {
       updateStoryboardWarning();
       $("promptInput").focus();
     }

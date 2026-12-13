@@ -66,6 +66,18 @@ class TestPortableDraft(unittest.TestCase):
         self.assertEqual(converted["storyboard"]["shot_states"], ["起点", "抬手", "双手空着", ""])
         self.assertEqual(converted["storyboard"]["intentional_repeats"], [3])
 
+    def test_multi_turn_speakers_keep_their_order_when_remapping_a_project(self):
+        turns = [dict(subject=1, dialogue="一个人？"), dict(subject=2, dialogue="嗯。"),
+                 dict(subject=1, dialogue="一起吧。", action="推开门")]
+        self.draft["storyboard"].update(cast_ids=["lead","guest"], shot_cast=[turns, [], None])
+        self.draft["singleCasting"] = dict(cast_ids=["lead","guest"], shot_cast=[turns])
+        portable.collect(self.draft)
+        converted = portable.remap(self.draft, self.mapping)
+        self.assertEqual(converted["singleCasting"]["cast_ids"], ["new_lead","new_guest"])
+        self.assertEqual(converted["storyboard"]["shot_cast"][0], turns)
+        self.assertEqual(converted["singleCasting"]["shot_cast"], [turns])
+        portable.collect(converted)
+
     def test_unselected_performers_are_not_archived_or_reassigned_by_slot(self):
         line = dict(subject=2, dialogue="guest，你好。", action="递信")
         self.draft["storyboard"].update(cast_ids=["lead", "guest"], shot_cast=[None, [line], []])

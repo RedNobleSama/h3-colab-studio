@@ -130,6 +130,26 @@ class TestCastCLI(StudioTestCase):
             self.assertEqual([[p["id"] for p in row] for row in rows], [["a"], []])
             self.assertNotIn("jpeg", str(rows))
 
+    def test_extract_dialogue_local_preflight_and_submit_preserve_order(self):
+        base = ("video", "--mode", "ref", "--character-id", "lead", "--co-lead-id", "a",
+                "--prompt", "@图片1 问「伞呢？」 @图片2 回答「门边。」 @图片1 追问「哪边？」", "--extract-dialogue")
+        with (patch.object(cli, "run_rewrite") as rewrite,
+              patch.object(cli, "submit_video_job", return_value=dict(id="clip", width=480, height=480,
+                                                                      seconds=10, task="Ref2VA", seed=1)) as submit,
+              patch.object(cli, "_finish", return_value=0)):
+            report = json.loads(self.invoke(*base, "--check-only"))
+            self.assertEqual([p["subject"] for p in report["shot_cast"][0]], [1,2,1])
+            self.assertEqual(report["takes"][0]["shot_references"], [["<Picture 1>", "<Picture 2>"]])
+            self.invoke(*base, "--segmented", "--seconds", "30", expected=1)
+            self.invoke(*base, "--check-actions", expected=1)
+            self.invoke("video", "--mode", "text", "--extract-dialogue", expected=1)
+            self.invoke("video", "--mode", "ref", "--character-id", "a", "--prompt", "他说「你好」",
+                        "--extract-dialogue", expected=1)
+            submit.assert_not_called()
+            self.invoke(*base)
+            self.assertEqual(submit.call_args.args[0]["shot_cast"], report["shot_cast"])
+            rewrite.assert_not_called()
+
     def test_resume_stops_at_review_without_monitoring_or_queueing(self):
         job = dict(id="series", segmented=True, status="review", segment_index=1, segments=[{}, {}])
         config.save_json(config.JOBS_PATH, [job])

@@ -35,6 +35,7 @@
 #planShots > div, #planMaterials > div { border-bottom: 1px solid var(--border); font-size: 13px; padding: 6px 0; white-space: pre-wrap; }
 #planShots strong { display: block; color: var(--primary); }
 #planShots small { display: block; color: var(--muted); margin: 4px 0; }
+#planShots small.caution { color: #f1bf79; }
 #planWarning:empty, #planPreviewHint:empty, #creativeBar [hidden], #flow[hidden], #flow [hidden],
 #planDialog [hidden], #recoveryGroup[hidden] { display: none; }
 @media (max-width: 1130px) {

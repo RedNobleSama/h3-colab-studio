@@ -1231,6 +1231,137 @@ class BrowserWorkflow(unittest.TestCase):
         self.assertFalse(self.worker.prompts)
         self.assertFalse(self.errors + self.outside)
 
+    def test_multiple_turns_same_speaker_local_extraction_and_short_render(self):
+        ids = self.add_cast()
+        page = self.open()
+        get = page.locator
+        get("#openCast").click()
+        for aid in ids[:2]:
+            get(f'#castingGallery [data-id="{aid}"]').click()
+        get("#applyCast").click()
+        original = "@图片1 问「伞呢？」 @图片2 回答「在门边。」 @图片1 说「找到了！」"
+        get("#promptInput").fill(original)
+        get("#singleCasting summary").click()
+        local = get("#singleCastTools").get_by_text("本机提取台词")
+        with patch.object(rewriter, "_http_json") as ai:
+            local.click()
+            inputs = get('#singlePerformance [data-part="dialogue"]')
+            expect(inputs).to_have_count(3)
+            expect(get("#singleCastTools")).to_contain_text("人物 1 出场 1 段，2 句")
+            expect(get("#singlePerformance .performance-time")).to_contain_text("3 句")
+            get("#singleCastTools").get_by_text("撤销未改动的分配").click()
+            expect(inputs).to_have_count(0)
+            local.click()
+            expect(inputs.nth(2)).to_have_value("找到了！")
+            get("#singlePerformance .turn-controls").first.get_by_text("下移").click()
+            get("#btnGenerate").click()
+            expect(get("#toasts")).to_contain_text("说话人")
+            self.assertFalse(self.worker.prompts)
+            get("#singlePerformance .turn-controls").first.get_by_text("下移").click()
+            get('#singlePerformance [data-part="action"]').last.fill("提起雨伞")
+            expect(get("#creativeStatus")).to_contain_text("已存到本机")
+            page.reload()
+            expect(inputs.nth(2)).to_have_value("找到了！")
+            expect(get("#promptInput")).to_have_value(original)
+            self.clip(10.25)
+            get("#btnGenerate").click()
+            expect(get("#planShots")).to_contain_text("3 句 · 试读约")
+            expect(get("#planShots")).to_contain_text("提起雨伞")
+            get("#planSubmit").click()
+            expect(get(".job-card").first).to_contain_text("已完成")
+            ai.assert_not_called()
+        graph = next(iter(self.worker.prompts.values()))["prompt"]
+        self.assertEqual([k for k in graph if k.startswith("ri")], ["ri0", "ri1"])
+        prompt = graph[fixture.workflows.N_COND]["inputs"]["prompt"]
+        for line in ("伞呢？","在门边。","找到了！"):
+            self.assertEqual(prompt.count(line), 1)
+        self.assertIn("Spoken line 3 belongs only to <Subject 1>", prompt)
+        self.assertFalse(self.errors + self.outside)
+
+    def test_cast_aware_examples_sample_three_leads_without_changing_mode_or_contacting_ai(self):
+        ids = self.add_cast()
+        page = self.open(390)
+        get = page.locator
+        get("#openCast").click()
+        for aid in ids[:3]:
+            get(f'#castingGallery [data-id="{aid}"]').click()
+        get("#applyCast").click()
+        expect(get("#useExample")).to_have_text("填入三人示例")
+        get("#promptInput").fill("原来的草稿")
+        page.evaluate("window.confirm = () => false")
+        get("#useExample").click()
+        expect(get("#promptInput")).to_have_value("原来的草稿")
+        page.evaluate("window.confirm = () => true")
+        with patch.object(rewriter, "_http_json") as ai:
+            get("#useExample").click()
+            expect(get('#singlePerformance [data-part="dialogue"]')).to_have_count(4)
+            expect(get('#singlePerformance [data-part="dialogue"]').last).to_have_value("生日快乐！")
+            get("#exampleStory").click()
+            self.assertEqual(page.evaluate("studioPerformance.snapshot()"), {})
+            expect(get("#shotPerformance2 select")).to_have_value("empty")
+            expect(get("#shotPerformance1 input[type=checkbox]").nth(1)).to_be_checked()
+            expect(get("#shotPerformance1 input[type=checkbox]").first).not_to_be_checked()
+            expect(get("#shotPerformance1 input[type=checkbox]").last).not_to_be_checked()
+            expect(get("#shotCastTools")).to_contain_text("人物 3 出场 1 段，1 句")
+            self.assertEqual(page.evaluate("state.mode"), "ref")
+            self.assertFalse(self.worker.prompts)
+            get('#shotPerformance0 [data-part="dialogue"]').last.fill("恭喜你！")
+            get("#btnGenerate").click()
+            expect(get("#planShots")).to_contain_text("恭喜你！")
+            expect(get("#planShots")).to_contain_text("空镜")
+            self.clip(4.25)
+            with page.expect_request("**/generate/video") as submission:
+                get("#planPreview").click()
+            request = submission.value.post_data_json
+            self.assertEqual(request["trial_for"], 30)
+            self.assertEqual([t["subject"] for t in request["shot_cast"][0]], [1,2,1,3])
+            expect(get(".job-card").first).to_contain_text("已完成")
+            ai.assert_not_called()
+        graph = next(iter(self.worker.prompts.values()))["prompt"]
+        self.assertEqual(sum(k.startswith("ri") for k in graph), 3)
+        text = graph[fixture.workflows.N_COND]["inputs"]["prompt"]
+        self.assertNotIn("生日快乐！", text)
+        for line in ("喜欢吗？", "好香！", "送给你。", "恭喜你！"):
+            self.assertEqual(text.count(line), 1)
+        self.assertFalse(self.errors + self.outside)
+
+    def test_edit_dialogue_returns_reorder_or_remove_all_turns_on_mobile(self):
+        ids = self.add_cast()
+        page = self.open(360)
+        get = page.locator
+        get("#openCast").click()
+        for aid in ids[:2]:
+            get(f'#castingGallery [data-id="{aid}"]').click()
+        get("#applyCast").click()
+        get("#promptInput").fill("车站相遇\n并肩走向站台\n站牌特写")
+        get("#secondsNumberInput").fill("30")
+        get("#btnManualStoryboard").click()
+        box = get("#shotPerformance0")
+        box.locator("select").select_option("select")
+        lines = box.locator('[data-part="dialogue"]')
+        lines.first.fill("去哪儿？")
+        lines.last.fill("上海。")
+        add = page.get_by_label("第 1 段再加一轮人物 1")
+        add.click()
+        expect(lines).to_have_count(3)
+        expect(lines.last).to_be_focused()
+        lines.last.fill("赶得上吗？" * 12)
+        expect(box.locator(".performance-time")).to_contain_text("建议精简")
+        lines.last.fill("一起走吧。")
+        expect(box.locator(".performance-time")).not_to_contain_text("建议精简")
+        box.locator(".turn-controls").last.get_by_text("上移").click()
+        expect(lines.nth(1)).to_have_value("一起走吧。")
+        box.locator(".turn-controls").nth(1).get_by_text("删除").click()
+        expect(lines).to_have_count(2)
+        add.click()
+        lines.last.fill("快走吧。")
+        self.assertFalse(box.evaluate("el => el.scrollWidth > el.clientWidth + 1"))
+        box.locator("input[type=checkbox]").first.uncheck()
+        expect(lines).to_have_count(1)
+        expect(lines).to_have_value("上海。")
+        expect(get("#shotCastTools")).to_contain_text("人物 1 出场 0 段，0 句")
+        self.assertFalse(self.worker.prompts or self.errors or self.outside)
+
     def test_reuse_cast_scene_across_projects_on_mobile(self):
         ids = {}
         for name, color in (("小岚", "blue"), ("店员", "white"), ("花店", "green")):

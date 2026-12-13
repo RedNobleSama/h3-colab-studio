@@ -21,7 +21,8 @@ spills, misses, fantasy and static scenes. Distinguish what is visible from what
 Do not infer an event between samples, behind occlusion or outside this time window. Never infer audio.
 Check visible inconsistencies in character design, clothing, role swaps and who initiates an
 action or receives an object. If on_camera is given, it describes the performers for this shot,
-not a requirement for everyone to be visible at all times. An empty list is a people-free cutaway.
+not a requirement for everyone to be visible at all times. A repeated Subject is another turn
+for the same performer. An empty list is a people-free cutaway.
 Respect scripted entrances, exits and costume changes. Do not identify real people or infer speech.
 Distinguish a role change from a camera reversal. If the evidence is ambiguous, use uncertain.
 Return just one JSON object with exactly these fields:

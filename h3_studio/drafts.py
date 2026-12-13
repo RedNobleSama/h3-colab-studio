@@ -151,8 +151,8 @@ Use no information from a later shot as if it had already happened."""
     return filled
 
 
-def _casting(rw: dict, req: dict) -> dict:
-    """Assign only unlocked shots. Send plain creative text, never asset IDs, names or files."""
+def _cast_context(req: dict) -> tuple[dict, dict]:
+    """Validate locally before either matching explicit speakers or consulting a text model."""
     seconds = req.get("seconds")
     if (req.get("mode") != "ref" or not req.get("character_id") or type(seconds) not in (int, float)
             or not 4 <= seconds <= config.MAX_VIDEO_SECONDS):
@@ -160,9 +160,12 @@ def _casting(rw: dict, req: dict) -> dict:
     schedule = storyboard.plan_frames(seconds) if req.get("segmented") else [round(seconds * config.FPS)]
     count = len(schedule)
     prompts = req.get("segment_prompts")
+    story, chosen, _, source = jobs.resolve_video_inputs(req, include_tail=False)
+    if prompts is None and not req.get("segmented"):
+        prompts = [req.get("final_prompt") or story]
     if not isinstance(prompts, list) or len(prompts) != count or not all(_text(s) for s in prompts):
         raise ValueError(f"请先补齐 {count} 段分镜文字。")
-    story, chosen, _, source = jobs.resolve_video_inputs(req, include_tail=False)
+    prompts = [rewriter.with_character_reference(text, chosen, active=set()) for text in prompts]
     actors = []
     for item in chosen["image"]:
         if not item.get("character"):
@@ -182,6 +185,23 @@ def _casting(rw: dict, req: dict) -> dict:
         performance.check_speech(text, existing[i], i)
     payload = dict(story=_text(story), cast=actors, shots=prompts, existing=existing,
                    seconds=[f / config.FPS for f in schedule], **storyboard.continuity_options(req))
+    return payload, owners
+
+
+def extract_dialogue(req: dict) -> dict:
+    """Retrieve speaker numbers and lines from local text without using a model."""
+    data, owners = _cast_context(req)
+    result = performance.extract(data["shots"], data["existing"], len(data["cast"]))
+    for i, shot in enumerate(result["shot_cast"]):
+        performance.project(data["shots"][i], shot, owners, i)
+    return result
+
+
+def _casting(rw: dict, req: dict) -> dict:
+    """Assign only unlocked shots. Send plain creative text, never asset IDs, names or files."""
+    payload, owners = _cast_context(req)
+    existing, prompts = payload["existing"], payload["shots"]
+    count = len(prompts)
     instructions = performance.INSTRUCTIONS + """
 Return only {"shot_cast":[...]} with the same number of entries as shots. Fill null entries in
 existing. Keep every other entry fixed. The shots are already written and will not be changed.
@@ -192,8 +212,8 @@ Respect the exact picture numbers in them. Do not assign a quoted line to a diff
     if set(result) != {"shot_cast"} or not isinstance(raw, list) or len(raw) != count:
         raise ValueError("AI 返回的戏份安排不完整，已保留原稿。")
     merged = [old if old is not None else new for new, old in zip(raw, existing)]
-    shots = performance.plan(merged, count, len(actors), generated=True)
-    performance.validate_suggestion(shots, prompts, owners, story, locked=existing)
+    shots = performance.plan(merged, count, len(payload["cast"]), generated=True)
+    performance.validate_suggestion(shots, prompts, owners, payload["story"], locked=existing)
     return {"shot_cast": shots}
 
 

@@ -300,6 +300,10 @@ def _build_request(args: argparse.Namespace) -> dict[str, Any]:
                 raise ValueError("--segment-prompts 和 --rewrite 只能选择一个。")
             req["segment_prompts"] = _read_segment_prompts(prompt_path, len(frames))
 
+    if getattr(args, "extract_dialogue", False) and (
+            args.mode != "ref" or args.check_actions or not (args.character_id or args.character or args.character_job)
+            or (req.get("segmented") and not prompt_path)):
+        raise ValueError("--extract-dialogue 需要 ref 人物图和台词原文，分段时请传 --segment-prompts。仅核对时配合 --check-only。")
     if getattr(args, "shot_cast", None):
         if (args.mode != "ref" or not (args.character_id or args.character or args.character_job)
                 or (req.get("segmented") and not prompt_path)):
@@ -521,9 +525,20 @@ def _cmd_video(args: argparse.Namespace) -> int:
         aspect=args.aspect, resolution=args.resolution, fast=not args.quality,
         intensity=args.intensity, engine="lite" if args.lite else "enhanced", seed=args.seed,
     )
+    local = None
+    if getattr(args, "extract_dialogue", False):
+        local = drafts.extract_dialogue(req)
+        req["shot_cast"] = local["shot_cast"]
     if args.check_only:
-        print(json.dumps(reference_check.inspect(req), ensure_ascii=False, indent=2))
+        report = reference_check.inspect(req)
+        if local:
+            report.update(local)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
+    if local:
+        print(f"已在本机提取 {len(local['filled'])} 段原话，保留未说话的人物。", flush=True)
+        if local["unclear"]:
+            print("说话人不明确，已跳过第 " + "、".join(map(str, local["unclear"])) + " 段。", flush=True)
     if args.rewrite:
         print("正在使用外部 LLM 规划分镜..." if args.segmented else "正在改写 H3 提示词...", flush=True)
         rw = run_rewrite(req)
@@ -944,6 +959,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_vid.add_argument("--segment-prompts", metavar="FILE", help="使用分镜 JSON 字符串数组，自动开启分段，不能与 --rewrite 同用")
     s_vid.add_argument("--compare-cast", action="store_true",
                        help="自动检查时另向看图服务发送当段人物主图缩略图，核对角色外观、动作分工和交接对象")
+    s_vid.add_argument("--extract-dialogue", action="store_true", help="本机按说话人提取原话，保留已指定段落和未说话的人物")
     s_vid.add_argument("--shot-cast", metavar="FILE", help="参考视频的逐段出场、动作与台词 JSON 数组，单条视频用一段")
     _add_continuity_options(s_vid)
     review = s_vid.add_mutually_exclusive_group()

@@ -106,3 +106,44 @@ test("本机动作检查使用实际生效的提示词，不发送密钥、人�
   for (const tag of ["＠图片１", "<Video 2>", "<d>台词", "a\nb"]) assert.ok(invalid(tag));
   assert.equal(invalid("对方托稳后再松手"), false);
 });
+
+const performanceContext = vm.createContext({});
+vm.runInContext(fs.readFileSync(path.join(__dirname, "../h3_studio/static/performance.js"), "utf8"), performanceContext);
+const performanceEditor = performanceContext.studioPerformance;
+
+test("双人和三人示例按镜头时长分配动作，人物台词只需在一处编辑", () => {
+  for (const size of [2,3]) {
+    for (let count = 1; count <= 11; count++) {
+      const shots = performanceEditor.example(count, count * 10, size);
+      assert.equal(shots.length, count);
+      assert.equal(new Set(shots.map(s => s.prompt)).size, count);
+      for (const shot of shots) {
+        const ids = new Set(shot.shot.map(t => t.subject));
+        assert.ok(shot.shot.every(t => t.subject >= 1 && t.subject <= size));
+        for (const match of shot.prompt.matchAll(/@图片(\d+)/g)) assert.ok(ids.has(Number(match[1])));
+        for (const t of shot.shot.filter(t => t.dialogue)) {
+          assert.ok(!shot.prompt.includes(t.dialogue));
+          assert.ok(shot.prompt.includes("@图片" + t.subject));
+        }
+      }
+      const handoff = shots.find(s => s.shot.length > 1);
+      assert.deepEqual(Array.from(handoff.shot, p => p.subject), size === 3 ? [1,2,1,3] : [1,2,1]);
+      if (count >= 3) assert.equal(shots.at(-1).shot.length, 0);
+    }
+    const short = performanceEditor.example(1,4,size)[0];
+    assert.equal(short.shot.filter(row => row.dialogue).length,2);
+  }
+});
+
+test("试读字数和换句只作提醒，不改动用户剧本", () => {
+  for (const shot of [null, [], [{subject:2,action:"看窗外"}]]) {
+    assert.equal(performanceEditor.timing(shot,8),null);
+  }
+  const rows = [{subject:1,dialogue:"有时间吗？"},{subject:2,dialogue:"Yes, of course!"},{subject:1,dialogue:"太好了。"}];
+  const before = JSON.stringify(rows);
+  assert.equal(performanceEditor.timing(rows,10).long,false);
+  const late = performanceEditor.timing([...rows,{subject:2,dialogue:"一句又一句。".repeat(12)}],4);
+  assert.equal(late.long,true);
+  assert.match(late.value,/4 句.*精简/);
+  assert.equal(JSON.stringify(rows),before);
+});
