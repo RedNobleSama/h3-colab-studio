@@ -4,6 +4,7 @@ globalThis.studioContinuity = (() => {
     const edges = plan?.shot_states, repeats = plan?.intentional_repeats;
     return {
       ...(edges?.some(s => s.trim()) ? {shot_states: edges.map(s => s.trim())} : {}),
+      ...(plan?.shot_actions?.some(s => s.trim()) ? {shot_actions: plan.shot_actions.map(s => s.trim())} : {}),
       ...(repeats?.length ? {intentional_repeats: [...repeats]} : {}),
     };
   }
@@ -28,6 +29,14 @@ globalThis.studioContinuity = (() => {
     });
   }
   function valid(board) {
+    if (globalThis.studioActions?.enabled()) {
+      const bad = (board.shot_actions || []).findIndex(s => s.length > 180 || studioActions.invalid(s));
+      if (bad >= 0) {
+        $("shotInteraction" + bad)?.focus();
+        toast("本段动作要求限 180 字，请把素材编号和台词标签写进动作描述。", "err");
+        return false;
+      }
+    }
     const index = (board.shot_states || []).findIndex(s => s.length > 180 ||
       /[@＠<＜]\s*(?:图片|圖片|影片|视频|視頻|音频|音頻|音訊|主体|主體|Picture|Image|Video|Audio|Subject)\s*\d+|<\s*\/?\s*d\s*>|[\x00-\x1f\x7f-\x9f]/i.test(s));
     if (index < 0) return true;
@@ -70,6 +79,22 @@ globalThis.studioContinuity = (() => {
     title.textContent = "本段新动作";
     title.htmlFor = input.id = "shotAction" + i;
     label.insertBefore(title, input);
+    const relation = document.createElement("label");
+    relation.className = "shot-edge shot-interaction muted";
+    relation.textContent = "本段要求";
+    const detail = document.createElement("input");
+    detail.type = "text";
+    detail.id = "shotInteraction" + i;
+    detail.maxLength = 180;
+    detail.placeholder = "可选，写清操作对象、落点或接触顺序";
+    detail.value = board.shot_actions?.[i] || "";
+    detail.oninput = () => {
+      board.shot_actions ??= Array(count).fill("");
+      board.shot_actions[i] = detail.value;
+      if (!board.shot_actions.some(Boolean)) delete board.shot_actions;
+    };
+    relation.append(detail);
+    label.append(relation);
     label.append(boundary(i + 1, "终点", i + 1 === count ? "可选，如双手空着，走出画面" : "可选，填好后自动作为下一段起点"));
     if (i) {
       const note = document.createElement("div");

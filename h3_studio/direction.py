@@ -12,7 +12,7 @@ from typing import Any
 
 from PIL import Image
 
-from . import config, media, rewriter, storyboard
+from . import action_logic, config, media, rewriter, storyboard
 
 _SYSTEM = """You edit the NEXT clip of a continuous MiniMax H3 film. Return only the revised
 next_draft, in its original language and format, with all section headers in the original order.
@@ -161,6 +161,13 @@ def suggest_next(job: dict[str, Any], cfg: dict[str, Any], *,
     options = storyboard.continuity_options(job)
     if job.get("shot_states"):
         options["next_start"], options["next_end"] = job["shot_states"][index + 1:index + 3]
+    if job.get("action_logic"):
+        if job.get("action_notes"):
+            options["action_notes"] = job["action_notes"]
+        if current.get("action_note"):
+            options["preceding_action"] = current["action_note"]
+        if following.get("action_note"):
+            options["action_note"] = following["action_note"]
     text = json.dumps({
         "preceding_prompt": previous.strip(),
         "next_draft": draft.strip(),
@@ -174,6 +181,10 @@ def suggest_next(job: dict[str, Any], cfg: dict[str, Any], *,
         before_send()
     try:
         system = _SYSTEM + ("\n" + storyboard.continuity_instructions(options) if options else "")
+        if job.get("action_logic"):
+            system += action_logic.instructions(job)
+            system += ("Prefer the observed object locations and ownership at the cut over preceding_action. "
+                       "Bridge to the planned next action without resetting or duplicating objects.")
         raw = call(conf, rw, system, parts, **({"automatic": True} if automatic else {}))
     except (RuntimeError, OSError, json.JSONDecodeError) as exc:
         # A proxy may echo credentials or private request content in its error body.

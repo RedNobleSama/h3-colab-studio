@@ -17,6 +17,7 @@ globalThis.studioProjects = (() => {
     const prompts = Object.fromEntries(promptDrafts);
     prompts[promptContext] = {text: $("finalPromptInput").value, source: state.rewriteSource};
     const values = Object.fromEntries(fields.map(key => [key, $(key).value]));
+    if ($("actionNotes").value) values.actionNotes = $("actionNotes").value;
     if (values.imgEngineInput === "ph3" || !values.sdLora) values.sdStyleLora = "";
     return {
       version: 1, mode: state.mode, media, prompts,
@@ -27,6 +28,7 @@ globalThis.studioProjects = (() => {
       segmented: state.segmented, review: $("reviewInput").checked, storyboard: state.storyboard,
       reviewOnWarning: $("reviewWarningInput").checked, longTake: $("longTakeInput").checked,
       reviewUnchecked: $("reviewStrictInput").checked,
+      ...(globalThis.studioActions && !studioActions.enabled() ? {actionLogic: false} : {}),
       // Save the preference only. Each render needs its own provider-specific confirmation.
       autoDirect: $("autoDirectInput").checked,
     };
@@ -78,6 +80,9 @@ globalThis.studioProjects = (() => {
     if (recovery !== "tab") globalThis.studioRecovery?.reset(recovery);
     globalThis.studioFlow?.reset();
     for (const key of fields) $(key).value = values[key];
+    $("actionLogic").checked = data.actionLogic !== false;
+    $("actionNotes").value = values.actionNotes || "";
+    $("actionOptions").open = data.actionLogic === false || !!values.actionNotes;
     // Clear both menus before applying a saved model, even when the family hasn't changed.
     $("sdCheckpointInput").dataset.engine = "";
     $("sdLora").dataset.engine = "";
@@ -239,7 +244,6 @@ globalThis.studioProjects = (() => {
     if (!syncTakeReferences()) return toast("请先核对批量描述中的素材编号。", "err");
     const prompts = $("videoTakes").value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
     if (prompts.length < 2 || prompts.length > 8) return toast("每行一条，最多 8 条，至少 2 条。", "err");
-    if (!confirm(`仅按下方各行描述提交 ${prompts.length} 条独立视频？每条 ${payload.seconds} 秒，将分别占用 Colab GPU。`)) return;
     if (state.projectId) payload.project_id = state.projectId;
     const request = {...payload, prompt: "", final_prompt: "", colab_url: url, prompts};
     const body = JSON.stringify(request);
@@ -247,10 +251,21 @@ globalThis.studioProjects = (() => {
     const status = msg => { $("videoBatchStatus").textContent = msg; };
     let submitting = false;
     try {
+      const stamp = () => JSON.stringify([state.projectId, $("videoTakes").value, collectRequestPayload(),
+        $("colabUrlInput").value.trim(), $("workerToken").value]);
+      const before = stamp();
+      const reports = await globalThis.studioActions?.inspect(request) || [];
+      const warnings = reports.flatMap((report, i) => report.warnings.map(w => "第 " + (i + 1) + " 条 · " + w));
+      const control = reports.length ? "本机将逐条补充动作提示。" +
+        (request.action_notes ? "\n全片要求 · " + request.action_notes : "") : "";
+      if (before !== stamp()) return status("内容已变化，请重新核对。");
+      if (!confirm([`仅按下方各行描述提交 ${prompts.length} 条独立视频？每条 ${payload.seconds} 秒，将分别占用 Colab GPU。`,
+        control, ...warnings].filter(Boolean).join("\n"))) return;
       if (globalThis.studioReferences?.needed(request)) {
         status("在本机逐条核对素材…");
         if (!await studioReferences.allow(request)) return status("已取消，本次未提交。");
       }
+      if (before !== stamp()) return status("内容已变化，本次未提交。");
       submitting = true;
       status("正在逐条提交，请勿重复操作…");
       const result = await api("/api/generate/videos", {method: "POST", body});

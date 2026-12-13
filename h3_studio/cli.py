@@ -14,7 +14,7 @@ from typing import Any
 
 from PIL import Image
 
-from . import (__version__, batch, direction, drafts, enhance, jobs, lora_jobs, portable_videos, postprocess, project_package, projects,
+from . import (__version__, action_logic, batch, direction, drafts, enhance, jobs, lora_jobs, portable_videos, postprocess, project_package, projects,
                reference_check, rewriter, sd, storyboard)
 from .comfy_client import COMFY, MONITOR
 from .config import FPS, OUTPUTS_DIR, PROJECT_ROOT, load_config, save_config
@@ -244,6 +244,8 @@ def _character_id(args: argparse.Namespace) -> str | None:
 
 
 def _add_continuity_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--no-action-logic", dest="action_logic", action="store_false", help="关闭视频动作与物体提示")
+    parser.add_argument("--action-notes", default="", help="全片的动作要求，如接收位置、物体归属，最多 300 字")
     parser.add_argument("--long-take", action="store_true", help="分段采用连续长镜头提示，保持动作和运镜方向")
     parser.add_argument("--continuity-notes", default="", help="全片共用的服装、场景和道具等连续性要求，最多 500 字")
 
@@ -258,6 +260,10 @@ def _build_request(args: argparse.Namespace) -> dict[str, Any]:
     elif getattr(args, "engine", None):
         raise ValueError("--engine 仅适用于 --mode image 的生图提示词改写。")
     prompt_path = getattr(args, "segment_prompts", None)
+    if args.mode != "image":
+        req.update(action_logic.options(vars(args)))
+    elif args.action_notes or not args.action_logic:
+        raise ValueError("动作逻辑仅用于视频。")
     req.update(storyboard.continuity_options(vars(args)))
     for flag in ("review", "review_on_warning", "auto_direct"):
         if getattr(args, flag, False):
@@ -278,17 +284,19 @@ def _build_request(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError("指定参考素材或延伸原片时请使用 --mode ref。")
         frames = plan_frames(args.seconds)
         req["segmented"] = True
-        if req.get("auto_direct") and not getattr(args, "check_only", False):
+        if req.get("auto_direct") and not (args.check_only or args.check_actions):
             target = direction.director_target(load_config())
             req["director_consent"] = target
             print(f"已启用 AI 导演。每次衔接会向 {target.get('base_url', 'Gemini')} 的 {target['model']} "
-                  f"发送剪辑点附近 3 帧、相邻分镜和连续性要求。预计最多另调用 {len(frames)-1} 次，可能计费。", flush=True)
+                  f"发送剪辑点附近 3 帧、相邻分镜、动作和连续性要求。预计最多另调用 {len(frames)-1} 次，可能计费。", flush=True)
         if prompt_path is not None:
             if args.rewrite:
                 raise ValueError("--segment-prompts 和 --rewrite 只能选择一个。")
             req["segment_prompts"] = _read_segment_prompts(prompt_path, len(frames))
 
     req["prompt"] = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else args.prompt
+    if getattr(args, "check_actions", False):
+        return req  # Text only. Do not import any supplied files or read worker settings.
     if args.cmd == "rewrite":
         if args.from_scratch:
             req.update(from_scratch=True, consent=True)
@@ -455,9 +463,17 @@ def _cmd_enhance(args: argparse.Namespace) -> int:
 
 
 def _cmd_video(args: argparse.Namespace) -> int:
+    if args.check_actions and (args.check_only or args.rewrite or args.auto_direct):
+        raise ValueError("--check-actions 仅在本机检查文字，不能同时启用素材核对、改写或 AI 导演。")
     if args.check_only and args.mode != "ref":
         raise ValueError("--check-only 用于核对参考视频素材，请使用 --mode ref。")
     req = _build_request(args)
+    if args.check_actions:
+        prompts = req.get("segment_prompts") or [req["prompt"]]
+        if not all(p.strip() for p in prompts):
+            raise ValueError("请先提供视频描述或分镜。")
+        print(json.dumps(action_logic.preview(dict(req, prompts=prompts)), ensure_ascii=False, indent=2))
+        return 0
     req.update(
         aspect=args.aspect, resolution=args.resolution, fast=not args.quality,
         intensity=args.intensity, engine="lite" if args.lite else "enhanced", seed=args.seed,
@@ -472,6 +488,10 @@ def _cmd_video(args: argparse.Namespace) -> int:
             req["segment_prompts"] = [s["prompt"] for s in rw["segments"]]
             if rw.get("shot_states"):
                 req["shot_states"] = rw["shot_states"]
+            if rw.get("shot_actions"):
+                req["shot_actions"] = rw["shot_actions"]
+            if rw.get("action_warning"):
+                print(rw["action_warning"], flush=True)
             if rw.get("state_warning"):
                 print(rw["state_warning"], flush=True)
         else:
@@ -852,6 +872,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_vid.add_argument("--url", help="Colab trycloudflare 地址")
     s_vid.add_argument("--mode", choices=["ref", "frames", "text"], default="ref")
     s_vid.add_argument("--check-only", action="store_true", help="仅将文件导入本地素材库并核对 ref 模式的引用与时长，输出 JSON，不连接模型或算力端")
+    s_vid.add_argument("--check-actions", action="store_true", help="仅在本机查看动作提示和待核对的落点，不导入文件、不生成视频")
     s_vid.add_argument("--prompt", default="")
     s_vid.add_argument("--prompt-file")
     s_vid.add_argument("--rewrite", action="store_true", help="先用 Gemini/OpenAI 改写为 H3 规范英文提示词")

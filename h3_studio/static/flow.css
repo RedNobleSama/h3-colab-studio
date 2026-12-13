@@ -29,6 +29,9 @@
 #planDialog .modal-footer { flex-wrap: wrap; }
 #planBack { margin-right: auto; }
 #planBudget { font-size: 14px; color: var(--primary); background: var(--tint); padding: 10px 12px; border-radius: 8px; }
+@media (max-width: 460px) {
+  #planBudget { font-size: 13px; text-wrap: balance; }
+}
 #planShots > div, #planMaterials > div { border-bottom: 1px solid var(--border); font-size: 13px; padding: 6px 0; white-space: pre-wrap; }
 #planShots strong { display: block; color: var(--primary); }
 #planWarning:empty, #planPreviewHint:empty, #creativeBar [hidden], #flow[hidden], #flow [hidden],
@@ -59,3 +62,19 @@
 #historyPages { font-size: 12px; margin-left: auto; }
 #historyPages button { padding: 3px 6px; }
 #historyPages[hidden], #historyReset[hidden] { display: none; }
+
+/* Keep local action guidance close to the story and its individual shots. */
+#actionOptions { border: 1px solid var(--border); border-radius: 9px; padding: 0 12px; min-width: 0; }
+#actionOptions summary, .action-card summary { cursor: pointer; }
+#actionOptions > summary { padding: 10px 0; font-size: 13px; }
+#actionSummary { color: var(--primary); margin-left: 8px; font-size: 12px; }
+.action-fields, #actionSettings:not([hidden]) { display: grid; grid-template-columns: minmax(0, 1fr); gap: 7px; }
+.action-fields { padding: 0 0 12px; font-size: 13px; line-height: 1.6; }
+#actionSettings > label { margin-top: 5px; }
+.action-tools { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.action-card { font-size: 13px; line-height: 1.65; color: var(--text); background: var(--tint);
+  margin-top: 7px; padding: 9px 12px; border-radius: 7px; overflow-wrap: anywhere; }
+.action-card strong, .action-card summary { color: var(--primary); }
+.action-card details { font-size: 12px; color: var(--muted); margin-top: 3px; }
+.action-warning { color: #f0c182; }
+.actions-off .shot-interaction, #actionSettings[hidden], #actionReport:empty { display: none; }

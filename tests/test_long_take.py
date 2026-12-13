@@ -119,13 +119,18 @@ class TestLongTake(StudioTestCase):
         self.model.assert_not_called()
         self.remote.queue_prompt.assert_not_called()
 
-    def test_untouched_default_notes_only_and_h3_sections(self):
+    def test_action_opt_out_notes_only_and_h3_sections(self):
         original = "\n\n".join(f"{k}:\n{v}" for k, v in BASE.items())
         req = dict(long_take=False, segment_prompts=[original, "Next.", "Finish."])
-        default = self.plan(**req, continuity_notes=" ")
+        default = self.plan(**req, continuity_notes=" ", action_logic=False)
         self.assertNotIn("long_take", default)
         self.assertNotIn("continuity_notes", default)
         self.assertEqual(self.render(default, 0)[1], original)
+        active = self.plan(**req, continuity_notes=" ")
+        prompt = self.render(active, 0)[1]
+        cue = sequence.action_cue(active, 0)
+        self.assertEqual(prompt.count(cue), 1)
+        self.assertEqual(prompt.replace("\n" + cue, ""), original)
         notes = self.plan(**req, continuity_notes="  蓝色风衣\n左手拿水壶  ")
         self.assertEqual(notes["continuity_notes"], "蓝色风衣\n左手拿水壶")
         prompt = self.render(notes, 0)[1]

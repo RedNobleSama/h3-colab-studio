@@ -329,6 +329,23 @@
 
         <!-- Video Params -->
         <div id="videoParams">
+          <details id="actionOptions">
+            <summary>动作与物体 <span id="actionSummary">自动 · 本机处理</span></summary>
+            <div class="action-fields">
+              <label class="segment-toggle"><input type="checkbox" id="actionLogic" checked>生成时补充动作逻辑</label>
+              <div class="muted">根据描述提示模型先准备、再接触、最后展示结果。无需配置 AI，也不会增加生成次数。</div>
+              <div id="actionSettings">
+                <label for="actionNotes">全片要求 <span class="muted">可留空，最多 300 字</span></label>
+                <input type="text" id="actionNotes" maxlength="300" placeholder="例如，红盒只有一个，对方托稳后才松手">
+                <div class="action-tools">
+                  <button class="btn btn-sm btn-secondary" id="checkActions">本机检查描述</button>
+                  <button class="btn-link" id="writeActions">AI 补全要求</button>
+                </div>
+                <div class="muted" id="actionHelp">本机只检查文字线索。AI 补全会调用所选文字服务，确认后才发送。</div>
+                <div id="actionReport" role="status"></div>
+              </div>
+            </div>
+          </details>
           <div class="params-grid basic-video">
             <div class="param param-duration">
               <div class="param-head">
@@ -489,7 +506,7 @@
             <button class="btn-link" id="btnClearStoryboard">清除分镜</button>
           </div>
           <div id="storyboardRefs" class="muted">分镜内请用 &lt;Picture 1&gt;、&lt;Video 1&gt;、&lt;Audio 1&gt; 引用素材。选定的人物固定为 &lt;Picture 1&gt;，其余素材按描述中 @ 首次出现的顺序编号，无 @ 时按素材槽顺序编号。</div>
-          <div class="param-warn hidden" id="storyboardWarning" role="status">描述、素材、时长或连续镜头设置已变化，请先核对分镜。时长改变后需要重新分镜。
+          <div class="param-warn hidden" id="storyboardWarning" role="status">描述、素材、时长、动作或连续镜头设置已变化，请先核对分镜。时长改变后需要重新分镜。
             <button id="keepStoryboard" class="btn-link">保留分镜并应用当前设置</button>
           </div>
           <div class="muted" id="shotSummary" role="status"></div>
@@ -1187,6 +1204,7 @@
   <div class="toast-container" id="toasts" role="status"></div>
   <script src="/static/recovery.js"></script>
   <script src="/static/continuity.js"></script>
+  <script src="/static/actions.js"></script>
   <script src="/static/flow.js"></script>
   <script src="/static/packages.js"></script>
   <script src="/static/projects.js"></script>

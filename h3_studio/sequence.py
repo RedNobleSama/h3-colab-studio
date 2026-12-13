@@ -1,14 +1,13 @@
 """Build one continuous video from a durable plan of sequential Enhanced jobs."""
 from __future__ import annotations
 
-import re
 import tempfile
 import time
 import uuid
 from pathlib import Path
 from typing import Any
 
-from . import config, media, storyboard, workflows
+from . import action_logic, config, media, storyboard, workflows
 from .config import FPS
 from .rewriter import LABEL, alignment_line, continuation_prompt, with_character_reference
 
@@ -57,9 +56,11 @@ def create_job(
     if len(chosen["image"]) > 8:
         raise ValueError("分段生成最多支持 8 张参考图，需预留一张用于上一段尾帧。")
     frames = storyboard.plan_frames(seconds)
+    logic = action_logic.options(req)
+    actions = action_logic.shot_actions(req, len(frames))
     plan = storyboard.shot_plan(req, len(frames))
-    if plan and "segment_prompts" not in req:
-        raise ValueError("请先创建逐段分镜，再设置起止状态和有意重复。")
+    if (plan or any(actions)) and "segment_prompts" not in req:
+        raise ValueError("请先创建逐段分镜，再设置起止状态、动作要求和有意重复。")
     prompts = [with_character_reference(p, chosen) for p in _prompts(req, tagged, frames)]
     counts = storyboard.numbered_references(task, {label: len(chosen[kind]) for kind, label in LABEL.items()})
     for i, prompt in enumerate(prompts, 1):
@@ -84,9 +85,11 @@ def create_job(
         "tray": req.get("tray", []), "references": refs, "settings": settings,
         "segmented": True, "segment_index": 0, "review": req.get("review", False), "review_revision": 0,
         **continuity,
+        **logic,
         **plan,
         "segments": [
-            {"frames": count, "seconds": count / FPS, "prompt": prompts[i], "seed": (seed + i) % (2**64)}
+            {"frames": count, "seconds": count / FPS, "prompt": prompts[i], "seed": (seed + i) % (2**64),
+             **({"action_note": actions[i]} if actions[i] else {})}
             for i, count in enumerate(frames)
         ],
     }
@@ -117,7 +120,8 @@ def segment_files(job: dict[str, Any]) -> set[str]:
 
 
 def _take(part: dict[str, Any]) -> dict[str, Any]:
-    keys = ("prompt", "seed", "file", "prompt_id", "take_id", "continuity", "original_prompt", "director_applied")
+    keys = ("prompt", "seed", "file", "prompt_id", "take_id", "continuity", "original_prompt", "director_applied",
+            "action_note", "action_cue")
     return {k: part[k] for k in keys if k in part}
 
 
@@ -183,6 +187,9 @@ def retake(job: dict[str, Any], index: int, req: dict[str, Any],
     """Fork a completed film or keep the current review's takes in the same series."""
     original = job["segments"][index]
     prompt = validate_part_prompt(job, index, req.get("prompt", original["prompt"]), assets)
+    note = action_logic.note(req.get("action_note", original.get("action_note", "")))
+    if note and not job.get("action_logic", True):
+        raise ValueError("当前任务未启用动作逻辑。")
     seed = req.get("seed", -1)
     if type(seed) is not int or not -1 <= seed < 2**64:
         raise ValueError("重拍种子须为 -1 或无符号 64 位整数。")
@@ -196,7 +203,7 @@ def retake(job: dict[str, Any], index: int, req: dict[str, Any],
                 "width", "height", "seconds", "seed", "fast", "intensity", "tray", "references", "settings",
                 "segmented", "extend", "project_id", "project_name", "character_id", "character_name",
                 "co_star_ids", "cast_guidance", "first_id", "last_id", "long_take", "continuity_notes",
-                "shot_states", "intentional_repeats")
+                "shot_states", "intentional_repeats", "action_logic", "action_notes")
         updated = {k: job[k] for k in keys if k in job}
         updated.update(id=f"series_{uuid.uuid4().hex}", created=time.time(), parent_id=job["id"],
                        retake_from=index, review_revision=0)
@@ -206,11 +213,12 @@ def retake(job: dict[str, Any], index: int, req: dict[str, Any],
                            original_take_file=original["file"])
     else:
         updated = dict(job)
+    updated.setdefault("action_logic", True)
     if fork and not updated.get("retake_only"):
         clear_replaced_checks(parts, index)
         for i in range(index, len(parts)):
             old = parts[i]
-            parts[i] = {k: old[k] for k in ("frames", "seconds", "prompt", "seed")}
+            parts[i] = {k: old[k] for k in ("frames", "seconds", "prompt", "seed", "action_note") if k in old}
             # The previous director edit depended on footage that is being
             # replaced. Later shots in the new branch use the original plan.
             if i > index and old.get("director_applied") and old.get("original_prompt"):
@@ -222,6 +230,10 @@ def retake(job: dict[str, Any], index: int, req: dict[str, Any],
                         "versions": [*original.get("versions", []), _take(original)],
                         "take_id": uuid.uuid4().hex[:12]}
     parts[index].update(prompt=prompt, seed=seed)
+    if note:
+        parts[index]["action_note"] = note
+    else:
+        parts[index].pop("action_note", None)
     if index == 0:
         updated["seed"] = seed
     updated.update(segments=parts, segment_index=index, review=True, status="preparing", force_reupload=True)
@@ -297,6 +309,14 @@ def validate_inputs(job: dict[str, Any], assets: dict[str, dict[str, Any]], *, d
                 raise ValueError(f"无法保留{label}，请先恢复原文件。{exc}") from exc
 
 
+def action_cue(job: dict, index: int) -> str:
+    # Keep the original behaviour for in-flight jobs saved before this feature.
+    if not job.get("action_logic"):
+        return ""
+    part = job["segments"][index]
+    return action_logic.analyze(part["prompt"], job, part.get("action_note", ""))["cue"]
+
+
 def _render_prompt(job: dict, index: int) -> str:
     """Resolve the selected cast and shot constraints without changing editable drafts."""
     prompt = job["segments"][index]["prompt"]
@@ -329,13 +349,8 @@ def _render_prompt(job: dict, index: int) -> str:
     if job.get("match_next"):
         cues.append("Approach the supplied ending image smoothly. Match the next shot's opening pose, "
                     "composition and lighting at the final visible frame, without pausing or fading.")
-    if not cues:
-        return prompt
-    # A cue belongs to the visual description, never the final music section.
-    sound = re.search(r"(?im)^[ \t]*(?:overall_soundscape|non_diegetic_music):", prompt)
-    boundary = sound.start() if sound else len(prompt)
-    suffix = "\n\n" + prompt[boundary:] if sound else ""
-    return prompt[:boundary].rstrip() + "\n" + " ".join(cues) + suffix
+    cues.append(action_cue(job, index))
+    return action_logic.add_visual_cues(prompt, cues)
 
 
 def build_workflow(job: dict[str, Any], assets: dict[str, dict[str, Any]], client: Any) -> tuple[dict, int, int, int]:

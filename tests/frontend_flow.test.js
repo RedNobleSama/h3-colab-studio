@@ -26,3 +26,36 @@ test("已有视频延伸、首尾帧和单段视频不提供独立试拍", () =>
   assert.equal(trial({mode:"text"}), null);
   assert.equal(trial({mode:"text", seconds:60, segmented:true, final_prompt:"夜景"}).final_prompt, "夜景");
 });
+
+test("试拍只带首镜动作要求，不让后续物体变化抢先发生", () => {
+  const p = {mode:"text", segmented:true, seconds:30, action_notes:"纸袋只有一个",
+    segment_prompts:["拿稳", "倒粉", "移开"], shot_actions:["捏住袋口", "对准滤杯", "收回空袋"]};
+  const short = trial(p);
+  assert.equal(short.action_notes, p.action_notes);
+  assert.deepEqual([...short.shot_actions], ["捏住袋口"]);
+  assert.equal(p.shot_actions.length, 3);
+  assert.equal(trial({...p, shot_actions:["","next",""]}).shot_actions, undefined);
+});
+
+test("本机动作检查使用实际生效的提示词，不发送密钥、人物、原始描述或媒体信息", async () => {
+  const requests = [];
+  const app = vm.createContext({api: async (url, {body}) => {
+    requests.push([url, JSON.parse(body)]);
+    return {shots:[{}]};
+  }});
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "../h3_studio/static/actions.js"), "utf8"), app);
+  const {inspect, invalid} = app.studioActions;
+  const data = {mode:"ref", prompt:"原稿", final_prompt:"最终文字", tray:[{id:"人像"}], colab_url:"url",
+    action_notes:"红杯", director_consent:{model:"hidden"}, worker_token:"secret"};
+  await inspect({...data, mode:"image"});
+  await inspect({...data, action_logic:false});
+  assert.equal(requests.length, 0);
+  await inspect(data);
+  assert.deepEqual(requests[0], ["/api/action-logic", {prompts:["最终文字"], action_notes:"红杯"}]);
+  await inspect({...data, segment_prompts:["1","2"], shot_actions:["拿稳","放下"]});
+  assert.deepEqual(requests[1][1], {prompts:["1","2"], shot_actions:["拿稳","放下"], action_notes:"红杯"});
+  await inspect({...data, prompts:["甲","乙"]});
+  assert.deepEqual(requests[2][1].prompts, ["甲","乙"]);
+  for (const tag of ["＠图片１", "<Video 2>", "<d>台词", "a\nb"]) assert.ok(invalid(tag));
+  assert.equal(invalid("对方托稳后再松手"), false);
+});

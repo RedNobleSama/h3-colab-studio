@@ -658,3 +658,23 @@ test("已完成分段任务按需载入衔接总览，关闭时释放临时地�
   assert.equal($("seamsImage").children.length, 0);
   assert.deepEqual(calls, ["/api/jobs/sample/seams.jpg", "blob:sheet"]);
 });
+
+test("各个版本的本段动作修改相互独立，下一段动作可以单独编辑", async () => {
+  const {button, field, job, calls} = setup({action_logic:true});
+  job.segments[0].action_note = "当前版拿稳杯子";
+  job.segments[0].versions[0].action_note = "旧版托住杯底";
+  job.segments[1].action_note = "放下杯子";
+  button.onclick();
+  assert.equal(field("interaction").value, "当前版拿稳杯子");
+  field("interaction").value = "另一个动作";
+  field("version").value = "1";
+  field("version").onchange();
+  assert.equal(field("interaction").value, "旧版托住杯底");
+  assert.equal(field("nextAction").value, "放下杯子");
+  field("nextAction").value = "杯子稳稳留在托盘里";
+  field("nextAction").oninput();
+  await field("approve").onclick();
+  assert.equal(calls[0].next_action_note, "杯子稳稳留在托盘里");
+  assert.equal(calls[0].file, "旧版 1.mp4");
+  assert.equal(calls[0].action_note, undefined);
+});

@@ -48,6 +48,9 @@
             </div>
           </div>
           <textarea id="reviewPrompt" rows="4" data-review="prompt" aria-describedby="reviewRetakeStatus"></textarea>
+          <label data-review="actionBox">本段动作要求（重拍时使用）
+            <input type="text" maxlength="180" data-review="interaction" placeholder="例如，先接稳包裹，递出的人再松手">
+          </label>
           <p id="reviewRetakeStatus" data-review="retakeStatus" role="status"></p>
           <label data-review="seedBox">重拍种子（-1 随机）
             <input type="number" min="-1" max="9007199254740991" step="1" data-review="seed">
@@ -61,6 +64,9 @@
               <button class="btn btn-sm btn-ghost" data-review="reset">还原原稿</button>
             </div>
             <textarea id="reviewNext" rows="6" data-review="next" aria-describedby="reviewDraft"></textarea>
+            <label data-review="nextActionBox">下一段动作要求
+              <input type="text" maxlength="180" data-review="nextAction">
+            </label>
             <div class="review-assist">
               <button class="btn btn-sm" data-review="suggest">AI 看画面续写</button>
               <button class="btn btn-sm btn-ghost" data-review="undo" hidden>撤销 AI 续写</button>
@@ -195,6 +201,9 @@
     const onward = field("onward"), only = field("only"), match = field("match");
     const approve = field("approve"), retake = field("retake"), error = field("error");
     const prompt = field("prompt"), seed = field("seed"), url = field("url");
+    const interaction = field("interaction"), nextAction = field("nextAction");
+    field("actionBox").hidden = restore || job.action_logic === false;
+    field("nextActionBox").hidden = !job.action_logic;
     const writeRetake = field("writeRetake"), undoRetake = field("undoRetake");
     const next = field("next"), suggest = field("suggest"), reset = field("reset"), undo = field("undo");
     const edits = new Map();
@@ -230,7 +239,8 @@
       : autoContinue ? "通过并恢复自动生成" : "通过并生成下一段";
 
     const canEditNext = !restore && !fork && !joins;
-    const continuity = [job.long_take && "连续镜头设置", job.continuity_notes && "连续性要点"].filter(Boolean);
+    const continuity = [job.long_take && "连续镜头设置", job.continuity_notes && "连续性要点",
+      job.shot_states && "分镜起止状态", job.action_logic !== false && "已填动作要求"].filter(Boolean);
     const extra = continuity.length ? "、" + continuity.join("、") : "";
     const direct = canEditNext && job.auto_direct;
     const skip = field("skip"), disableDirector = field("disableDirector");
@@ -242,10 +252,12 @@
     const destination = [target.provider === "gemini" ? "Google Gemini" : target.base_url, target.model]
       .filter(Boolean).join(" · ") || "本任务指定的改写服务";
     const original = canEditNext ? job.segments[job.segment_index + 1].prompt : "";
+    const originalAction = canEditNext ? job.segments[job.segment_index + 1].action_note || "" : "";
+    nextAction.value = originalAction;
     field("nextBox").hidden = !canEditNext;
     next.value = original;
     field("nextLabel").textContent = `下一段提示词 · 第 ${job.segment_index + 2} 段`;
-    const changed = () => canEditNext && next.value.trim() !== original.trim();
+    const changed = () => canEditNext && (next.value.trim() !== original.trim() || nextAction.value.trim() !== originalAction);
     const canClose = () => !busy && (!changed() || confirm("下一段草稿尚未提交。放弃草稿并关闭审核吗？"));
     dialog.oncancel = event => { if (!canClose()) event.preventDefault(); };
     field("close").onclick = () => { if (canClose()) dialog.close(); };
@@ -274,7 +286,7 @@
     function setBusy(value) {
       busy = value;
       for (const input of [field("close"), retake, approve, writeRetake, undoRetake, suggest, undo, next, prompt, seed,
-                           url, onward, only, match]) {
+                           url, onward, only, match, interaction, nextAction]) {
         input.disabled = busy;
       }
       reset.disabled = busy || !changed();
@@ -282,12 +294,13 @@
       version.disabled = busy || takes.length === 1;
       directorStatus();
     }
-    next.oninput = () => {
+    nextAction.oninput = next.oninput = () => {
       error.textContent = "";
       draftStatus();
     };
     reset.onclick = () => {
       next.value = original;
+      nextAction.value = originalAction;
       beforeAI = null;
       next.oninput();
     };
@@ -330,6 +343,10 @@
           seconds: job.segments[Number(segment.value)].seconds, ...neighbors,
           ...(job.long_take ? { long_take: true } : {}),
           ...(job.continuity_notes ? { continuity_notes: job.continuity_notes } : {}),
+          ...(job.shot_states ? {shot_states: job.shot_states.slice(index, index + 2)} : {}),
+          ...(job.action_logic === false ? {action_logic: false} : {}),
+          ...(job.action_notes ? {action_notes: job.action_notes} : {}),
+          ...(interaction.value.trim() ? {action_note: interaction.value.trim()} : {}),
         }),
         disclosure: "所选版本的原提示词、本段当前草稿及本段时长" + extra +
           (Object.keys(neighbors).length ? "、相邻已保留分镜的提示词（仅文字）" : ""),
@@ -344,7 +361,7 @@
     };
 
     function preview() {
-      if (take) edits.set(take.file, { prompt: prompt.value, seed: seed.value, beforeRetake });
+      if (take) edits.set(take.file, { prompt: prompt.value, seed: seed.value, action: interaction.value, beforeRetake });
       const part = job.segments[Number(segment.value)];
       take = takes[Number(version.value)];
       const source = "/media/outputs/" + encodeURIComponent(take.file);
@@ -358,11 +375,13 @@
       const edges = job.shot_states?.slice(index, index + 2);
       const check = globalThis.studioContinuity?.check(take, index, job, true) ?? take.continuity?.warning;
       warning.textContent = [edges?.some(Boolean) && "起点 · " + (edges[0] || "随画面") +
-        " → 终点 · " + (edges[1] || "随画面"), check].filter(Boolean).join("　");
+        " → 终点 · " + (edges[1] || "随画面"), job.action_notes && "全片动作要求 · " + job.action_notes,
+        take.action_note && "本段要求 · " + take.action_note, check].filter(Boolean).join("　");
       warning.classList?.toggle("muted", !!take.continuity?.available && !take.continuity.warning);
       warning.hidden = !warning.textContent;
       const edit = edits.get(take.file);
       prompt.value = edit?.prompt ?? take.prompt;
+      interaction.value = edit?.action ?? take.action_note ?? "";
       seed.value = edit?.seed ?? "-1";
       beforeRetake = edit?.beforeRetake ?? null;
       retakeStatus();
@@ -432,6 +451,7 @@
         const payload = {
           ...params, consent: true, revision: job.review_revision || 0, segment_index: job.segment_index,
           file: take.file, next_prompt: draft.trim(),
+          ...(job.action_logic ? {next_action_note: nextAction.value.trim()} : {}),
         };
         const result = await api("/api/jobs/" + encodeURIComponent(job.id) + "/suggest-next",
           { method: "POST", body: JSON.stringify(payload) });
@@ -457,6 +477,9 @@
           payload.match_next = matchNext();
         }
         payload.prompt = prompt.value.trim();
+        if (interaction.value.trim() || job.segments[payload.segment_index].action_note) {
+          payload.action_note = interaction.value.trim();
+        }
         payload.seed = Number(seed.value);
         if (!payload.prompt) {
           error.textContent = "请填写重拍提示词。";
@@ -475,12 +498,13 @@
         }
         if (action === "approve" && changed()) {
           payload.next_prompt = next.value.trim();
+          if (job.action_logic) payload.next_action_note = nextAction.value.trim();
           if (!payload.next_prompt) {
             error.textContent = "请填写下一段提示词，或点击「还原原稿」。";
             return;
           }
         }
-        if (!restore && (prompt.value !== take.prompt || seed.value !== "-1") &&
+        if (!restore && (prompt.value !== take.prompt || seed.value !== "-1" || interaction.value !== (take.action_note || "")) &&
             !confirm("已改动的提示词或种子仅用于重拍。放弃编辑并通过当前预览版本吗？")) return;
       }
       if (action === "retake" || (action === "approve" && canEditNext)) {

@@ -808,6 +808,8 @@ function continuityFields() {
 }
 
 function continuityError() {
+  const actionError = globalThis.studioActions?.error();
+  if (actionError) return actionError;
   if (!state.segmented) return "";
   const notes = $("continuityNotes").value.trim();
   let message = "";
@@ -829,6 +831,7 @@ function updateStoryboardWarning() {
   globalThis.studioContinuity?.update(state.storyboard);
   const source = rewriteSource({
     mode: state.mode, ...videoReferences(), prompt: $("promptInput").value, segmented: true, ...continuityFields(),
+    ...globalThis.studioActions?.fields(),
     first_id: state.firstId, last_id: state.lastId,
     seconds: clampSeconds($("secondsNumberInput").value || $("secondsInput").value),
   });
@@ -882,6 +885,7 @@ function updateSegmentUI(seconds = clampSeconds($("secondsNumberInput").value ||
 }
 
 function setStoryboard(segments, source, plan) {
+  globalThis.studioActions?.refresh();
   state.storyboard = segments ? { segments, source } : null;
   if (segments) Object.assign(state.storyboard, globalThis.studioContinuity?.fields(plan));
   const list = $("storyboardList");
@@ -1070,6 +1074,7 @@ function collectRequestPayload() {
     mode: state.mode,
     prompt: $("promptInput").value,
     final_prompt: activePrompt() === "finalPromptInput" ? $("finalPromptInput").value : "",
+    ...globalThis.studioActions?.fields(),
     ...(state.segmented ? { segmented: true, ...continuityFields() } : {}),
     ...(state.segmented && $("reviewInput").checked ? { review: true } : {}),
     ...(state.segmented && !$("reviewInput").checked && $("reviewWarningInput").checked ? { review_on_warning: true } : {}),
@@ -1114,12 +1119,15 @@ function sdInputError(payload, rewriting = false) {
 
 // 仅跟踪改写实际用到的输入。种子、分辨率等生成参数变化无需重新改写。
 function rewriteSource({ mode, engine, prompt, seconds, tray, character_id, expected_character_description,
-                         expected_cast, first_id, last_id, segmented, long_take, continuity_notes }) {
+                         expected_cast, first_id, last_id, segmented, long_take, continuity_notes, action_logic, action_notes }) {
   const refs = mode === "frames" ? [first_id, last_id] : mode === "text" ? [] : tray;
   const inputs = [mode, mode === "image" ? engine : null, prompt, seconds, refs, character_id,
     expected_character_description, expected_cast, !!segmented];
   // Existing projects have no continuity fields in the saved storyboard fingerprint.
   if (segmented && (long_take || continuity_notes)) inputs.push(!!long_take, continuity_notes || "");
+  if (mode !== "image" && (action_logic === false || action_notes)) {
+    inputs.push(["actions", action_logic !== false, action_notes || ""]);
+  }
   return JSON.stringify(inputs);
 }
 
@@ -1137,7 +1145,8 @@ async function doRewrite() {
     return toast(error.message, "err");
   }
   const blank = !$("promptInput").value.trim();
-  const rules = Object.keys(continuityFields()).length ? "、连续镜头设置与要求" : "";
+  const rules = (Object.keys(continuityFields()).length ? "、连续镜头设置与要求" : "") +
+    (state.mode !== "image" && globalThis.studioActions?.fields().action_notes ? "、全片动作要求" : "");
   const disclosure = `${blank ? "由 AI 从零构思。" : ""}将把描述${rules}和相关参考图、人物要点、视频抽帧及音频编号发送给 ${recipient.title}，可能产生费用。`;
   const overwrite = replace ? "成功后将替换现有分镜。" :
     !state.segmented && $("finalPromptInput").value.trim() ? "成功后将替换已有最终提示词。" : "";
@@ -1173,6 +1182,7 @@ async function doRewrite() {
       $("storyboard").scrollIntoView?.({block:"nearest"});
       status.textContent = `分镜完成（${res.provider} · ${res.segments.length} 段 · ${res.seconds_used}s）`;
       if (res.state_warning) status.textContent += " " + res.state_warning;
+      if (res.action_warning) status.textContent += " " + res.action_warning;
       return;
     }
     if (typeof res.prompt !== "string" || !res.prompt.trim()) throw new Error("AI 未返回提示词，已保留原稿。");
@@ -1198,7 +1208,7 @@ function confirmDirector(payload) {
   const {expected_provider: provider, expected_model: model, expected_url: url} = params;
   if (!model?.trim()) throw new Error("请先在「设置」中填写支持看图的模型名称。");
   const count = segmentCount(payload.seconds) - 1;
-  const notice = `启用 AI 导演并提交这次生成？\n\n将把上一段剪辑点前的 3 帧画面、相邻两段分镜、起止状态和连续性要求发送给\n${title}\n\n` +
+  const notice = `启用 AI 导演并提交这次生成？\n\n将把上一段剪辑点前的 3 帧画面、相邻两段分镜、动作要求、起止状态和连续性要求发送给\n${title}\n\n` +
     `AI 会自动调整下一段。最多额外调用 ${count} 次，可能产生费用，重拍另计。调用失败时会暂停，等你审核。`;
   if (!confirm(notice)) return false;
   payload.auto_direct = true;
@@ -1225,7 +1235,7 @@ async function doGenerate() {
   if (payload.segmented && state.storyboard) {
     if (state.storyboard.source !== rewriteSource(payload)) {
       $("storyboardWarning").scrollIntoView?.({block:"center"});
-      toast("描述、时长、素材或连续镜头设置与分镜不一致，请核对后重新分镜或应用当前设置。", "err");
+      toast("描述、时长、素材、动作或连续镜头设置与分镜不一致，请核对后重新分镜或应用当前设置。", "err");
       return;
     }
     const prompts = state.storyboard.segments.map((s) => s.prompt.trim());
@@ -1242,6 +1252,7 @@ async function doGenerate() {
     }
     if (globalThis.studioContinuity && !studioContinuity.valid(state.storyboard)) return;
     Object.assign(payload, globalThis.studioContinuity?.fields(state.storyboard));
+    if (payload.action_logic === false) delete payload.shot_actions;
     payload.segment_prompts = prompts;
   } else if (payload.segmented && !payload.final_prompt.trim()) {
     const count = segmentCount(payload.seconds);
@@ -1588,6 +1599,9 @@ function showJobPrompts(job, sd, imageModel) {
     job.style_lora_name ? `风格 LoRA · ${job.style_lora_name} × ${job.style_lora_strength}` : "",
     `负面提示词 · ${job.negative_prompt || "未填写"}`,
   ] : [
+    job.action_logic === true && "动作与物体 · 自动",
+    job.action_logic === false && "动作与物体 · 已关闭",
+    job.action_notes && `全片动作要求 · ${job.action_notes}`,
     job.long_take && "连续长镜头",
     job.continuity_notes && `连续性要求 · ${job.continuity_notes}`,
     job.auto_direct && `AI 导演 · ${directorName(job.director_target) || "自动衔接"}`,
@@ -1602,7 +1616,8 @@ function showJobPrompts(job, sd, imageModel) {
     compare.onclick = () => render(!both);
     $("promptModalBody").textContent = segments.length ? segments.map((s, i) => {
       const text = both && changed(s) ? `原稿\n${s.original_prompt}\n\n当前分镜\n${s.prompt}` : s.prompt;
-      return `第 ${i + 1} 段 · ${Number(s.seconds).toFixed(2)} 秒 · seed ${s.seed}\n${text}`;
+      return `第 ${i + 1} 段 · ${Number(s.seconds).toFixed(2)} 秒 · seed ${s.seed}\n${text}` +
+        (s.action_cue ? "\n\n拍摄时附加的动作提示\n" + s.action_cue : "");
     }).join("\n\n") : job.final_prompt || job.prompt || "";
   }
   render(false);
@@ -2035,6 +2050,7 @@ function init() {
   globalThis.studioUI?.init();
   globalThis.studioFlow?.init();
   globalThis.studioWriter?.init();
+  globalThis.studioActions?.init();
   globalThis.studioReview?.init();
   globalThis.studioPost?.init();
   globalThis.studioEditing?.init();

@@ -10,7 +10,7 @@ from typing import Any
 
 from PIL import Image
 
-from . import rewriter
+from . import action_logic as actions, rewriter
 from .config import FPS, MAX_VIDEO_SECONDS
 
 FRAME_TASKS = ("I2VA", "L2VA", "FL2VA")
@@ -173,13 +173,13 @@ def validate_references(prompt: str, index: int, refs: dict[str, int], *, contin
             raise ValueError(f"第 {index} 段引用了不存在的素材 <{label} {number}>，请检查分镜和素材顺序。")
 
 
-def _parse_storyboard(raw: str, schedule: list[dict[str, Any]], refs: dict[str, int]) -> dict:
+def _parse_storyboard(raw: str, schedule: list[dict[str, Any]], refs: dict[str, int], *, logic: bool = True) -> dict:
     fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", raw.strip(), re.I | re.S)
     try:
         result = json.loads(fenced.group(1) if fenced else raw)
     except json.JSONDecodeError as exc:
         raise ValueError("AI 分镜返回的 JSON 不完整或格式错误，请重试或提高模型输出长度。") from exc
-    if (not isinstance(result, dict) or set(result) - {"segments", "shot_states"}
+    if (not isinstance(result, dict) or set(result) - {"segments", "shot_states", "shot_actions"}
             or not isinstance(result.get("segments"), list)):
         raise ValueError("AI 分镜必须返回包含 segments 数组的 JSON 对象。")
     items = result["segments"]
@@ -203,6 +203,13 @@ def _parse_storyboard(raw: str, schedule: list[dict[str, Any]], refs: dict[str, 
         plan = shot_plan(result, len(segments))
     except ValueError:
         plan = {"state_warning": "AI 的起止状态格式有误，已保留分镜，可手动补充起止状态。"}
+    if logic and "shot_actions" in result:
+        try:
+            notes = actions.shot_actions(result, len(segments))
+            if any(notes):
+                plan["shot_actions"] = notes
+        except ValueError:
+            plan["action_warning"] = "AI 的动作要求格式有误，已保留分镜，拍摄时仍会加入本机动作提示。"
     return {"segments": segments, **plan}
 
 
@@ -216,9 +223,12 @@ def rewrite_storyboard(
     *,
     long_take: bool = False,
     continuity_notes: str = "",
+    action_logic: bool = True,
+    action_notes: str = "",
 ) -> dict[str, Any]:
     """Rewrite all clips together. Only the local plan controls the cut points."""
     options = continuity_options({"long_take": long_take, "continuity_notes": continuity_notes})
+    logic = actions.options({"action_logic": action_logic, "action_notes": action_notes})
     if task not in ("T2VA", "Ref2VA", *FRAME_TASKS):
         raise ValueError("未知的分段生成模式。")
     if not tagged_text.strip():
@@ -255,11 +265,21 @@ def rewrite_storyboard(
     )
     if options:
         text += f"Continuity settings:\n{json.dumps(options, ensure_ascii=False)}\n"
+    if logic.get("action_notes"):
+        text += f"action_notes: {logic['action_notes']}\n"
     rw = cfg["rewriter"]
     provider = rw.get("provider", "gemini")
     if provider not in ("gemini", "openai"):
         raise ValueError(f"不支持的改写后端：{provider}")
     system = _SYSTEM + continuity_instructions(options)
+    if action_logic:
+        system = system.replace('"shot_states" and "segments"', '"shot_states", "shot_actions" and "segments"', 1)
+        system += actions.instructions(logic) + """
+In shot_states carry the exact resulting locations, quantities and ownership into the next clip.
+For N clips also give N shot_actions as single-line Simplified Chinese strings under 90 characters,
+one per clip, outside segments. Name the concrete object, intended contact or destination and visible
+result of this clip only. Use an empty string for no interaction. No dialogue or numbered labels.
+"""
     if task in FRAME_TASKS:
         system += FRAME_RULES
         parts = frame_parts(rw, text, chosen, task)
@@ -270,5 +290,5 @@ def rewrite_storyboard(
     raw = call(rw[provider], rw, system, parts)
     return {
         "task": task, "provider": provider, "seconds_used": round(time.monotonic() - started, 1),
-        **_parse_storyboard(raw, schedule, refs),
+        **_parse_storyboard(raw, schedule, refs, logic=action_logic),
     }

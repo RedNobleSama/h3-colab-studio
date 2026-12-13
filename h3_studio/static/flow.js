@@ -95,9 +95,10 @@ globalThis.studioFlow = (() => {
   function trial(payload) {
     if (!payload.segmented || !["ref", "text"].includes(payload.mode) || payload.tray?.some(t => t.extend)) return null;
     const {segmented, segment_prompts, review, review_on_warning, review_on_unchecked, long_take, continuity_notes,
-      shot_states, intentional_repeats,
+      shot_states, intentional_repeats, shot_actions,
       auto_direct, director_consent, ...short} = payload;
     return {...short, seconds: 4, trial_for: payload.seconds,
+      ...(shot_actions?.[0] ? {shot_actions: [shot_actions[0]]} : {}),
       final_prompt: segment_prompts?.[0] || payload.final_prompt || ""};
   }
   function materials(payload, report) {
@@ -114,12 +115,13 @@ globalThis.studioFlow = (() => {
     if (payload.mode === "image") return payload.tray.map((t, i) => "图片 " + (i + 1) + " · " + name(t.id));
     return [];
   }
-  function present(payload, report) {
+  async function present(payload, report) {
     const dialog = $("planDialog");
     const isImage = payload.mode === "image";
     const preview = trial(payload);
     const count = payload.segmented ? segmentCount(payload.seconds) : payload.count || 1;
     const director = payload.segmented && $("autoDirectInput").checked;
+    const actions = await globalThis.studioActions?.inspect(payload) || [];
     const caps = state.colabInfo?.capabilities;
     const engine = isImage ? IMAGE_ENGINES[payload.engine].label : payload.engine === "enhanced" ? "SelfLift 增强" : "Lite";
     $("planTitle").textContent = isImage ? "核对生图计划" : "核对 " + payload.seconds + " 秒拍摄计划";
@@ -134,9 +136,13 @@ globalThis.studioFlow = (() => {
     const matches = globalThis.studioContinuity?.risks(payload.segment_prompts || [], payload.intentional_repeats) || [];
     const repeat = matches.find(item => item && !item.intentional);
     if (repeat) warnings.push("第 " + repeat.shot + " 段与第 " + repeat.previous + " 段动作文字相同，可能重复。");
+    const concern = actions.findIndex(a => a.warnings.length);
+    if (concern >= 0) warnings.push((actions.length > 1 ? "第 " + (concern + 1) + " 段" : "") +
+      "有动作细节待核对，可补充接收位置或操作步骤。");
     const fix = $("planFix");
-    fix.hidden = !payload.segmented || (!!payload.segment_prompts && !repeat);
-    fix.textContent = state.storyboard ? "查看重复段" : "手动分镜";
+    const fixShots = payload.segmented && (!payload.segment_prompts || repeat);
+    fix.hidden = !fixShots && concern < 0;
+    fix.textContent = !fixShots ? "补充动作" : state.storyboard ? "查看重复段" : "手动分镜";
     if (payload.segmented && caps?.motion_context === false) warnings.push("缺少 Motion Context，无法分段接续。");
     if (payload.segmented && payload.last_id && caps?.end_guide === false) warnings.push("缺少尾帧引导节点。");
     const missing = isImage ? (payload.engine === "ph3" ? "ph3_image" : "sd_image") : payload.engine;
@@ -166,8 +172,14 @@ globalThis.studioFlow = (() => {
       }
       if (payload.intentional_repeats?.includes(i + 1)) row.append(el("div", "已标记有意重复，仍检查画面。"));
       row.append(document.createTextNode(prompt || "尚未填写"));
+      if (payload.shot_actions?.[i]) row.append(el("div", "本段要求 · " + payload.shot_actions[i]));
+      const action = actions[i] || actions[0];
+      if (action && (payload.segment_prompts || !i)) row.append(studioActions.display(action,
+        payload.segmented && !payload.segment_prompts ? "每段共用的动作提示" : "本机动作提示"));
       return row;
     });
+    if (payload.action_notes) rows.unshift(el("div", "全片动作要求 · " + payload.action_notes));
+    if (payload.action_logic === false) rows.unshift(el("div", "动作与物体 · 已关闭"));
     if (payload.continuity_notes) rows.push(el("div", "连续性要求 · " + payload.continuity_notes));
     if (payload.negative_prompt) rows.push(el("div", "负面词 · " + payload.negative_prompt));
     if (payload.checkpoint) rows.push(el("div", "底模 · " + payload.checkpoint));
@@ -188,6 +200,12 @@ globalThis.studioFlow = (() => {
       $("planBack").onclick = $("planClose").onclick = () => finish(null);
       fix.onclick = () => {
         finish(null);
+        if (!fixShots) {
+          const shot = payload.segmented && state.storyboard && $("shotInteraction" + concern);
+          if (!shot) $("actionOptions").open = true;
+          scroll(shot || $("actionNotes"));
+          return;
+        }
         if (!state.storyboard) createManualStoryboard();
         const row = $("storyboardList").children[(repeat?.shot ?? 1) - 1];
         if (row) scroll(row.querySelector("textarea"));

@@ -5,12 +5,12 @@ import json
 import math
 import re
 
-from . import cast, config, sd, storyboard
+from . import action_logic, cast, config, sd, storyboard
 from .portable_assets import asset_id
 
 _VIDEO_MODES = ("ref", "frames", "text")
 _MODES = ("image", *_VIDEO_MODES)
-_FLAGS = {"videoAspectSelected", "segmented", "review", "reviewOnWarning", "reviewUnchecked", "longTake", "autoDirect"}
+_FLAGS = {"videoAspectSelected", "segmented", "review", "reviewOnWarning", "reviewUnchecked", "longTake", "autoDirect", "actionLogic"}
 _FIELDS = _FLAGS | {
     "version", "mode", "media", "prompts", "values", "storyboard", "prompt",
     "characterId", "coStarIds", "firstId", "lastId", "takeRefs", "promptRefs",
@@ -25,7 +25,7 @@ _OPTIONS = {
 _NUMBERS = {"secondsNumberInput", "seedInput", "imgSeedInput", "sdStepsInput", "sdCfgInput",
             "sdDenoiseInput", "sdLoraWeight", "sdStyleLoraWeight"}
 _VALUES = _OPTIONS.keys() | _NUMBERS | {"sdNegativeInput", "videoTakes", "continuityNotes", "sdCheckpointInput",
-                                       "sdLora", "sdStyleLora"}
+                                       "sdLora", "sdStyleLora", "actionNotes"}
 _KINDS = {"Picture": "image", "Video": "video", "Audio": "audio"}
 _STALE = "stale"  # Truthy for the warning, distinct from every JSON.stringify(array).
 
@@ -42,6 +42,7 @@ def _flags(obj, keys):
 
 def _values(values):
     _fields(values, _VALUES, "编辑参数")
+    action_logic.note(values.get("actionNotes", ""), 300)
     for key, value in values.items():
         if not isinstance(value, str):
             raise ValueError("项目草稿中的编辑参数应为文本。")
@@ -97,12 +98,13 @@ def _bindings(draft):
 def _check_storyboard(board):
     if board is None:
         return
-    _fields(board, {"segments", "source", "shot_states", "intentional_repeats"}, "分镜")
+    _fields(board, {"segments", "source", "shot_states", "intentional_repeats", "shot_actions"}, "分镜")
     segments = board.get("segments")
     if (not isinstance(segments, list) or not 1 <= len(segments) <= len(storyboard.plan_frames(config.MAX_VIDEO_SECONDS))
             or (board.get("source") is not None and not isinstance(board["source"], str))):
         raise ValueError("项目草稿中的分镜格式无效。")
     storyboard.shot_plan(board, len(segments))
+    action_logic.shot_actions(board, len(segments))
     for segment in segments:
         _fields(segment, {"seconds", "prompt"}, "分镜内容")
         seconds = segment.get("seconds")
@@ -197,16 +199,23 @@ def _fingerprint(raw, mapping):
         return raw
     try:
         data = json.loads(raw)
-        if not isinstance(data, list) or len(data) not in (9, 11):
+        if not isinstance(data, list) or len(data) not in (9, 10, 11, 12):
             return _STALE
         # The UI compares strings, so normalizing an old representation could
         # accidentally mark a stale storyboard as reviewed.
         if _source_json(data) != raw:
             return _STALE
         mode, engine, text, seconds, refs, lead, description, people, segmented = data[:9]
+        if len(data) in (10, 12):
+            settings = data[-1]
+            if (mode == "image" or not isinstance(settings, list) or len(settings) != 3
+                    or settings[0] != "actions" or type(settings[1]) is not bool
+                    or action_logic.note(settings[2], 300) != settings[2]
+                    or bool(settings[2]) != settings[1]):
+                return _STALE
         if (mode not in _MODES or not isinstance(text, str) or not isinstance(refs, list)
                 or type(segmented) is not bool or (description is not None and not isinstance(description, str))
-                or (len(data) == 11 and (type(data[9]) is not bool or not isinstance(data[10], str)))):
+                or (len(data) >= 11 and (type(data[9]) is not bool or not isinstance(data[10], str)))):
             return _STALE
         if mode == "image":
             if engine not in _OPTIONS["imgEngineInput"] or seconds is not None:
@@ -318,6 +327,10 @@ def _current_source(draft, assets, context):
     notes = values.get("continuityNotes", "").strip()
     if segmented and (long_take or notes):
         inputs.extend([long_take, notes])
+    logic = draft.get("actionLogic", True)
+    action_notes = values.get("actionNotes", "").strip() if logic else ""
+    if not logic or action_notes:
+        inputs.append(["actions", logic, action_notes])
     return _source_json(inputs)
 
 

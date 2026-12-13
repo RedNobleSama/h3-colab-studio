@@ -16,7 +16,7 @@ from typing import Any
 
 from PIL import Image, ImageOps
 
-from . import USER_AGENT
+from . import USER_AGENT, action_logic as actions
 from .config import (DEFAULT_STATS, GUIDES_CACHE_DIR, GUIDES_DIR, STATS_PATH, load_json,
                      openai_binding, save_json, storage_transaction)
 from .media import extract_sparse_frames, pad_square
@@ -513,7 +513,11 @@ def rewrite_video_prompt(
     task: str,
     duration: float,
     extend_src: dict[str, Any] | None = None,
+    *,
+    action_logic: bool = True,
+    action_notes: str = "",
 ) -> dict[str, Any]:
+    logic = actions.options({"action_logic": action_logic, "action_notes": action_notes})
     rw = cfg["rewriter"]
     provider = rw.get("provider", "gemini")
 
@@ -558,12 +562,15 @@ def rewrite_video_prompt(
         f"Original prompt:\n{original}\n"
     )
 
+    if logic.get("action_notes"):
+        text += f"action_notes: {logic['action_notes']}\n"
     parts = video_reference_parts(rw, text, chosen)
 
     if task == "Ref2VA":
         system = SYSTEM_REF + get_guide_text("ref")
     else:
         system = SYSTEM_BASE.format(task=task) + get_guide_text("base")
+    system += actions.instructions(logic)
 
     t0 = time.time()
     if provider == "openai":

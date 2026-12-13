@@ -10,7 +10,7 @@ globalThis.studioWriter = (() => {
     return {...rw, provider, [provider]: {...rw[provider], model}};
   }
   function needsVision(req) {
-    if (["negative", "trigger", "retake"].includes(req.kind)) return false;
+    if (["negative", "trigger", "retake", "action"].includes(req.kind)) return false;
     if (["profile", "appearance", "caption"].includes(req.kind) || req.mode === "frames") return true;
     if (req.mode === "text") return false;
     return !!req.character_id || !!req.tray?.some(t =>
@@ -74,20 +74,22 @@ globalThis.studioWriter = (() => {
     if (!syncPromptReferences()) throw new Error("请先核对主描述中的素材编号。");
     const invalidNotes = continuityError();
     if (invalidNotes) throw new Error(invalidNotes);
-    const {mode, engine, prompt, seconds, aspect, segmented, long_take, continuity_notes, tray, first_id, last_id,
+    const {mode, engine, prompt, seconds, aspect, segmented, long_take, continuity_notes, action_logic, action_notes, tray, first_id, last_id,
       character_id, co_star_ids, expected_character_description, expected_cast} = collectRequestPayload();
     const base = {kind, mode, engine, prompt, seconds, aspect};
     if (kind === "negative") return {...base, final_prompt: $("finalPromptInput").value, negative_prompt: $("sdNegativeInput").value};
-    return {...base, segmented, long_take, continuity_notes, tray, first_id, last_id, character_id, co_star_ids,
+    return {...base, segmented, long_take, continuity_notes, action_logic, action_notes, tray, first_id, last_id, character_id, co_star_ids,
       expected_character_description, expected_cast};
   }
 
   function disclose(req) {
+    if (req.kind === "action") return "当前使用的描述或分镜、已有全片动作要求（仅文字）";
     const media = req.tray?.length || req.first_id || req.last_id;
     const extra = {batch: "和当前各行文字", segment: "、本段和相邻分镜、已填起止状态", shared: "和共用提示词",
       pair: req.final_prompt ? "、当前正向和负面词" : "和负面词", negative: "、正向和负面词"}[req.kind] || "";
     const fields = "描述、画幅与创作模式" + (req.seconds ? "、时长" : "") +
-      (req.long_take || req.continuity_notes ? "、连续镜头设置与要求" : "") + extra;
+      (req.long_take || req.continuity_notes ? "、连续镜头设置与要求" : "") +
+      (req.action_notes || req.action_note ? "、动作要求" : "") + extra;
     if (!media) return fields;
     return fields + (req.mode === "ref" ? "以及所选参考图、人物要点、视频抽帧和音频编号" : "以及所选图片");
   }
@@ -158,7 +160,9 @@ globalThis.studioWriter = (() => {
       const req = context("segment");
       if (state.storyboard.source !== rewriteSource(req)) throw new Error("请先核对素材和连续镜头设置，或按当前时长重新分镜。");
       const edges = state.storyboard.shot_states?.slice(index, index + 2);
+      const action = state.storyboard.shot_actions?.[index];
       return {...req, index, text: input.value, previous: parts[index - 1]?.prompt || "", following: parts[index + 1]?.prompt || "",
+        ...(action && req.action_logic !== false ? {action_note: action} : {}),
         ...(edges?.some(Boolean) ? {shot_states: edges} : {})};
     }, `第 ${index + 1} 段，保留其他段落`, ({prompt}) => {
       input.value = segment.prompt = prompt;
@@ -206,5 +210,5 @@ globalThis.studioWriter = (() => {
     };
     refresh();
   }
-  return {request, init, refresh, shotButton, writePair, destination, route, composing: () => composing};
+  return {request, init, refresh, shotButton, writePair, destination, route, compose, composing: () => composing};
 })();

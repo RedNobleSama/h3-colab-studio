@@ -115,6 +115,31 @@ class TestSegmentReview(StudioTestCase):
         self.assertEqual(self.remote.queue_prompt.call_count, 2)
         self.join.assert_called_once()
 
+    def test_retake_restores_its_own_action_and_replans_the_next_shot(self):
+        first = self.poll(self.submit(segment_prompts=["端起杯子", "把杯子放下"], action_notes="只有一只杯子",
+                                      shot_actions=["握住杯柄", "留在桌面上"]))
+        original = first["segments"][0]
+        revised = self.poll(self.decide(first, "retake", prompt="把杯子递给旁人", action_note="先托稳"))
+        part = revised["segments"][0]
+        self.assertEqual(part["action_note"], "先托稳")
+        self.assertIn("handoff", part["action_cue"])
+        self.assertNotIn("握住杯柄", part["action_cue"])
+        self.assertEqual(part["versions"][0]["action_cue"], original["action_cue"])
+        next_shot = self.poll(self.decide(revised, file=original["file"], next_prompt="放在托盘上",
+                                          next_action_note="托盘接住杯底"))
+        selected, following = next_shot["segments"]
+        self.assertEqual(selected["action_note"], "握住杯柄")
+        self.assertEqual(selected["action_cue"], original["action_cue"])
+        self.assertIn("托盘接住杯底", following["action_cue"])
+        self.assertNotIn("留在桌面上", following["action_cue"])
+        self.assertNotIn("握住杯柄", following["action_cue"])
+        done = self.decide(next_shot)
+        fork = self.decide(done, "retake", segment_index=0, action_note="")
+        self.assertNotIn("action_note", fork["segments"][0])
+        self.assertIn("只有一只杯子", fork["segments"][0]["action_cue"])
+        self.assertEqual(fork["segments"][1]["action_note"], "托盘接住杯底")
+        self.assertEqual(jobs._get_job(done["id"])["segments"], done["segments"])
+
     def test_retake_preserves_original_and_approval_drives_continuation(self):
         first = self.poll(self.submit(seed=41))
         original = first["segments"][0]["file"]
@@ -122,8 +147,10 @@ class TestSegmentReview(StudioTestCase):
         self.assertEqual(revised["review_reason"], "retake")
         graph = self.remote.queue_prompt.call_args.args[1]
         self.assertEqual(graph[workflows.N_SAMPLER]["inputs"]["seed"], 0)
-        self.assertEqual(graph[workflows.N_COND]["inputs"]["prompt"], "slow turn")
         part = revised["segments"][0]
+        self.assertEqual(part["prompt"], "slow turn")
+        self.assertTrue(part["action_cue"])
+        self.assertEqual(graph[workflows.N_COND]["inputs"]["prompt"], "slow turn\n" + part["action_cue"])
         self.assertNotEqual(part["file"], original)
         self.assertEqual(part["versions"][0]["file"], original)
         self.assertNotEqual((config.OUTPUTS_DIR / original).read_bytes(),
@@ -302,7 +329,9 @@ class TestSegmentReview(StudioTestCase):
         first = self.poll(self.submit(seed=15, segment_prompts=["Beginning", "Old ending"]))
         for bad in ({"next_prompt": " "}, {"next_prompt": 5}, {"next_prompt": "@图片1"},
                     {"next_prompt": "<Picture 2>"}, {"action": "retake", "next_prompt": "Wait."},
-                    {"file": "../invalid.mp4", "next_prompt": "Must not persist."}):
+                    {"file": "../invalid.mp4", "next_prompt": "Must not persist."},
+                    {"next_action_note": "@图片2"}, {"action": "retake", "action_note": "<d>落地</d>"},
+                    {"action": "retake", "next_action_note": "Only when approving"}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.decide(first, **bad)
         self.assertEqual(jobs._get_job(first["id"]), first)

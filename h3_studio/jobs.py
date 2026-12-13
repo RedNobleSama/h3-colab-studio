@@ -14,7 +14,7 @@ from typing import Any, BinaryIO
 
 from PIL import Image, UnidentifiedImageError
 
-from . import cast, continuity, direction, enhance, lora_jobs, media, post_drafts, projects, sd, sequence, storyboard, transfers
+from . import action_logic, cast, continuity, direction, enhance, lora_jobs, media, post_drafts, projects, sd, sequence, storyboard, transfers
 from .comfy_client import COMFY, MONITOR, ComfyError, PromptRejected, verify_prompt_row
 from .config import (
     ASSETS_PATH,
@@ -483,7 +483,7 @@ def _segmented(req: dict[str, Any]) -> bool:
 def prompt_config(cfg: dict, req: dict, *, draft: bool = False) -> dict:
     """Resolve selected media from trusted library kinds before confirming the destination."""
     kind = req.get("kind") if draft else None
-    if kind in ("negative", "trigger", "retake"):
+    if kind in ("negative", "trigger", "retake", "action"):
         return cfg
     mode = req.get("mode", "ref")
     vision = kind in ("profile", "appearance", "caption") or mode == "frames"
@@ -507,6 +507,7 @@ def run_rewrite(req: dict[str, Any]) -> dict[str, Any]:
     if "expected_provider" in req:
         check_destination(rw, req)
     mode = req.get("mode", "ref")
+    logic = action_logic.options(req) if mode != "image" else {}
     if req.get("from_scratch") is True and not str(req.get("prompt") or "").strip():
         if req.get("consent") is not True:
             raise ValueError("请先确认由 AI 从零构思。")
@@ -519,7 +520,7 @@ def run_rewrite(req: dict[str, Any]) -> dict[str, Any]:
         seconds = sequence.duration(req)
         tagged, chosen, task, extend_src = resolve_video_inputs(req)
         return storyboard.rewrite_storyboard(cfg, tagged, chosen, task, seconds, extend_src,
-                                             **storyboard.continuity_options(req))
+                                             **storyboard.continuity_options(req), **logic)
     if mode == "image":
         tagged, refs = resolve_image_inputs(req)
         if req.get("engine") in sd.SD_ENGINES:
@@ -533,7 +534,7 @@ def run_rewrite(req: dict[str, Any]) -> dict[str, Any]:
     if not tagged.strip():
         raise ValueError("请先输入视频描述。")
     duration = clamp_video_seconds(req.get("seconds", 10))
-    return rewrite_video_prompt(cfg, tagged, chosen, task, duration, extend_src)
+    return rewrite_video_prompt(cfg, tagged, chosen, task, duration, extend_src, **logic)
 
 
 # ------------------------------------------------------------------ Job submission
@@ -636,6 +637,9 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
 
     mode = req.get("mode", "ref")
     segmented = _segmented(req)
+    logic = action_logic.options(req)
+    if not segmented and "shot_actions" in req and req.get("trial_for") is None:
+        raise ValueError("逐段动作要求仅支持分段生成。")
     target = direction.check_consent(cfg, req.get("director_consent")) if req.get("auto_direct") else None
     if not segmented and "segment_prompts" in req:
         raise ValueError("提供分镜时请启用分段生成。")
@@ -659,6 +663,10 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
         final_prompt = raw_video_prompt(tagged, task, seconds, chosen, extend_src)
     if not segmented:
         final_prompt = with_character_reference(final_prompt, chosen)
+        if trial_for is not None and "shot_actions" in req:
+            logic["action_note"] = action_logic.shot_actions(req, 1)[0]
+        cue = action_logic.analyze(final_prompt, logic, logic.get("action_note", ""))["cue"]
+        final_prompt = action_logic.add_visual_cues(final_prompt, [cue])
 
     auto_size = None
     for source in (extend_src, *chosen["image"], *chosen["video"]):
@@ -759,6 +767,7 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
         "tray": req.get("tray", []),
         "first_id": req.get("first_id") if mode == "frames" else None,
         "last_id": req.get("last_id") if mode == "frames" else None,
+        **logic,
     }
     job.update(cast.job_metadata(chosen))
     job.update(project)
@@ -1383,8 +1392,11 @@ def _run_sequence(job: dict[str, Any], *, checked: bool = False) -> None:
         if idx == 0:
             _prepare_gpu(load_config(), job["colab_url"], "enhanced")
         request_id = str(uuid.uuid4())
+        parts = [dict(part) for part in job["segments"]]
+        if job.get("action_logic"):
+            parts[idx]["action_cue"] = sequence.action_cue(job, idx)
         submitting = _transition(job, status="submitting", steps=steps, transition_step=low, force_reupload=None,
-                                 submission_id=request_id, request_marker=request_id)
+                                 submission_id=request_id, request_marker=request_id, segments=parts)
         if not submitting:
             return  # Cancelled during reference preparation.
         job = submitting
@@ -1462,6 +1474,19 @@ def recover_jobs() -> None:
             _start_transfer(job)
 
 
+def _next_action(job: dict, req: dict, index: int) -> None:
+    if "next_action_note" not in req:
+        return
+    if not job.get("action_logic") or index + 1 >= len(job["segments"]):
+        raise ValueError("当前任务无法修改下一段的动作要求。")
+    following = job["segments"][index + 1]
+    note = action_logic.note(req["next_action_note"])
+    if note:
+        following["action_note"] = note
+    else:
+        following.pop("action_note", None)
+
+
 def suggest_segment(job_id: str, req: dict[str, Any]) -> dict[str, Any]:
     """Suggest a continuation of the chosen take, without mutating the job."""
     if not isinstance(req, dict) or req.get("consent") is not True:
@@ -1483,6 +1508,7 @@ def suggest_segment(job_id: str, req: dict[str, Any]) -> dict[str, Any]:
     parts = job["segments"]
     parts[index] = sequence.select_take(parts[index], req.get("file"))
     parts[index+1]["prompt"] = sequence.validate_part_prompt(job, index+1, req.get("next_prompt"), assets)
+    _next_action(job, req, index)
     result = direction.suggest_next(job, config)
     result["prompt"] = sequence.validate_part_prompt(job, index+1, result["prompt"], assets)
     return result
@@ -1522,6 +1548,10 @@ def review_segment(job_id: str, req: dict[str, Any]) -> dict[str, Any]:
         if req.get("disable_director"):
             job.pop("director_target", None)
             job.pop("auto_direct", None)
+        if "next_action_note" in req:
+            if action != "approve" or final:
+                raise ValueError("只能在通过当前段时修改下一段。")
+            _next_action(job, req, index)
         if "next_prompt" in req:
             if action != "approve" or final:
                 raise ValueError("只能在通过当前段时修改下一段。")

@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import (clips, cut_preview, drafts, edit_drafts, edit_queue, edit_timeline, edit_usage, editing, enhance, history,
+from . import (action_logic, clips, cut_preview, drafts, edit_drafts, edit_queue, edit_timeline, edit_usage, editing, enhance, history,
                lora_jobs, package_transfers, postprocess, presets, project_package, projects, recovery, reference_check)
 from .batch import submit_images, submit_videos, submit_views
 from .comfy_client import COMFY, MONITOR, ComfyError
@@ -546,6 +546,10 @@ class StudioHandler(BaseHTTPRequestHandler):
             if path == "/api/guides/sync":
                 res = sync_official_guides(force=bool(body.get("force", True)))
                 self._send_json({"ok": True, "result": res, "guides": guides_status()})
+                return
+
+            if path == "/api/action-logic":
+                self._send_json({"ok": True, **action_logic.preview(body)})
                 return
 
             if path == "/api/prompt-draft":

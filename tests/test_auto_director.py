@@ -125,6 +125,22 @@ class TestAutoDirector(StudioTestCase):
         self.assertNotIn("auto_direct", new)
         self.assertNotIn("director_target", new)
 
+    def test_director_reasons_about_visible_objects_with_only_neighbor_notes(self):
+        first = self.submit(action_notes="单个包裹", shot_actions=["甲托着包裹", "乙接稳", "尚未发送"])
+        self.llm.return_value = answer("She hands him the parcel.")
+        second = self.poll(first)
+        self.assertEqual(second["status"], "queued")
+        system, user = self.llm.call_args.args[1]["messages"]
+        self.assertIn("observed object locations", system["content"])
+        self.assertNotIn("尚未发送", str(user))
+        data = json.loads(user["content"][0]["text"])
+        self.assertEqual(data["action_notes"], "单个包裹")
+        self.assertEqual(data["preceding_action"], "甲托着包裹")
+        self.assertEqual(data["action_note"], "乙接稳")
+        self.assertIn("handoff", second["segments"][1]["action_cue"])
+        self.assertIn("乙接稳", second["segments"][1]["action_cue"])
+        self.assertNotIn("甲托着包裹", second["segments"][1]["action_cue"])
+
     def test_director_uses_approved_visual_route_and_pins_it_before_sending(self):
         config.save_config({"rewriter": {"provider": "gemini", "vision_provider": "openai",
                                          "vision_model": "visual-route"}})
