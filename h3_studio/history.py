@@ -22,7 +22,7 @@ name trigger image_count
 steps rank drive_saved backup segmented single_take segment_index long_take review_on_warning
 review_on_unchecked review review_revision review_reason auto_direct director_target
 pause_after_retake stop_after_segment parent_id retake_from retake_only match_next
-repair_existing reused_output
+repair_existing reused_output sound_mode audio_report
 submission_uncertain cancel_requested retry_stage invalid_video progress
 """.split()
 _VIDEO = "id mode status task project_name project_id local_file seconds width height has_audio fps".split()
@@ -95,7 +95,7 @@ def summary(job):
             card["prompt"] = _short(job["segments"][0].get("prompt") or "", 150)
         result = []
         for part in job["segments"]:
-            item = _pick(part, ("file", "frames", "seconds"))
+            item = _pick(part, ("file", "frames", "seconds", "audio_report"))
             if part.get("versions"):
                 item["has_versions"] = True
             if part.get("action_report"):

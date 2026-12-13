@@ -71,6 +71,15 @@ class PackageTests(StudioTestCase):
     def states(stream):
         return [a["status"] for a in package.inspect(stream)["assets"]]
 
+    def test_sound_defaults_stay_compatible_and_explicit_mode_survives(self):
+        body = record()
+        body["draft"]["values"] = {"soundMode": "clean"}
+        with zipfile.ZipFile(archive(body)) as z:
+            self.assertNotIn("soundMode", json.loads(z.read("manifest.json"))["draft"]["values"])
+        self.assertEqual(body["draft"]["values"]["soundMode"], "clean")
+        body["draft"]["values"]["soundMode"] = "speech"
+        self.assertEqual(package.restore(archive(body))["draft"]["values"]["soundMode"], "speech")
+
     def test_unused_style_controls_do_not_change_the_legacy_manifest(self):
         body = record()
         body["draft"]["values"] = {"imgEngineInput": "sdxl", "sdLora": "lead.safetensors",

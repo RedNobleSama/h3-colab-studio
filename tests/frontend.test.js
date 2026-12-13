@@ -2084,7 +2084,7 @@ test("批量编号分别跟踪图像、音频和视频，延伸原片不占视�
   for (const id of ["cafe", "clip1", "clip2", "voice"]) ctx.onAssetClick(state.assets.find(a => a.id === id));
   $("videoTakes").value = "场景 @图片1，声音 @音频1\n动作 @Video2";
   $("videoTakes").oninput();
-  const extend = $("trayItems").children[1].querySelector('input[type="checkbox"]');
+  const extend = $("trayItems").children[1].querySelector(".ref-extend");
   extend.checked = true;
   extend.onchange();
   assert.equal($("videoTakes").value, "场景 @图片1，声音 @音频1\n动作 @Video1");
@@ -2933,14 +2933,14 @@ test("主描述按 ID 调整编号，移除后拦住生成和改写，重新选�
   const {ctx, $, state, calls} = await referenceStudio();
   $("promptInput").value = "跟随 @Video 2";
   $("promptInput").oninput();
-  const extend = $("trayItems").children[0].querySelector('input[type="checkbox"]');
+  const extend = $("trayItems").children[0].querySelector(".ref-extend");
   extend.checked = true;
   extend.onchange();
   assert.equal($("promptInput").value, "跟随 @Video 1");
   $("trayItems").children[1].querySelector(".btn-icon").onclick();
   assert.equal($("promptRefsWarning").classList.hidden, false);
   assert.match($("promptRefsIssue").textContent, /@Video 1/);
-  const unextend = $("trayItems").children[0].querySelector('input[type="checkbox"]');
+  const unextend = $("trayItems").children[0].querySelector(".ref-extend");
   unextend.checked = false;
   unextend.onchange();
   assert.equal($("promptRefsWarning").classList.hidden, false);

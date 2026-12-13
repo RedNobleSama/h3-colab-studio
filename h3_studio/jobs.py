@@ -1,11 +1,13 @@
 """Local asset library, job submission, remote upload sync, progress estimation, and auto-download."""
 from __future__ import annotations
 
+import hashlib
 import io
 import logging
 import os
 import re
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -15,7 +17,7 @@ from typing import Any, BinaryIO
 from PIL import Image, UnidentifiedImageError
 
 from . import (action_logic, action_repair, cast, cast_review, continuity, direction, enhance, lora_jobs, media, performance,
-               post_drafts, projects, sd, sequence, storyboard, transfers)
+               post_drafts, projects, sd, sequence, sound_prompt, soundtrack, storyboard, transfers)
 from .comfy_client import COMFY, MONITOR, ComfyError, PromptRejected, verify_prompt_row
 from .config import (
     ASSETS_PATH,
@@ -516,6 +518,8 @@ def run_rewrite(req: dict[str, Any]) -> dict[str, Any]:
         check_destination(rw, req)
     mode = req.get("mode", "ref")
     logic = action_logic.options(req) if mode != "image" else {}
+    if mode != "image" and "sound_mode" in req:
+        logic["sound_mode"] = sound_prompt.validate(req["sound_mode"])
     if req.get("from_scratch") is True and not str(req.get("prompt") or "").strip():
         if req.get("consent") is not True:
             raise ValueError("请先确认由 AI 从零构思。")
@@ -653,6 +657,7 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
 
     mode = req.get("mode", "ref")
     segmented = _segmented(req)
+    sound_mode = sound_prompt.validate(req.get("sound_mode", "original"))
     logic = action_logic.options(req)
     if not segmented and "shot_actions" in req and req.get("trial_for") is None:
         raise ValueError("逐段动作要求仅支持分段生成。")
@@ -692,7 +697,7 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
         if trial_for is not None and "shot_actions" in req:
             logic["action_note"] = action_logic.shot_actions(req, 1)[0]
         cue = action_logic.analyze(final_prompt, logic, logic.get("action_note", ""))["cue"]
-        final_prompt = action_logic.add_visual_cues(final_prompt, [cue])
+        final_prompt = sound_prompt.apply(action_logic.add_visual_cues(final_prompt, [cue]), sound_mode)
 
     auto_size = None
     for source in (extend_src, *chosen["image"], *chosen["video"]):
@@ -748,6 +753,7 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
                 size[1],
                 bool(extend_src.get("has_audio")),
                 tail=float(cfg["extend"]["tail_seconds"]),
+                audio_filter=soundtrack.filter_chain(sound_mode),
             )
             extend_tail_remote = COMFY.upload_file(colab_url, tail_local, remote_name=tail_name, force=True)
         finally:
@@ -799,6 +805,7 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
         "steps": total_steps,
         "transition_step": transition_step,
         "tray": req.get("tray", []),
+        "sound_mode": sound_mode,
         "first_id": req.get("first_id") if mode == "frames" else None,
         "last_id": req.get("last_id") if mode == "frames" else None,
         **logic,
@@ -1150,6 +1157,32 @@ def _validate_image_output(path: Path) -> None:
         raise ValueError("图片成品损坏或无法解码，请重试下载。") from exc
 
 
+def _sound_prefix(job_id: str) -> str:
+    return "sound-" + hashlib.sha256(job_id.encode()).hexdigest() + "-"
+
+
+def _audio_cache(job: dict) -> Path:
+    # A recovered tunnel can still serve the same take. A new attempt, even
+    # for the same segment and filename, must never inherit a previous take.
+    take = (_remote_id(job), job.get("segment_index"), job.get("attempt", 0), job["sound_mode"])
+    return TMP_DIR / (_sound_prefix(job["id"]) + hashlib.sha256(repr(take).encode()).hexdigest() + ".mp4")
+
+
+def _discard_audio_cache(job_id: str) -> None:
+    for path in TMP_DIR.glob(_sound_prefix(job_id) + "*.mp4"):
+        path.unlink(missing_ok=True)
+
+
+def _audio_fields(job: dict, path: Path, *, frames: int | None = None) -> dict:
+    """Measurements are advisory. A missing meter should never block a paid render."""
+    if job.get("sound_mode") not in ("clean", "speech"):
+        return {}
+    try:
+        return {"audio_report": soundtrack.analyze(path, duration=frames / FPS if frames else None)}
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError):
+        return {"audio_report": {"summary": "本机原声检查未完成，可在后期成片中重新检查。", "warnings": []}}
+
+
 def _download_file(job: dict[str, Any], dest: Path) -> int | None:
     def validate(path: Path) -> int | None:
         if job.get("mode") == "image":
@@ -1169,24 +1202,50 @@ def _download_file(job: dict[str, Any], dest: Path) -> int | None:
                 target = min(MAX_VIDEO_FRAMES, round(float(job["seconds"]) * FPS)) - int(context)
         return media.validate_video_output(path, target)
 
+    # The transfer lock is per job. A failed filter can retry its verified input
+    # locally even if the Colab runtime has since gone away.
+    mode = job.get("sound_mode", "original") if job.get("mode") != "image" else "original"
+    cached = _audio_cache(job) if mode != "original" else None
     # A restart may have happened after replacing the file, before recording "done".
     if dest.is_file() and dest.stat().st_size:
         try:
-            return validate(dest)
+            count = validate(dest)
+            if cached:
+                _discard_audio_cache(job["id"])
+            return count
         except ValueError:
             logger.warning("任务 %s 的成品不完整，将重新下载", job["id"])
-    if not job.get("remote_output") or not job.get("colab_url"):
-        raise ValueError("缺少原任务的远程成品信息，无法恢复下载。")
-    partial = dest.with_suffix(dest.suffix + ".part")
-    try:
-        COMFY.download_view(job["colab_url"], job["remote_output"], partial)
-        if not partial.stat().st_size:
-            raise ValueError("下载的成品为空。")
-        actual = validate(partial)
-        partial.replace(dest)
-        return actual
-    finally:
-        partial.unlink(missing_ok=True)
+    if cached and cached.is_file():
+        try:
+            actual = validate(cached)
+        except ValueError:
+            cached.unlink()
+    if not cached or not cached.is_file():
+        if not job.get("remote_output") or not job.get("colab_url"):
+            raise ValueError("缺少原任务的远程成品信息，无法恢复下载。")
+        target = cached or dest
+        partial = target.with_suffix(target.suffix + ".part")
+        try:
+            COMFY.download_view(job["colab_url"], job["remote_output"], partial)
+            if not partial.stat().st_size:
+                raise ValueError("下载的成品为空。")
+            actual = validate(partial)
+            partial.replace(target)
+        finally:
+            partial.unlink(missing_ok=True)
+    if cached:
+        try:
+            if not media.probe_media(cached, "video", local_only=True)["has_audio"]:
+                # The verified download is already silent. Keep its exact bytes.
+                cached.replace(dest)
+            else:
+                with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".h3-deliver-") as folder:
+                    output = soundtrack.render(cached, Path(folder) / "ready.mp4", mode)
+                    output.replace(dest)
+        except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            raise ValueError(f"{exc} 本机已缓存原片，可直接重试下载，无需重新生成。") from exc
+        _discard_audio_cache(job["id"])
+    return actual
 
 
 def _finish_transfer(job: dict[str, Any]) -> None:
@@ -1206,7 +1265,7 @@ def _finish_transfer(job: dict[str, Any]) -> None:
             ext = Path((job.get("remote_output") or {}).get("filename", "")).suffix or ".png"
         output = OUTPUTS_DIR / f"{job_id}{ext}"
         _download_file(job, output)
-        _transition(job, status="done", local_file=output.name, finished=time.time())
+        _transition(job, status="done", local_file=output.name, finished=time.time(), **_audio_fields(job, output))
         return
 
     # Retain the raw clip even if ffmpeg fails or the Colab runtime goes away.
@@ -1226,7 +1285,8 @@ def _finish_transfer(job: dict[str, Any]) -> None:
         except ValueError:
             logger.warning("任务 %s 的续拍成片不完整，将重新拼接", job_id)
         else:
-            _transition(job, status="done", local_file=full.name, clip_file=clip.name, finished=time.time())
+            _transition(job, status="done", local_file=full.name, clip_file=clip.name, finished=time.time(),
+                        **_audio_fields(job, full))
             return
     joining = _transition(job, status="joining", clip_file=clip.name)
     if not joining:
@@ -1238,10 +1298,11 @@ def _finish_transfer(job: dict[str, Any]) -> None:
     try:
         conform_video(LIBRARY_DIR / src["file"], full_src, int(job["width"]), int(job["height"]),
                       bool(src.get("has_audio")))
-        join_clips(full_src, clip, partial)
+        opts = {"mute": True} if job.get("sound_mode") == "mute" else {}
+        join_clips(full_src, clip, partial, **opts)
         media.validate_video_output(partial, full_frames)
         partial.replace(full)
-        _transition(joining, status="done", local_file=full.name, finished=time.time())
+        _transition(joining, status="done", local_file=full.name, finished=time.time(), **_audio_fields(job, full))
     finally:
         full_src.unlink(missing_ok=True)
         partial.unlink(missing_ok=True)
@@ -1522,6 +1583,7 @@ def _run_sequence(job: dict[str, Any], *, checked: bool = False) -> None:
             if job.get("single_take"):
                 parts[idx].update(frames=actual, seconds=actual / FPS, output_frames=actual)
             parts[idx]["file"] = output.name
+            parts[idx].update(_audio_fields(job, output, frames=parts[idx]["frames"]))
             # A diagnostic must never interrupt a paid render, replay the job,
             # or make an otherwise valid clip unavailable to the user.
             try:
@@ -1567,9 +1629,14 @@ def _run_sequence(job: dict[str, Any], *, checked: bool = False) -> None:
             fields = {}
             if job.get("single_take"):
                 part = job["segments"][0]
-                fields["final_prompt"] = action_logic.add_visual_cues(part["prompt"], [part.get("action_cue", "")])
+                prompt = sound_prompt.apply(part["prompt"], job.get("sound_mode", "original"))
+                fields["final_prompt"] = action_logic.add_visual_cues(prompt, [part.get("action_cue", "")])
                 if job.get("extend"):
                     fields["clip_file"] = part["file"]
+                elif part.get("audio_report"):
+                    fields["audio_report"] = part["audio_report"]
+            if "audio_report" not in fields:
+                fields.update(_audio_fields(job, full))
             _transition(job, status="done", local_file=full.name, finished=time.time(), **fields)
             return
 
@@ -2199,6 +2266,7 @@ def delete_job(job_id: str, *, forget: bool = False) -> None:
         save_json(JOBS_PATH, remaining)
         post_drafts.remove(job_id)
     transfers.discard(TMP_DIR, job_id)
+    _discard_audio_cache(job_id)
     if not forget:
         for filename in files:
             (OUTPUTS_DIR / filename).unlink(missing_ok=True)

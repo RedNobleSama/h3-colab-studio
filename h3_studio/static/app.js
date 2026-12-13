@@ -33,6 +33,38 @@ const IMAGE_ENGINES = {
   sd15: { label: "SD 1.5", checkpoint: "v1-5-pruned-emaonly.safetensors", side: 512 },
 };
 
+const SOUND_LABELS = {clean: "轻环境声", speech: "对白优先", mute: "完全静音", original: "保留原声"};
+const SOUND_HINTS = {
+  clean: "淡化环境声，不加配乐。下载后自动减轻低频轰鸣并检查音量。",
+  speech: "只提示模型说出指定台词，压低环境声并突出人声。无法完全分离对白。",
+  mute: "本机移除音轨，包含对白和延伸原片的声音。可在后期另配声音。",
+  original: "保留提示词和模型生成的音效、配乐。下载后不滤波，适合需要现场声的镜头。",
+};
+function soundMode() {
+  return Object.hasOwn(SOUND_LABELS, $("soundMode").value) ? $("soundMode").value : "clean";
+}
+function updateSoundHint() {
+  $("soundHint").textContent = SOUND_HINTS[soundMode()];
+}
+
+function soundCheck(job) {
+  const parts = (job.segments || []).map((s, i) => [`第 ${i + 1} 段`, s.audio_report]);
+  const checks = [["成片", job.audio_report], ...(job.single_take && job.audio_report && !job.extend ? [] : parts)]
+    .filter(([, report]) => report);
+  if (!checks.length) return "";
+  const list = checks.map(([label, r]) => {
+    const values = [
+      Number.isFinite(r.loudness_lufs) && `${r.loudness_lufs} LUFS`,
+      Number.isFinite(r.peak_dbfs) && `真峰值 ${r.peak_dbfs} dBTP`,
+      Number.isFinite(r.low_percent) && `低于 500 Hz 占 ${r.low_percent}%`,
+      r.warnings?.length ? r.warnings.join(" ") : r.summary,
+    ].filter(Boolean);
+    return `<div>${label} · ${escapeHtml(values.join(" · "))}</div>`;
+  });
+  const caution = checks.some(([, r]) => r.warnings?.length);
+  return `<details class="sound-check"><summary${caution ? ' class="param-warn"' : ""}>原声检查 · ${caution ? "建议试听" : "查看检测结果"}</summary>${list.join("")}</details>`;
+}
+
 function imageEngine() {
   return $("imgEngineInput").value || "ph3";
 }
@@ -540,8 +572,7 @@ function renderTray() {
     $("btnEditCharacter").textContent = profile ? "编辑档案" : "保存人物档案";
   }
   globalThis.studioCast?.render();
-  const items = state.tray.map((t) => ({ ...t, asset: map[t.id] })).filter((x) => x.asset);
-  const visible = state.mode === "image" ? items.filter((x) => x.asset.kind === "image") : items;
+  const visible = state.tray.filter(({id}) => map[id] && (state.mode !== "image" || map[id].kind === "image"));
   $("sdTrayWarning").classList.toggle("hidden", !usingSD() || visible.length <= 1);
   $("sdDenoiseParam").classList.toggle("hidden", !usingSD() || visible.length !== 1);
 
@@ -559,7 +590,7 @@ function renderTray() {
   box.innerHTML = "";
   const counters = { image: usingCharacter() ? castIds().length : 0, video: 0, audio: 0 };
   for (const item of visible) {
-    const a = item.asset;
+    const a = map[item.id];
     const isExt = state.mode === "ref" && item.extend && a.kind === "video";
     let tagLabel = "";
     if (!isExt) {
@@ -577,15 +608,22 @@ function renderTray() {
       <span style="max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(a.name)}</span>
       ${
         state.mode === "ref" && a.kind === "video"
-          ? `<label class="ext-toggle" title="以该视频结尾 22 帧作为运动上下文续写并自动拼接"><input type="checkbox" ${isExt ? "checked" : ""} />延伸</label>`
+          ? `<label class="ext-toggle" title="以该视频结尾 22 帧作为运动上下文续写并自动拼接"><input class="ref-extend" type="checkbox" ${isExt ? "checked" : ""} />延伸</label>`
           : ""
       }
+      ${state.mode === "ref" && a.kind === "video" && a.has_audio && !isExt
+        ? `<label class="ext-toggle" title="让 H3 参考这段视频的声音。取消勾选仍会上传原视频文件。"><input class="ref-audio" type="checkbox" ${item.use_audio !== false ? "checked" : ""} />参考原声</label>` : ""}
       <button class="btn-icon" style="font-size:12px" title="移除">✕</button>
     `;
     const tagBtn = pill.querySelector(".tag-btn");
     if (tagBtn) tagBtn.addEventListener("click", () => insertAtCursor(tagLabel));
 
-    const extChk = pill.querySelector('input[type="checkbox"]');
+    const refAudio = pill.querySelector(".ref-audio");
+    refAudio?.addEventListener("change", () => {
+      item.use_audio = refAudio.checked;
+      updateStoryboardWarning();
+    });
+    const extChk = pill.querySelector(".ref-extend");
     if (extChk) {
       extChk.addEventListener("change", () => {
         for (const t of state.tray) {
@@ -848,7 +886,7 @@ function updateStoryboardWarning() {
   globalThis.studioContinuity?.update(state.storyboard);
   const source = rewriteSource({
     mode: state.mode, ...videoReferences(), prompt: $("promptInput").value, segmented: true, ...continuityFields(),
-    ...globalThis.studioActions?.fields(),
+    ...globalThis.studioActions?.fields(), sound_mode: soundMode(),
     first_id: state.firstId, last_id: state.lastId,
     seconds: clampSeconds($("secondsNumberInput").value || $("secondsInput").value),
   });
@@ -1094,7 +1132,7 @@ function collectRequestPayload() {
     mode: state.mode,
     prompt: $("promptInput").value,
     final_prompt: activePrompt() === "finalPromptInput" ? $("finalPromptInput").value : "",
-    ...globalThis.studioActions?.fields(),
+    ...globalThis.studioActions?.fields(), sound_mode: soundMode(),
     ...(state.segmented ? { segmented: true, ...continuityFields() } : {}),
     ...(state.segmented && $("reviewInput").checked ? { review: true } : {}),
     ...(state.segmented && !$("reviewInput").checked && $("reviewWarningInput").checked ? { review_on_warning: true } : {}),
@@ -1139,7 +1177,7 @@ function sdInputError(payload, rewriting = false) {
 
 // 仅跟踪改写实际用到的输入。种子、分辨率等生成参数变化无需重新改写。
 function rewriteSource({ mode, engine, prompt, seconds, tray, character_id, expected_character_description, cast_roles,
-                         expected_cast, first_id, last_id, segmented, long_take, continuity_notes, action_logic, action_notes }) {
+                         expected_cast, first_id, last_id, segmented, long_take, continuity_notes, action_logic, action_notes, sound_mode }) {
   const refs = mode === "frames" ? [first_id, last_id] : mode === "text" ? [] : tray;
   const inputs = [mode, mode === "image" ? engine : null, prompt, seconds, refs, character_id,
     expected_character_description, cast_roles ? expected_cast.map((person, i) => [...person, cast_roles[i]]) : expected_cast,
@@ -1149,6 +1187,7 @@ function rewriteSource({ mode, engine, prompt, seconds, tray, character_id, expe
   if (mode !== "image" && (action_logic === false || action_notes)) {
     inputs.push(["actions", action_logic !== false, action_notes || ""]);
   }
+  if (mode !== "image" && sound_mode && sound_mode !== "clean") inputs.push(["sound", sound_mode]);
   return JSON.stringify(inputs);
 }
 
@@ -1167,6 +1206,7 @@ async function doRewrite() {
   }
   const blank = !$("promptInput").value.trim();
   const rules = (Object.keys(continuityFields()).length ? "、连续镜头设置与要求" : "") +
+    (state.mode !== "image" ? "、声音设置" : "") +
     (state.mode !== "image" && globalThis.studioActions?.fields().action_notes ? "、全片动作要求" : "");
   const disclosure = `${blank ? "由 AI 从零构思。" : ""}将把描述${rules}和相关参考图、人物设定、出场与台词、视频抽帧及音频编号发送给 ${recipient.title}，可能产生费用。`;
   const overwrite = replace ? "成功后将替换现有分镜。" :
@@ -1639,6 +1679,7 @@ function showJobPrompts(job, sd, imageModel) {
     job.style_lora_name ? `风格 LoRA · ${job.style_lora_name} × ${job.style_lora_strength}` : "",
     `负面提示词 · ${job.negative_prompt || "未填写"}`,
   ] : [
+    job.sound_mode && `声音 · ${SOUND_LABELS[job.sound_mode]}`,
     job.action_logic === true && "动作与物体 · 自动",
     job.action_logic === false && "动作与物体 · 已关闭",
     job.action_notes && `全片动作要求 · ${job.action_notes}`,
@@ -1698,7 +1739,7 @@ function renderJobs() {
     const segments = job.segments || [];
     const key = JSON.stringify([
       job.status, job.local_file, job.clip_file, job.error, job.sync_error, job.sync_error ? null : job.progress,
-      job.summary && job.prompt, job.project_name, job.worker_seconds,
+      job.summary && job.prompt, job.project_name, job.worker_seconds, job.sound_mode, job.audio_report,
       job.cancel_requested, !!job.remote_output, job.segment_index, segments.map((s) => [s.file, s.continuity?.warning, s.continuity?.available]),
       job.retry_stage, job.submission_uncertain, job.invalid_video, job.colab_url, job.stop_after_segment, job.review_revision,
       job.review_reason, job.review_message, job.auto_direct, job.action_review, job.long_take, job.pause_after_retake,
@@ -1759,6 +1800,7 @@ function renderJobs() {
       !isImg && job.seconds ? `<span class="badge">${job.seconds}s</span>` : "",
       job.edit_count || job.edit_recipe?.clips?.length ? `<span class="badge">${job.edit_count || job.edit_recipe.clips.length} 段</span>` : "",
       segments.length && !job.single_take ? `<span class="badge">已保存 ${segments.filter((s) => s.file).length}/${segments.length} 段</span>` : "",
+      job.sound_mode && SOUND_LABELS[job.sound_mode] ? `<span class="badge">${escapeHtml(SOUND_LABELS[job.sound_mode])}</span>` : "",
       job.long_take ? '<span class="badge">连续长镜头</span>' : "",
       job.review_on_unchecked ? '<span class="badge">异常或检测未完成时暂停</span>' : job.review_on_warning ? '<span class="badge">异常时暂停</span>' : "",
       job.auto_direct && job.status !== "directing" && job.review_reason !== "director_error" ? '<span class="badge">AI 导演</span>' : "",
@@ -1806,6 +1848,7 @@ function renderJobs() {
       ${bodyHtml}
       ${job.status === "review" && job.review_message ? `<div class="param-warn">${escapeHtml(job.review_message)}</div>` : ""}
       ${warnings}
+      ${soundCheck(job)}
       ${job.single_take && job.status === "done" ? "" : segmentDownloads(segments)}
       <div class="job-actions"></div>
     `;
@@ -2216,6 +2259,11 @@ function init() {
     syncSecondsUI($("secondsNumberInput").value);
   });
   $("engineInput").addEventListener("change", updateEngineUI);
+  updateSoundHint();
+  $("soundMode").addEventListener("change", () => {
+    updateSoundHint();
+    updateStoryboardWarning();
+  });
   for (const id of reviewModes) $(id).addEventListener("change", () => {
     setReviewMode($(id).checked ? id : "autoReviewInput");
     updateSegmentUI();

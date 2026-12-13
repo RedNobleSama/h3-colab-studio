@@ -364,6 +364,7 @@
           kind: "retake", original: take.prompt, text: prompt.value,
           ...(job.shot_cast?.[index] != null ? {shot_cast:[job.shot_cast[index]]} : {}),
           seconds: job.segments[Number(segment.value)].seconds, ...neighbors,
+          ...(job.sound_mode ? { sound_mode: job.sound_mode } : {}),
           ...(job.long_take ? { long_take: true } : {}),
           ...(job.continuity_notes ? { continuity_notes: job.continuity_notes } : {}),
           ...(job.shot_states ? {shot_states: job.shot_states.slice(index, index + 2)} : {}),

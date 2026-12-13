@@ -558,6 +558,11 @@ class StudioHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "result": res, "guides": guides_status()})
                 return
 
+            if path == "/api/post/audio-check":
+                if set(body) != {"job_id"} or not isinstance(body["job_id"], str) or not body["job_id"].strip():
+                    raise ValueError("请选择一个已完成的视频任务来检查原声。")
+                self._send_json({"ok": True, "report": postprocess.analyze_audio(body["job_id"])})
+                return
             if path == "/api/action-logic":
                 self._send_json({"ok": True, **action_logic.preview(body)})
                 return

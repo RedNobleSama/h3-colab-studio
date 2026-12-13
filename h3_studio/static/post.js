@@ -51,6 +51,8 @@
   function values() {
     const body = { srt: field("srt").value, canvas: field("canvas").value, fit: field("fit").value,
       music_id: field("music").value, voice_id: field("voice").value };
+    const mode = field("original-mode").value;
+    if (mode && mode !== "original") body.original_mode = mode;
     for (const key of ["burn", "sharpen", "interpolate"]) body[key] = field(key).checked;
     for (const key of ["original", "music", "voice"]) body[key + "_volume"] = Number(field(key + "-volume").value);
     return body;
@@ -91,7 +93,11 @@
       return id && !c.tracks.has(id);
     }).map(key => key === "music" ? "配乐" : "配音");
     field("missing").textContent = missing?.length ? missing.join("、") + "素材已移除，请重新选择或取消添加。" : "";
-    field("render").disabled = field("listen").disabled = c.busy || !!missing?.length || !!c.listening;
+    field("render").disabled = c.busy || !!missing?.length || !!c.listening;
+    const audible = c.value && ((c.info.has_audio && c.value.original_mode !== "mute" && c.value.original_volume) ||
+      ["music", "voice"].some(k => c.value[k + "_id"] && c.value[k + "_volume"]));
+    field("listen").disabled = field("render").disabled || !audible;
+    field("listen").title = audible ? "" : "没有可试听的声音。可导出无声视频或添加配乐、配音。";
     field("save").textContent = conflict ? "覆盖保存" : "保存草稿";
     field("save").disabled = blocked || (!dirty(c) && !conflict);
     field("discard").textContent = conflict ? "读取最新" : "丢弃草稿";
@@ -227,6 +233,7 @@
 
   function restore(c, info, recover = true) {
     resetMix(c);
+    resetAudioCheck(c);
     timing.reset();
     presets.reset();
     c.info = info;
@@ -249,11 +256,12 @@
       select.value = id;
     }
     for (const key of ["canvas", "fit"]) field(key).value = c.value[key];
+    field("original-mode").value = c.value.original_mode || "original";
     for (const key of ["burn", "sharpen", "interpolate"]) field(key).checked = c.value[key];
     for (const key of ["original", "music", "voice"]) field(key + "-volume").value = String(c.value[key + "_volume"]);
     field("meta").textContent = info.width + " × " + info.height + " · " + info.duration.toFixed(2) +
       " 秒 · " + (info.has_audio ? "有原声" : "无原声");
-    field("original-volume").disabled = !info.has_audio;
+    field("audio-check").disabled = field("original-mode").disabled = !info.has_audio;
     field("start").max = Math.max(0, (Math.ceil(info.duration * 1000) - 1) / 1000);
     field("whisper").disabled = !info.can_transcribe;
     field("setup").hidden = info.can_transcribe || !info.has_audio;
@@ -275,6 +283,7 @@
     for (const video of document.querySelectorAll?.("video.job-media") || []) video.pause();
     const current = editor = { job };
     field("form").reset();
+    resetAudioCheck(current);
     field("video").src = "/media/outputs/" + encodeURIComponent(job.local_file);
     for (const id of ["hint", "meta", "caption"]) field(id).textContent = "";
     field("font").hidden = field("setup").hidden = true;
@@ -320,10 +329,67 @@
   }
 
   function updateVolumes() {
+    const hasAudio = editor.info.has_audio;
+    const mode = field("original-mode").value;
+    const muted = mode === "mute" || Number(field("original-volume").value) === 0;
+    field("original-volume").disabled = !hasAudio || mode === "mute";
+    field("audio-apply").hidden = !hasAudio || muted || mode === "clean" || editor.report?.recommended !== "clean";
+    field("audio-hint").textContent = !hasAudio ? "这条视频没有原声，可另加配乐或配音。" :
+      muted ? "原声已静音，片中对白和音乐也会移除。可另加配乐或配音。" :
+      mode === "speech" ? "减轻低频并突出语音频段，无法单独分离人声。请试听后导出。" :
+      mode === "clean" ? "减轻风声、轰鸣和过强峰值。请试听确认低音与对白。" :
+      "原声包含片中人声与音乐。检查只读取本机原片，不会修改视频。";
     for (const key of ["original", "music", "voice"]) {
       const range = field(key + "-volume");
       if (key !== "original") range.disabled = !field(key).value;
       field(key + "-value").textContent = range.disabled ? "—" : range.value + "%";
+    }
+  }
+
+  function resetAudioCheck(c) {
+    c.checking = c.report = null;
+    field("audio-report").textContent = field("audio-hint").textContent = "";
+    field("audio-report").classList.toggle("post-error", false);
+    field("audio-apply").hidden = true;
+    field("audio-check").disabled = true;
+  }
+
+  async function checkAudio() {
+    const c = editor;
+    if (!c?.info?.has_audio || c.busy || c.checking) return;
+    resetAudioCheck(c);
+    updateVolumes();
+    const run = c.checking = {};
+    const valid = () => editor === c && c.checking === run;
+    const result = field("audio-report");
+    result.textContent = "正在本机分析原声音轨…";
+    try {
+      const {report} = await api("/api/post/audio-check", {
+        method: "POST", body: JSON.stringify({job_id: c.job.id}),
+      });
+      if (!valid()) return;
+      if (!report?.source_stamp || report.source_stamp !== c.info.source_stamp) {
+        throw new Error("原片已变化，请重新打开后期。");
+      }
+      c.report = report;
+      const readings = [
+        ["500 Hz 以下能量占比", report.low_percent, "%"],
+        ["125 Hz 以下", report.sub_percent, "%"],
+        ["真峰值", report.peak_dbfs, " dBTP"],
+        ["响度", report.loudness_lufs, " LUFS"],
+      ].filter(([, n]) => Number.isFinite(n)).map(([label, n, unit]) => label + " " + n.toFixed(1) + unit);
+      result.textContent = [report.summary, ...(report.warnings || []), readings.join(" · ")]
+        .filter(Boolean).join("\n");
+    } catch (e) {
+      if (!valid()) return;
+      result.textContent = e.message;
+      result.classList.toggle("post-error", true);
+    } finally {
+      if (valid()) {
+        c.checking = null;
+        field("audio-check").disabled = false;
+        updateVolumes();
+      }
     }
   }
 
@@ -361,7 +427,7 @@
     const controller = c.listening = new AbortController();
     const valid = () => c === editor && c.listening === controller;
     const settings = Object.fromEntries(Object.entries(values()).filter(([key]) =>
-      key.endsWith("_volume") || key.endsWith("_id")));
+      key === "original_mode" || key.endsWith("_volume") || key.endsWith("_id")));
     field("listen").textContent = "正在混音…";
     updateDraftState(c);
     try {
@@ -452,7 +518,7 @@
       <form id="post-form"><fieldset id="post-controls">
         <section>
           <div class="post-preview"><div id="post-frame"><video id="post-video" playsinline controls></video><div id="post-caption"></div></div></div>
-          <p class="muted">视频播放原声，可预览画幅和字幕。到「混音」试听配乐和配音。</p>
+          <p class="muted">视频始终播放原声。用「试听混音」核对处理后的声音、配乐和配音。</p>
           <details id="post-timing" class="post-tools">
             <summary>原声波形与字幕校时</summary>
             <div class="post-row post-clock">
@@ -495,7 +561,7 @@
             <label title="快速运动可能出现重影"><input id="post-interpolate" type="checkbox">混合补帧至 48 fps</label></div>
           <details id="post-presets" class="post-tools">
             <summary>常用成片预设</summary>
-            <p class="muted">复用画幅、适配、锐化、补帧和音量。保留当前字幕、烧录开关、配音和配乐素材。</p>
+            <p class="muted">复用画幅、适配、锐化、补帧、原声处理和音量。保留当前字幕、烧录开关、配音和配乐素材。</p>
             <select id="post-preset" aria-label="选择成片预设"></select>
             <p id="post-preset-preview"></p>
             <div class="post-row">
@@ -522,9 +588,23 @@
           <label><input id="post-burn" type="checkbox">烧录字幕到画面</label>
           <p class="muted" id="post-setup">本地语音识别需安装 whisper-cli，设置 H3_WHISPER_MODEL 指向本地模型并重启服务。</p>
           <p class="post-error" id="post-font">未检测到中文字体，烧录前请安装 Noto Sans CJK SC，也可单独下载 SRT。</p>
-          <div class="post-audio"><strong>混音</strong><span class="muted">从素材库选择音频</span></div>
+          <div class="post-audio"><strong>混音</strong>
+            <button type="button" class="btn btn-sm btn-secondary" id="post-audio-check">检查原声</button>
+          </div>
+          <div class="post-row">
+            <label for="post-original-mode">原声处理</label>
+            <select id="post-original-mode" aria-describedby="post-audio-hint">
+              <option value="original">保留原声</option>
+              <option value="clean">减轻低频噪声</option>
+              <option value="speech">突出对白</option>
+              <option value="mute">原声静音</option>
+            </select>
+          </div>
+          <p class="muted" id="post-audio-hint"></p>
+          <p id="post-audio-report" role="status"></p>
+          <button type="button" class="btn-link" id="post-audio-apply" hidden>采用建议 · 减轻低频噪声</button>
           ${track("original", "原声", 100)}${track("music", "配乐", 20)}${track("voice", "配音", 100)}
-          <p class="muted">原声包含片中人声与音乐。新配乐自动循环，配音从开头播放一次。</p>
+          <p class="muted">从素材库选择音频。新配乐自动循环，配音从开头播放一次。</p>
           <div class="post-row post-listen">
             <label>从 <input id="post-start" type="number" min="0" step="any" value="0" inputmode="decimal"> 秒</label>
             <button id="post-position" type="button" class="btn-link">用视频位置</button>
@@ -567,6 +647,7 @@
       timing.reset();
       presets.reset();
       resetMix(current);
+      if (current) resetAudioCheck(current);
       editor = null;
       if (current && !current.discarding && !current.error) flush(current);
       field("video").pause();
@@ -611,7 +692,14 @@
     };
     for (const key of ["canvas", "fit"]) field(key).onchange = () => { preview(); changed(); };
     const mixChanged = () => { resetMix(); updateVolumes(); changed(); };
-    for (const key of ["music", "voice"]) field(key).onchange = mixChanged;
+    for (const key of ["music", "voice", "original-mode"]) field(key).onchange = mixChanged;
+    field("audio-check").onclick = checkAudio;
+    field("audio-apply").onclick = () => {
+      if (editor?.busy || field("audio-apply").hidden) return;
+      field("original-mode").value = "clean";
+      mixChanged();
+      field("listen").focus();
+    };
     for (const key of ["original", "music", "voice"]) field(key + "-volume").oninput = mixChanged;
     for (const key of ["burn", "sharpen", "interpolate"]) field(key).onchange = changed;
     field("render").onclick = render;

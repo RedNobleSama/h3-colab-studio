@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import action_logic, cast, config, media, performance, storyboard, workflows
+from . import action_logic, cast, config, media, performance, sound_prompt, soundtrack, storyboard, workflows
 from .config import FPS
 from .rewriter import LABEL, alignment_line, continuation_prompt, with_character_reference
 
@@ -54,6 +54,7 @@ def create_job(
     *, single_prompt: str | None = None,
 ) -> dict[str, Any]:
     continuity = storyboard.continuity_options(req)
+    sound_mode = sound_prompt.validate(req.get("sound_mode", "original"))
     # Opted-in one-shot films share the version journal but retain their native workflow.
     single = single_prompt is not None
     if not single and "shot_cast" not in req and len(chosen["image"]) > 8:
@@ -108,6 +109,7 @@ def create_job(
         "width": size[0], "height": size[1], "seconds": seconds, "seed": seed,
         "fast": bool(req.get("fast", True)), "intensity": str(req.get("intensity", "off")),
         "tray": req.get("tray", []), "references": refs, "settings": settings,
+        "sound_mode": sound_mode,
         "segmented": True, "segment_index": 0, "review": req.get("review", False), "review_revision": 0,
         **continuity,
         **logic,
@@ -119,7 +121,8 @@ def create_job(
         ],
     }
     if single:
-        job.update(single_take=True, engine=req.get("engine", "enhanced"), final_prompt=prompts[0])
+        job.update(single_take=True, engine=req.get("engine", "enhanced"),
+                   final_prompt=sound_prompt.apply(prompts[0], sound_mode))
     if any(shot is not None for shot in shots):
         job.update(shot_cast=shots, cast_slots=owners)
     if task in storyboard.FRAME_TASKS:
@@ -158,7 +161,7 @@ def fork_plan(job: dict) -> dict:
             "width", "height", "seconds", "seed", "fast", "intensity", "tray", "references", "settings",
             "segmented", "single_take", "extend", "project_id", "project_name", "character_id", "character_name",
             "co_star_ids", "cast_roles", "cast_guidance", "shot_cast", "cast_slots",
-            "first_id", "last_id", "long_take", "continuity_notes",
+            "first_id", "last_id", "long_take", "continuity_notes", "sound_mode",
             "shot_states", "intentional_repeats", "action_logic", "action_notes")
     return dict({k: job[k] for k in keys if k in job}, id=f"series_{uuid.uuid4().hex}",
                 created=time.time(), parent_id=job["id"], review_revision=0)
@@ -166,7 +169,7 @@ def fork_plan(job: dict) -> dict:
 
 def _take(part: dict[str, Any]) -> dict[str, Any]:
     keys = ("prompt", "seed", "file", "prompt_id", "take_id", "continuity", "original_prompt", "director_applied",
-            "action_note", "action_cue", "action_report", "action_base", "action_fix", "output_frames")
+            "action_note", "action_cue", "action_report", "action_base", "action_fix", "output_frames", "audio_report")
     return {k: part[k] for k in keys if k in part}
 
 
@@ -378,7 +381,7 @@ def action_cue(job: dict, index: int) -> str:
 
 def _render_prompt(job: dict, index: int) -> str:
     """Resolve the selected cast and shot constraints without changing editable drafts."""
-    prompt = job["segments"][index]["prompt"]
+    prompt = sound_prompt.apply(job["segments"][index]["prompt"], job.get("sound_mode", "original"))
     shot = performance.at(job, index)
     if job.get("cast_guidance"):
         prompt = with_character_reference(prompt, {"image": job["cast_guidance"]}, active=performance.visible(shot))
@@ -487,7 +490,11 @@ def build_workflow(job: dict[str, Any], assets: dict[str, dict[str, Any]], clien
         with tempfile.TemporaryDirectory(dir=config.TMP_DIR, prefix="h3-context-") as folder:
             tail = Path(folder) / "tail.mp4"
             last = Path(folder) / "last.png"
-            media.make_segment_tail(path, tail, count, *size, float(cfg["extend"]["tail_seconds"]))
+            # Downloaded shots already carry the chosen treatment. Apply it only to an
+            # external source tail, never twice to the previous generated shot.
+            mode = job.get("sound_mode", "original")
+            opts = {"audio_filter": soundtrack.filter_chain(mode)} if not index and mode != "original" else {}
+            media.make_segment_tail(path, tail, count, *size, float(cfg["extend"]["tail_seconds"]), **opts)
             media.extract_last_frame(tail, last)
             prefix = f"h3s_{job['id']}_{index}"
             tail_remote = client.upload_file(url, tail, remote_name=f"{prefix}.mp4", force=True)
@@ -515,8 +522,10 @@ def _single_workflow(job: dict, assets: dict, client: Any, chosen: dict, prompt:
             last = Path(folder) / "last.png"
             tail = Path(folder) / "tail.mp4"
             media.extract_last_frame(source, last)
+            mode = job.get("sound_mode", "original")
+            opts = {"audio_filter": soundtrack.filter_chain(mode)} if mode != "original" else {}
             media.conform_video(source, tail, *args["size"], bool(assets[job["extend"]["source_id"]].get("has_audio")),
-                                tail=float(settings["extend"]["tail_seconds"]))
+                                tail=float(settings["extend"]["tail_seconds"]), **opts)
             prefix = f"h3s_{job['id']}_src"
             tail_remote = client.upload_file(job["colab_url"], tail, remote_name=prefix + ".mp4", force=True)
             image = client.upload_file(job["colab_url"], last, remote_name=prefix + ".png", force=True)
@@ -543,4 +552,5 @@ def assemble(job: dict[str, Any], assets: dict[str, dict[str, Any]]) -> Path:
     if job.get("extend"):
         paths.insert(0, _source_path(job, assets))
         frames.insert(0, job["extend"]["frames"])
-    return media.join_segments(paths, frames, output, job["width"], job["height"])
+    opts = {"mute": True} if job.get("sound_mode") == "mute" else {}
+    return media.join_segments(paths, frames, output, job["width"], job["height"], **opts)

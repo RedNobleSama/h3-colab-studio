@@ -2,7 +2,7 @@
 globalThis.studioProjects = (() => {
   const cacheKey = "h3.workspace.v1";
   const fields = [
-    "engineInput", "fastInput", "intensityInput", "secondsNumberInput", "aspectInput", "resInput", "seedInput",
+    "engineInput", "fastInput", "soundMode", "intensityInput", "secondsNumberInput", "aspectInput", "resInput", "seedInput",
     "imgEngineInput", "imgAspectInput", "imgSizeInput", "imgSeedInput", "sdStepsInput", "sdCfgInput",
     "sdDenoiseInput", "sdNegativeInput", "sdCheckpointInput", "sdLora", "sdLoraWeight", "sdStyleLora",
     "sdStyleLoraWeight", "videoTakes", "continuityNotes",
@@ -82,6 +82,8 @@ globalThis.studioProjects = (() => {
     if (recovery !== "tab") globalThis.studioRecovery?.reset(recovery);
     globalThis.studioFlow?.reset();
     for (const key of fields) $(key).value = values[key];
+    $("soundMode").value = soundMode();
+    updateSoundHint();
     $("actionLogic").checked = data.actionLogic !== false;
     $("actionNotes").value = values.actionNotes || "";
     $("actionOptions").open = data.actionLogic === false || !!values.actionNotes;

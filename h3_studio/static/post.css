@@ -57,6 +57,10 @@
 .post-dialog strong { font-size: 14px; margin-right: auto; }
 #post-srt { font: 13px/1.45 ui-monospace, monospace; min-height: 104px; margin-bottom: 5px; }
 .post-audio { margin: 14px 0 5px; border-top: 1px solid var(--border); padding-top: 12px; }
+#post-original-mode { width: auto; flex: 1; margin: 0; }
+#post-audio-report { white-space: pre-line; font-variant-numeric: tabular-nums; }
+#post-audio-report:empty, #post-audio-apply[hidden] { display: none; }
+#post-audio-apply { padding: 4px 0 8px; font-size: 13px; }
 .post-track { display: grid; grid-template-columns: 42% 1fr 38px; align-items: center; gap: 10px; min-height: 32px; }
 .post-track input { width: 100%; min-width: 0; }
 .post-track output { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }

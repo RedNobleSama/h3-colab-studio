@@ -209,6 +209,8 @@ globalThis.studioFlow = (() => {
         payload.segmented && !payload.segment_prompts ? "每段共用的动作提示" : "本机动作提示"));
       return row;
     });
+    if (payload.sound_mode) rows.unshift(el("div", "声音 · " + SOUND_LABELS[payload.sound_mode] +
+      "　" + SOUND_HINTS[payload.sound_mode]));
     if (payload.action_notes) rows.unshift(el("div", "全片动作要求 · " + payload.action_notes));
     if (payload.action_logic === false) rows.unshift(el("div", "动作与物体 · 已关闭"));
     if (payload.continuity_notes) rows.push(el("div", "连续性要求 · " + payload.continuity_notes));

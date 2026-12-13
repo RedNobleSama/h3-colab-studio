@@ -12,7 +12,7 @@ from typing import Any
 
 from PIL import Image
 
-from . import action_logic, config, media, rewriter, storyboard
+from . import action_logic, config, media, rewriter, sound_prompt, storyboard
 
 _SYSTEM = """You edit the NEXT clip of a continuous MiniMax H3 film. Return only the revised
 next_draft, in its original language and format, with all section headers in the original order.
@@ -214,6 +214,7 @@ def suggest_next(job: dict[str, Any], cfg: dict[str, Any], *,
             system += action_logic.instructions(job)
             system += ("Prefer the observed object locations and ownership at the cut over preceding_action. "
                        "Bridge to the planned next action without resetting or duplicating objects.")
+        system += sound_prompt.instruction(job.get("sound_mode", "original"), structured=False)
         check_action = automatic and job.get("action_logic")
         system += _CONFLICT if check_action else "\nDo not return JSON."
         raw = call(conf, rw, system, parts, **({"automatic": True} if automatic else {}))
@@ -227,4 +228,4 @@ def suggest_next(job: dict[str, Any], cfg: dict[str, Any], *,
     if check_action:
         _check_conflict(raw)
     prompt = validate_directed(raw, draft) if automatic else _validate(raw, draft)
-    return {"prompt": prompt, "provider": provider}
+    return {"prompt": sound_prompt.apply(prompt, job.get("sound_mode", "original")), "provider": provider}

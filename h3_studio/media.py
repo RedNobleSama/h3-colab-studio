@@ -285,6 +285,7 @@ def conform_video(
     height: int,
     has_audio: bool,
     tail: float | None = None,
+    *, audio_filter: str = "anull",
 ) -> Path:
     """Re-encode (or extract tail of) video to 24fps, exact widthxheight, stereo 48kHz audio."""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -300,7 +301,7 @@ def conform_video(
         cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]
     else:
         # Keep the entire picture when the source audio ends before the video.
-        cmd += ["-af", "aresample=48000:first_pts=0,apad"]
+        cmd += ["-af", f"aresample=48000:first_pts=0,{audio_filter},apad"]
     cmd += [
         "-vf",
         f"fps={FPS},scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1",
@@ -315,7 +316,7 @@ def conform_video(
     return dest_path
 
 
-def join_clips(first_path: Path, second_path: Path, dest_path: Path) -> Path:
+def join_clips(first_path: Path, second_path: Path, dest_path: Path, *, mute: bool = False) -> Path:
     """Concatenate source clip and generated extension clip into a single MP4."""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
@@ -323,10 +324,11 @@ def join_clips(first_path: Path, second_path: Path, dest_path: Path) -> Path:
         "-i", str(first_path),
         "-i", str(second_path),
         "-filter_complex",
-        "[0:a]aresample=48000,aformat=channel_layouts=stereo[a0];"
-        "[1:a]aresample=48000,aformat=channel_layouts=stereo[a1];"
-        "[0:v][a0][1:v][a1]concat=n=2:v=1:a=1[v][a]",
-        "-map", "[v]", "-map", "[a]",
+        ("[0:v][1:v]concat=n=2:v=1:a=0[v]" if mute else
+         "[0:a]aresample=48000,aformat=channel_layouts=stereo[a0];"
+         "[1:a]aresample=48000,aformat=channel_layouts=stereo[a1];"
+         "[0:v][a0][1:v][a1]concat=n=2:v=1:a=1[v][a]"),
+        "-map", "[v]", *(["-an"] if mute else ["-map", "[a]"]),
         "-c:v", "libx264", "-crf", "17", "-preset", "veryfast", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
         str(dest_path),
@@ -335,19 +337,22 @@ def join_clips(first_path: Path, second_path: Path, dest_path: Path) -> Path:
     return dest_path
 
 
-def join_segments(paths: list[Path], frames: list[int], dest_path: Path, width: int, height: int) -> Path:
+def join_segments(paths: list[Path], frames: list[int], dest_path: Path, width: int, height: int,
+                  *, mute: bool = False) -> Path:
     """Conform, trim or pad each segment and encode the entire timeline once."""
-    return _encode_segments(paths, frames, dest_path, width, height)
+    return _encode_segments(paths, frames, dest_path, width, height, mute=mute)
 
 
 def make_segment_tail(
-    src_path: Path, dest_path: Path, frames: int, width: int, height: int, tail_seconds: float
+    src_path: Path, dest_path: Path, frames: int, width: int, height: int, tail_seconds: float,
+    *, audio_filter: str = "anull",
 ) -> Path:
     """Extract the motion context ending at the same frame used in the final cut."""
     if not math.isfinite(tail_seconds) or tail_seconds <= 0:
         raise ValueError("运动上下文时长必须大于 0。")
     return _encode_segments(
-        [src_path], [frames], dest_path, width, height, tail_frames=max(1, round(tail_seconds * FPS))
+        [src_path], [frames], dest_path, width, height, tail_frames=max(1, round(tail_seconds * FPS)),
+        audio_filter=audio_filter
     )
 
 
@@ -380,7 +385,8 @@ def extract_segment_start(src_path: Path, dest_path: Path, width: int, height: i
 
 
 def _encode_segments(
-    paths: list[Path], frames: list[int], dest_path: Path, width: int, height: int, *, tail_frames: int | None = None
+    paths: list[Path], frames: list[int], dest_path: Path, width: int, height: int, *, tail_frames: int | None = None,
+    mute: bool = False, audio_filter: str = "anull",
 ) -> Path:
     if not paths or len(paths) != len(frames):
         raise ValueError("请为每段视频指定对应的目标帧数。")
@@ -408,6 +414,8 @@ def _encode_segments(
         start = max(0, count - tail_frames) if tail_frames else 0
         total_frames += count - start
         filters.append(f"[{i}:v:0]{segment_video_filter(start, count, width, height)}[v{i}]")
+        if mute:
+            continue
         start_sample = start * 48000 // FPS
         samples = count * 48000 // FPS
         if info["has_audio"]:
@@ -416,18 +424,17 @@ def _encode_segments(
             audio = "anullsrc=r=48000:cl=stereo"
         filters.append(
             f"{audio},aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            f"atrim=start_sample={start_sample}:end_sample={samples},asetpts=N/SR/TB[a{i}]"
+            f"atrim=start_sample={start_sample}:end_sample={samples},asetpts=N/SR/TB,{audio_filter}[a{i}]"
         )
 
     # Reset timestamps after concat to avoid rounding drift at segment boundaries.
     videos = "".join(f"[v{i}]" for i in range(len(paths)))
     audios = "".join(f"[a{i}]" for i in range(len(paths)))
-    filters += [
-        f"{videos}concat=n={len(paths)}:v=1:a=0,settb=1/{FPS},setpts=N[v]",
-        f"{audios}concat=n={len(paths)}:v=0:a=1,asettb=1/48000,asetpts=N[a]",
-    ]
+    filters.append(f"{videos}concat=n={len(paths)}:v=1:a=0,settb=1/{FPS},setpts=N[v]")
+    if not mute:
+        filters.append(f"{audios}concat=n={len(paths)}:v=0:a=1,asettb=1/48000,asetpts=N[a]")
     cmd += [
-        "-filter_complex", ";".join(filters), "-map", "[v]", "-map", "[a]",
+        "-filter_complex", ";".join(filters), "-map", "[v]", *(["-an"] if mute else ["-map", "[a]"]),
         "-r", str(FPS), "-c:v", "libx264", "-crf", "12" if tail_frames else "17",
         "-preset", "veryfast", "-threads:v", "4",
         "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",

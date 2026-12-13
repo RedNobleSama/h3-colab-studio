@@ -16,7 +16,7 @@ from typing import Any
 
 from PIL import Image, ImageOps
 
-from . import USER_AGENT, action_logic as actions
+from . import USER_AGENT, action_logic as actions, sound_prompt
 from .config import (DEFAULT_STATS, GUIDES_CACHE_DIR, GUIDES_DIR, STATS_PATH, load_json,
                      openai_binding, save_json, storage_transaction)
 from .media import extract_sparse_frames, pad_square
@@ -545,6 +545,7 @@ def rewrite_video_prompt(
     action_logic: bool = True,
     action_notes: str = "",
     on_camera: list | None = None,
+    sound_mode: str = "original",
 ) -> dict[str, Any]:
     logic = actions.options({"action_logic": action_logic, "action_notes": action_notes})
     rw = cfg["rewriter"]
@@ -602,7 +603,7 @@ def rewrite_video_prompt(
         system = SYSTEM_REF + get_guide_text("ref")
     else:
         system = SYSTEM_BASE.format(task=task) + get_guide_text("base")
-    system += actions.instructions(logic)
+    system += actions.instructions(logic) + sound_prompt.instruction(sound_mode)
     if on_camera is not None:
         system += ("\nUse only the specified performers, in order. An empty cast means an empty cutaway. "
                    "Keep original reference numbers even if there are gaps. Keep spoken words and speakers "
@@ -617,6 +618,7 @@ def rewrite_video_prompt(
     out = re.sub(r"^```\w*\n|\n```$", "", out.strip())
     if task != "Ref2VA":
         out = normalize_base(out, task, duration)
+    out = sound_prompt.apply(out, sound_mode)
 
     used = round(time.time() - t0, 1)
     with storage_transaction():

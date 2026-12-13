@@ -15,7 +15,7 @@ from typing import Any
 from PIL import Image
 
 from . import (__version__, action_logic, batch, cast_review, direction, drafts, enhance, jobs, lora_jobs, portable_videos, postprocess, project_package, projects,
-               performance, reference_check, rewriter, sd, storyboard)
+               performance, reference_check, rewriter, sd, sound_prompt, storyboard)
 from .comfy_client import COMFY, MONITOR
 from .config import FPS, OUTPUTS_DIR, PROJECT_ROOT, load_config, save_config
 from .jobs import add_asset_file, refresh_jobs, run_rewrite, submit_image_job, submit_video_job
@@ -252,6 +252,8 @@ def _character_id(args: argparse.Namespace) -> str | None:
 
 
 def _add_continuity_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--sound-mode", choices=sound_prompt.MODES,
+                        help="视频声音，默认 clean 轻环境声，speech 对白优先，mute 静音，original 保留模型原声")
     parser.add_argument("--no-action-logic", dest="action_logic", action="store_false", help="关闭视频动作与物体提示")
     parser.add_argument("--action-notes", default="", help="全片的动作要求，如接收位置、物体归属，最多 300 字")
     parser.add_argument("--long-take", action="store_true", help="分段采用连续长镜头提示，保持动作和运镜方向")
@@ -270,6 +272,9 @@ def _build_request(args: argparse.Namespace) -> dict[str, Any]:
     prompt_path = getattr(args, "segment_prompts", None)
     if args.mode != "image":
         req.update(action_logic.options(vars(args)))
+        req["sound_mode"] = args.sound_mode or "clean"
+    elif args.sound_mode:
+        raise ValueError("--sound-mode 仅用于视频。")
     elif args.action_notes or not args.action_logic:
         raise ValueError("动作逻辑仅用于视频。")
     req.update(storyboard.continuity_options(vars(args)))

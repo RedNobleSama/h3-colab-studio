@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import config, edit_render, jobs, media, post_drafts
+from . import config, edit_render, jobs, media, post_drafts, soundtrack
 
 CANVASES = {
     "original": None, "portrait": (720, 1280), "landscape": (1280, 720),
@@ -233,6 +233,9 @@ def prepare(job_id: str, req: dict) -> dict:
 def _settings(req: dict, *, draft: bool = False) -> dict:
     result = dict(canvas="original", fit="contain", burn=False, sharpen=False, interpolate=False,
                   original_volume=100, music_volume=20, voice_volume=100, music_id="", voice_id="", srt="")
+    # The original draft schema is also used in exported project packages.
+    if isinstance(req, dict) and "original_mode" in req:
+        result["original_mode"] = "original"
     if not isinstance(req, dict) or set(req) - set(result) or (draft and set(req) != set(result)):
         raise ValueError("后期参数无效，请刷新后重试。")
     for key, value in req.items():
@@ -243,6 +246,8 @@ def _settings(req: dict, *, draft: bool = False) -> dict:
         result[key] = value
     if result["canvas"] not in CANVASES or result["fit"] not in ("cover", "contain"):
         raise ValueError("不支持此画幅或适配方式。")
+    if result.get("original_mode", "original") not in soundtrack.MODES:
+        raise ValueError("请选择有效的原声处理方式。")
     # Preserve raw text (including unfinished timecodes and trailing blank lines) in a draft.
     text = _text(result["srt"])
     if not draft:
@@ -316,6 +321,9 @@ def _mix_sources(source: dict, video: Path, opts: dict) -> tuple[dict[str, Path]
 
     paths = {}
     signature = [source["id"], source.get("project_id"), identity(video), opts["original_volume"]]
+    # Keep existing preview and queued export stamps valid for unprocessed sources.
+    if opts.get("original_mode", "original") != "original":
+        signature.append(("original_mode", opts["original_mode"]))
     for key in ("music", "voice"):
         asset_id = opts[f"{key}_id"]
         if not asset_id:
@@ -333,10 +341,21 @@ def _check_sources(job_id: str, opts: dict, stamp: str) -> None:
         raise ValueError("原片或音频已变化，请重新打开后期，核对素材再导出。")
 
 
+def analyze_audio(job_id: str) -> dict:
+    """Measure the managed source, independently of any edits or added sound."""
+    source, path = _source(job_id)
+    opts = _settings({})
+    stamp = _mix_sources(source, path, opts)[1]
+    report = soundtrack.analyze(path)
+    _check_sources(job_id, opts, stamp)
+    return dict(report, source_stamp=stamp)
+
+
 def _mix(opts: dict, info: dict, paths: dict[str, Path], *,
          preview: tuple[int, int] | None = None) -> tuple[list[str], list[str]]:
     inputs, tracks = [], []
-    if info["has_audio"] and opts["original_volume"]:
+    mode = opts.get("original_mode", "original")
+    if info["has_audio"] and opts["original_volume"] and mode != "mute":
         tracks.append((0, opts["original_volume"]))
     idx = 0
     for key, path in paths.items():
@@ -349,10 +368,11 @@ def _mix(opts: dict, info: dict, paths: dict[str, Path], *,
         tracks.append((idx, opts[f"{key}_volume"]))
     if not tracks:
         return inputs, ["-an"]
-    filters = [
-        f"[{i}:a:0]asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo,"
-        f"volume={volume / 100},apad,atrim=duration={info['duration']:.6f}[a{i}]" for i, volume in tracks
-    ]
+    filters = []
+    for i, volume in tracks:
+        treatment = soundtrack.filter_chain(mode) + "," if i == 0 and mode != "original" else ""
+        filters.append(f"[{i}:a:0]asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo,"
+                       f"{treatment}volume={volume / 100},apad,atrim=duration={info['duration']:.6f}[a{i}]")
     labels = "".join(f"[a{i}]" for i, _ in tracks)
     mix = f"{labels}amix=inputs={len(tracks)}:normalize=0,alimiter=limit=0.96:level=0:latency=1"
     if preview:
@@ -422,7 +442,7 @@ def preview_mix(job_id: str, req: dict) -> tuple[bytes, str]:
     paths, stamp = _mix_sources(source, path, opts)
     inputs, audio = _mix(opts, info, paths, preview=(first, stop))
     if audio == ["-an"]:
-        raise ValueError("当前没有可试听的声音，请调高音量或选择配乐、配音。")
+        raise ValueError("当前没有可试听的声音。可取消原声静音、调高音量或选择配乐、配音。")
     with tempfile.TemporaryDirectory(dir=config.TMP_DIR) as directory:
         folder = Path(directory)
         _run([media.ffmpeg_exe(), "-v", "error", "-nostdin", "-n", "-protocol_whitelist", "file",
@@ -443,7 +463,7 @@ def queued_recipe(job_id: str, req: dict) -> dict:
     opts = _options(req["settings"], info)
     _, stamp = _mix_sources(source, path, opts)
     if "preview_stamp" in req and req["preview_stamp"] != stamp:
-        raise ValueError("原片、音频或音量已变化，请重新试听后再导出。")
+        raise ValueError("原片或混音设置已变化，请重新试听后再导出。")
     title = source.get("edit_title") or source.get("restored_title") or source.get("project_name") or job_id[:8]
     return dict(title="后期 · " + title[:80], source_id=job_id, project_id=source.get("project_id"),
                 stamp=stamp, settings=opts)

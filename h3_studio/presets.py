@@ -91,10 +91,10 @@ def _cast(selection: dict, index: dict, *, segmented: bool = False, engine: str 
 def _preview(kind: str, selection: dict, index: dict, **options) -> tuple[dict, dict]:
     if kind == "post":
         keys = ("canvas", "fit", "sharpen", "interpolate", "original_volume", "music_volume", "voice_volume")
-        if not isinstance(selection, dict) or set(selection) != set(keys):
-            raise ValueError("成片预设仅保存画幅、适配方式、锐化、补帧和三路音量。")
+        if not isinstance(selection, dict) or set(selection) - {"original_mode"} != set(keys):
+            raise ValueError("成片预设仅保存画幅、适配方式、锐化、补帧、原声处理和三路音量。")
         settings = postprocess._settings(selection)
-        clean = {key: settings[key] for key in keys}
+        clean = {key: settings[key] for key in selection}
         stamp = hashlib.sha256(json.dumps(clean, sort_keys=True).encode()).hexdigest()
         return clean, dict(settings=clean, stamp=stamp)
     return _cast(selection, index, **options)

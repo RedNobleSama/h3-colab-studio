@@ -22,9 +22,10 @@ function studio({drafts = new Map(), storage = new Map()} = {}) {
       assert.ok(this.innerHTML.includes('id="post-' + id + '"'), id);
       return controls[id] ??= {
         classList: { toggle() {} }, value: "", style: {}, checked: false, currentTime: 0,
-        load() {}, paused: true, pause() {}, removeAttribute() {}, add() {},
+        load() {}, paused: true, pause() {}, removeAttribute() {}, add() {}, focus() {},
         reset() {
           $("canvas").value = "original";
+          $("original-mode").value = "original";
           $("fit").value = "contain";
           for (const key of ["sharpen", "burn", "interpolate"]) $(key).checked = false;
           for (const key of ["original", "voice", "music"]) $(key + "-volume").value = key === "music" ? "20" : "100";
@@ -44,6 +45,7 @@ function studio({drafts = new Map(), storage = new Map()} = {}) {
     async api(url, { body, keepalive }) {
       const data = JSON.parse(body);
       calls.push([url, data]);
+      if (url === "/api/post/audio-check") return reply.check(data);
       const [, , , id, , action] = url.split("/");
       if (reply[action]) return reply[action](data, id, keepalive);
       const last = drafts.get(id) || {revision: 0, draft: null};
@@ -390,4 +392,95 @@ test("混音调整废弃旧试听，关闭释放音频，提交只带当前设�
   assert.equal(submitted[0][1].preview_stamp, "confirmed");
   assert.equal(submitted[0][1].settings.original_volume, 25);
   assert.equal(calls.some(item => item[0].endsWith("/export")), false);
+});
+
+const checkReport = {source_stamp:"source-stamp", has_audio:true, recommended:"clean",
+  warnings:["低频能量集中"], summary:"建议试听", low_percent:97.8, sub_percent:52.5,
+  peak_dbfs:-0.5, loudness_lufs:-16.1};
+
+test("原声检查按需运行，采用建议才改草稿，试听和导出沿用同一处理", async () => {
+  const media = {...info, source_stamp:"source-stamp"};
+  const {$, ctx, calls, reply, drafts, tick} = await edit({}, media);
+  assert.equal(calls.length, 1);
+  reply.check = async () => ({report:checkReport});
+  await $("audio-check").onclick();
+  assert.deepEqual(calls[1], ["/api/post/audio-check", {job_id:"source"}]);
+  for (const visible of ["低频能量集中", "97.8%", "52.5%", "-0.5 dBTP", "-16.1 LUFS"]) {
+    assert.ok($("audio-report").textContent.includes(visible));
+  }
+  assert.equal($("audio-apply").hidden, false);
+  assert.equal($("original-mode").value, "original");
+  assert.equal(drafts.size, 0);
+  $("audio-apply").onclick();
+  assert.equal($("original-mode").value, "clean");
+  assert.equal($("audio-apply").hidden, true);
+  await tick();
+  assert.equal(drafts.get("source").draft.original_mode, "clean");
+  const restored = await edit({drafts}, media);
+  assert.equal(restored.$("original-mode").value, "clean");
+  assert.equal(restored.$("audio-report").textContent, "");
+  ctx.AbortController = AbortController;
+  ctx.URL = {createObjectURL:() => "blob:mix", revokeObjectURL() {}};
+  ctx.fetch = async (path, {body}) => {
+    assert.equal(JSON.parse(body).settings.original_mode, "clean");
+    return {ok:true, headers:{get:() => "stamp"}, blob:async () => new Blob(["pcm"], {type:"audio/wav"})};
+  };
+  $("mix").play = async () => {};
+  $("span").value = "5";
+  $("start").valueAsNumber = 0;
+  await $("listen").onclick();
+  assert.equal($("mix").hidden, false);
+  replace($, "original-mode", "speech");
+  assert.equal($("mix").hidden, true);
+  await $("render").onclick();
+  assert.equal(calls.find(row => row[0].endsWith("/export"))[1].original_mode, "speech");
+});
+
+test("检查不会自行恢复已静音的原声，外加配音可独立试听", async () => {
+  const {$, reply, calls, tick, drafts} = await edit({}, {...info, source_stamp:"source-stamp",
+    audio:[{id:"voice", name:"旁白"}]});
+  reply.check = async () => ({report:checkReport});
+  replace($, "original-mode", "mute");
+  await $("audio-check").onclick();
+  assert.equal($("audio-apply").hidden, true);
+  assert.equal($("original-volume").disabled, true);
+  assert.equal($("listen").disabled, true);
+  assert.equal($("render").disabled, false);
+  replace($, "voice", "voice");
+  assert.equal($("listen").disabled, false);
+  await tick();
+  assert.equal(drafts.get("source").draft.original_mode, "mute");
+  assert.equal(drafts.get("source").draft.voice_id, "voice");
+  replace($, "original-mode", "original");
+  assert.equal($("original-volume").disabled, false);
+  replace($, "original-volume", "0", "oninput");
+  assert.equal($("audio-apply").hidden, true);
+  await $("render").onclick();
+  assert.equal(calls.find(row => row[0].endsWith("/export"))[1].original_volume, 0);
+});
+
+test("不应用过期报告，切换视频忽略延迟结果，无声视频仍可添加音轨", async () => {
+  const {$, setPrepare, dialog, actions, add, reply, calls} = await edit({}, {...info, source_stamp:"other"});
+  reply.check = async () => ({report:checkReport});
+  await $("audio-check").onclick();
+  assert.match($("audio-report").textContent, /原片已变化/);
+  assert.equal($("audio-apply").hidden, true);
+  let finish;
+  reply.check = () => new Promise(done => {finish = done;});
+  const old = $("audio-check").onclick();
+  assert.equal($("audio-check").disabled, true);
+  dialog.close();
+  setPrepare({...info, has_audio:false, audio:[{id:"music",name:"配乐"}], source_stamp:"source-stamp"});
+  add({...source, id:"silent"});
+  await actions[1].onclick();
+  finish({report:checkReport});
+  await old;
+  assert.equal($("audio-report").textContent, "");
+  assert.equal($("audio-apply").hidden, true);
+  assert.equal($("audio-check").disabled, true);
+  assert.equal($("original-mode").disabled, true);
+  assert.equal($("listen").disabled, true);
+  replace($, "music", "music");
+  assert.equal($("listen").disabled, false);
+  assert.equal(calls.filter(([url]) => url === "/api/post/audio-check").length, 2);
 });

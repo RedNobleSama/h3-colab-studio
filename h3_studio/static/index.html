@@ -402,6 +402,16 @@
               </select>
             </label>
           </div>
+          <div class="sound-choice">
+            <label for="soundMode">视频声音</label>
+            <select id="soundMode" aria-describedby="soundHint">
+              <option value="clean" selected>轻环境声</option>
+              <option value="speech">对白优先</option>
+              <option value="mute">完全静音</option>
+              <option value="original">保留原声</option>
+            </select>
+            <span class="muted" id="soundHint" role="status"></span>
+          </div>
           <div class="segment-option hidden" id="segmentOption">
             <label class="segment-toggle">
               <input type="checkbox" id="segmentedInput" aria-describedby="segmentHint" />
@@ -530,7 +540,7 @@
             <button class="btn-link" id="btnClearStoryboard">清除分镜</button>
           </div>
           <div id="storyboardRefs" class="muted">分镜内请用 &lt;Picture 1&gt;、&lt;Video 1&gt;、&lt;Audio 1&gt; 引用素材。人物图从 &lt;Picture 1&gt; 起按选角顺序排列，其余素材按描述中 @ 首次出现的顺序编号，无 @ 时按素材槽顺序编号。</div>
-          <div class="param-warn hidden" id="storyboardWarning" role="status">描述、素材、时长、动作或连续镜头设置已变化，请先核对分镜。时长改变后需要重新分镜。
+          <div class="param-warn hidden" id="storyboardWarning" role="status">描述、素材、时长、声音、动作或连续镜头设置已变化，请先核对分镜。时长改变后需要重新分镜。
             <button id="keepStoryboard" class="btn-link">保留分镜并应用当前设置</button>
           </div>
           <div class="muted" id="shotSummary" role="status"></div>

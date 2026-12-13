@@ -92,6 +92,88 @@ class BrowserWorkflow(unittest.TestCase):
             return json.dumps(report)
         return answer
 
+    def sound_example(self):
+        path = config.DATA_DIR / "rumble.mp4"
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=s=160x96:d=4:r=24",
+                        "-f", "lavfi", "-i", "sine=f=80:r=32000:d=4", "-c:v", "libx264", "-threads", "1",
+                        "-c:a", "aac", str(path)], check=True, timeout=15)
+        self.worker.video = path.read_bytes()
+        return path
+
+    def test_reference_audio_opt_out_survives_reload_and_mute_removes_sound(self):
+        jobs.add_asset_file(self.sound_example())
+        page = self.open(360)
+        get = page.locator
+        get('[data-mode="ref"]').click()
+        get('button[data-pane="library"]').click()
+        get(".asset-card").filter(has_text="rumble").locator(".asset-thumb").click()
+        get("#trayItems .ref-audio").uncheck()
+        get("#soundMode").select_option("mute")
+        get("#secondsNumberInput").fill("4")
+        get("#promptInput").fill("参考视频中的构图。")
+        expect(get("#creativeStatus")).to_contain_text("已存到本机")
+        page.reload()
+        expect(get("#soundMode")).to_have_value("mute")
+        expect(get("#trayItems .ref-audio")).to_be_visible()
+        expect(get("#trayItems .ref-audio")).not_to_be_checked()
+        expect(get("#trayItems .ref-extend")).not_to_be_checked()
+        get("#btnGenerate").click()
+        with page.expect_request("**/generate/video") as sent:
+            get("#planSubmit").click()
+        self.assertIs(sent.value.post_data_json["tray"][0]["use_audio"], False)
+        card = get(".job-card").first
+        expect(card.get_by_text("后期成片", exact=True)).to_be_visible()
+        done = config.load_json(config.JOBS_PATH, [])[0]
+        self.assertFalse(media.probe_media(config.OUTPUTS_DIR / done["local_file"], "video")["has_audio"])
+        self.assertNotIn("ref_video_audios.ref_video_audio_0", json.dumps(self.worker.prompts))
+        self.assertIn("ref_videos.ref_video_0", json.dumps(self.worker.prompts))
+        self.assertFalse(self.errors + self.outside)
+
+    def test_sound_modes_generation_and_local_mix_on_mobile(self):
+        self.sound_example()
+        page = self.open(360)
+        get = page.locator
+        get('[data-mode="image"]').click()
+        expect(get("#soundMode")).to_be_hidden()
+        get('[data-mode="text"]').click()
+        expect(get("#soundMode")).to_have_value("clean")
+        get("#soundMode").select_option("speech")
+        expect(get("#soundHint")).to_contain_text("无法完全分离")
+        get("#secondsNumberInput").fill("4")
+        get("#promptInput").fill("两人面对面说话。")
+        expect(get("#creativeStatus")).to_contain_text("已存到本机")
+        page.reload()
+        expect(get("#soundMode")).to_have_value("speech")
+        get("#soundMode").select_option("original")
+        get("#btnGenerate").click()
+        expect(get("#planShots")).to_contain_text("声音 · 保留原声")
+        get("#planSubmit").click()
+        card = get(".job-card").first
+        card.get_by_text("后期成片", exact=True).click()
+        get("#post-audio-check").click()
+        expect(get("#post-audio-report")).to_contain_text("轰鸣")
+        expect(get("#post-audio-report")).to_contain_text("LUFS")
+        get("#post-audio-apply").click()
+        expect(get("#post-original-mode")).to_have_value("clean")
+        self.assertFalse(get(".post-dialog").evaluate("el => el.scrollWidth > el.clientWidth + 2"))
+        get("#post-listen").click()
+        expect(get("#post-mix")).to_be_visible()
+        with page.expect_request("**/post/queue") as sent:
+            get("#post-render").click()
+        self.assertEqual(sent.value.post_data_json["settings"]["original_mode"], "clean")
+        expect(get("#editQueueList .edit-task").first).to_contain_text("已完成", timeout=30000)
+        self.assertEqual(len(self.worker.prompts), 1)
+        get('button[data-pane="composer"]').click()
+        get("#soundMode").select_option("clean")
+        get("#btnGenerate").click()
+        expect(get("#planShots")).to_contain_text("声音 · 轻环境声")
+        get("#planSubmit").click()
+        expect(card.locator(".sound-check")).to_be_visible()
+        card.locator(".sound-check summary").click()
+        expect(card.locator(".sound-check")).to_contain_text("LUFS")
+        self.assertEqual(len(self.worker.prompts), 2)
+        self.assertFalse(self.errors + self.outside)
+
     def test_action_logic_mobile_offline_preflight_ai_and_trial(self):
         config.save_config({"rewriter": {"gemini": {"api_key": "offline-only"}}})
         page = self.open(360)
@@ -953,6 +1035,7 @@ class BrowserWorkflow(unittest.TestCase):
         self.assertEqual([row["role"] for row in sent], ["support", "lead", "lead"])
         self.assertEqual(sent[1]["voice"], "轻声慢语")
         expect(get(".job-card").first).to_contain_text("2 位主角")
+        expect(get(".job-card").first).to_contain_text("已完成")
         get("#btnClearTray").click()
         get(".job-card").first.get_by_text("沿用人物").click()
         expect(get("#firstCastRole")).to_have_text("配角")

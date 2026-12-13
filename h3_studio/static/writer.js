@@ -75,11 +75,11 @@ globalThis.studioWriter = (() => {
     if (!syncPromptReferences()) throw new Error("请先核对主描述中的素材编号。");
     const invalidNotes = continuityError();
     if (invalidNotes) throw new Error(invalidNotes);
-    const {mode, engine, prompt, seconds, aspect, segmented, long_take, continuity_notes, action_logic, action_notes, tray, first_id, last_id,
+    const {mode, engine, prompt, seconds, aspect, segmented, long_take, continuity_notes, action_logic, action_notes, sound_mode, tray, first_id, last_id,
       character_id, co_star_ids, cast_roles, expected_character_description, expected_cast} = collectRequestPayload();
     const base = {kind, mode, engine, prompt, seconds, aspect};
     if (kind === "negative") return {...base, final_prompt: $("finalPromptInput").value, negative_prompt: $("sdNegativeInput").value};
-    return {...base, segmented, long_take, continuity_notes, action_logic, action_notes, tray, first_id, last_id, character_id, co_star_ids, cast_roles,
+    return {...base, segmented, long_take, continuity_notes, action_logic, action_notes, sound_mode, tray, first_id, last_id, character_id, co_star_ids, cast_roles,
       expected_character_description, expected_cast};
   }
 

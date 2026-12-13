@@ -48,6 +48,26 @@ class TestPortableDraft(unittest.TestCase):
                           film={"kind": "video"}, sound={"kind": "audio"}, voice={"kind": "audio"})
         self.mapping = {aid: "new_" + aid for aid in self.index}
 
+    def test_sound_mode_follows_remapped_storyboard_and_action_directions(self):
+        for controls in ([], [["actions", False, ""]]):
+            for mode in ("original", "clean", "speech", "mute"):
+                d = workspace()
+                d["values"]["soundMode"] = mode
+                d["actionLogic"] = not controls
+                entries = json.loads(d["storyboard"]["source"]) + controls
+                if mode != "clean":
+                    entries.append(["sound", mode])
+                d["storyboard"]["source"] = json.dumps(entries, ensure_ascii=False, separators=(",", ":"))
+                clean = portable.sanitize_sources(d, self.index)
+                self.assertEqual(clean["storyboard"], d["storyboard"])
+                moved = portable.remap(clean, self.mapping)
+                self.assertEqual(json.loads(moved["storyboard"]["source"])[5], "new_lead")
+                self.assertEqual(moved["values"]["soundMode"], mode)
+                d["values"]["soundMode"] = "mute" if mode != "mute" else "clean"
+                self.assertEqual(portable.sanitize_sources(d, self.index)["storyboard"]["source"], "stale")
+        with self.assertRaises(ValueError):
+            portable.collect(dict(self.draft, values={"soundMode": "custom"}))
+
     def test_portable_sdxl_stack_is_validated_even_in_video_mode(self):
         params = self.draft["values"]
         params.update(sdStyleLora="sdxl/ink.safetensors", sdStyleLoraWeight="-0.4")

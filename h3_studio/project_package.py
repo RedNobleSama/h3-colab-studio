@@ -283,6 +283,8 @@ def _snapshot(body: dict) -> _Snapshot:
     # Older importers use an exact field allowlist. Do not raise the required Studio
     # version just because the new, optional adapter controls exist in the editor.
     values = clean.get("values", {})
+    if values.get("soundMode") in ("", "clean"):
+        values.pop("soundMode")
     if not values.get("sdStyleLora"):
         values.pop("sdStyleLora", None)
         values.pop("sdStyleLoraWeight", None)

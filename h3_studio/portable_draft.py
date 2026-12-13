@@ -5,7 +5,7 @@ import json
 import math
 import re
 
-from . import action_logic, cast, config, performance, sd, storyboard
+from . import action_logic, cast, config, performance, sd, sound_prompt, storyboard
 from .portable_assets import asset_id
 
 _VIDEO_MODES = ("ref", "frames", "text")
@@ -17,6 +17,7 @@ _FIELDS = _FLAGS | {
 }
 _ASPECTS = ("16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "auto")
 _OPTIONS = {
+    "soundMode": sound_prompt.MODES,
     "engineInput": ("enhanced", "lite"), "fastInput": ("true", "false"),
     "intensityInput": ("off", "low", "mid", "high"), "resInput": ("480p", "540p", "720p"),
     "aspectInput": _ASPECTS, "imgAspectInput": _ASPECTS, "imgEngineInput": ("ph3", "sdxl", "sd15"),
@@ -217,23 +218,29 @@ def _fingerprint(raw, mapping):
         return raw
     try:
         data = json.loads(raw)
-        if not isinstance(data, list) or len(data) not in (9, 10, 11, 12):
+        if not isinstance(data, list) or not 9 <= len(data) <= 13:
             return _STALE
         # The UI compares strings, so normalizing an old representation could
         # accidentally mark a stale storyboard as reviewed.
         if _source_json(data) != raw:
             return _STALE
         mode, engine, text, seconds, refs, lead, description, people, segmented = data[:9]
-        if len(data) in (10, 12):
-            settings = data[-1]
+        # Sound is the last optional entry after continuity and action settings.
+        end = len(data)
+        if end > 9 and isinstance(data[-1], list) and data[-1][:1] == ["sound"]:
+            if mode == "image" or len(data[-1]) != 2 or sound_prompt.validate(data[-1][1]) == "clean":
+                return _STALE
+            end -= 1
+        if end in (10, 12):
+            settings = data[end - 1]
             if (mode == "image" or not isinstance(settings, list) or len(settings) != 3
                     or settings[0] != "actions" or type(settings[1]) is not bool
                     or action_logic.note(settings[2], 300) != settings[2]
                     or bool(settings[2]) != settings[1]):
                 return _STALE
-        if (mode not in _MODES or not isinstance(text, str) or not isinstance(refs, list)
+        if (end > 12 or mode not in _MODES or not isinstance(text, str) or not isinstance(refs, list)
                 or type(segmented) is not bool or (description is not None and not isinstance(description, str))
-                or (len(data) >= 11 and (type(data[9]) is not bool or not isinstance(data[10], str)))):
+                or (end >= 11 and (type(data[9]) is not bool or not isinstance(data[10], str)))):
             return _STALE
         if mode == "image":
             if engine not in _OPTIONS["imgEngineInput"] or seconds is not None:
@@ -358,6 +365,9 @@ def _current_source(draft, assets, context):
     action_notes = values.get("actionNotes", "").strip() if logic else ""
     if not logic or action_notes:
         inputs.append(["actions", logic, action_notes])
+    sound = values.get("soundMode")
+    if sound and sound != "clean":
+        inputs.append(["sound", sound])
     return _source_json(inputs)
 
 

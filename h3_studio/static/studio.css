@@ -103,6 +103,15 @@ textarea::placeholder, input::placeholder { color: #8396a4; }
 .duration-choices button { border-color: var(--border); padding: 5px 9px; font-variant-numeric: tabular-nums; }
 #secondsInput { width: 100%; min-width: 0; margin: 0; cursor: pointer; }
 #videoParams { display: grid; gap: 12px; }
+.sound-choice {
+  display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center;
+  font-size: 13px; padding: 10px 12px; border-radius: 9px; background: var(--tint);
+}
+.sound-choice select { width: auto; min-width: 116px; padding: 7px 10px; font-size: 13px; }
+#soundHint { flex: 1 1 205px; line-height: 1.55; }
+.sound-check { font-size: 12px; line-height: 1.6; color: var(--muted); }
+.sound-check summary { cursor: pointer; }
+.sound-check summary:hover { color: var(--text); }
 #btnManualStoryboard { font-size: 13px; order: -1; }
 #rewriteStatus { flex: 1 1 145px; overflow-wrap: anywhere; }
 #beatHint { margin-top: -5px; color: var(--primary); }

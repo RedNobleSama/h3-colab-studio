@@ -10,7 +10,7 @@ from typing import Any
 
 from PIL import Image
 
-from . import action_logic as actions, performance, rewriter
+from . import action_logic as actions, performance, rewriter, sound_prompt
 from .config import FPS, MAX_VIDEO_SECONDS
 
 FRAME_TASKS = ("I2VA", "L2VA", "FL2VA")
@@ -235,6 +235,7 @@ def rewrite_storyboard(
     continuity_notes: str = "",
     action_logic: bool = True,
     action_notes: str = "",
+    sound_mode: str = "original",
 ) -> dict[str, Any]:
     """Rewrite all clips together. Only the local plan controls the cut points."""
     options = continuity_options({"long_take": long_take, "continuity_notes": continuity_notes})
@@ -281,7 +282,7 @@ def rewrite_storyboard(
     provider = rw.get("provider", "gemini")
     if provider not in ("gemini", "openai"):
         raise ValueError(f"不支持的改写后端：{provider}")
-    system = _SYSTEM + continuity_instructions(options)
+    system = _SYSTEM + continuity_instructions(options) + sound_prompt.instruction(sound_mode)
     actors = [a for a in chosen.get("image", []) if a.get("character")]
     people = len(actors) if len(actors) > 1 or any(a.get("cast_role") for a in actors) else 0
     if action_logic:
@@ -306,8 +307,10 @@ language or markup tags, to that person's dialogue field. These are two records 
     call = rewriter._call_openai if provider == "openai" else rewriter._call_gemini
     started = time.monotonic()
     raw = call(rw[provider], rw, system, parts)
+    result = _parse_storyboard(raw, schedule, refs, logic=action_logic, people=people,
+                               owners=performance.slots(chosen), story=tagged_text)
+    for part in result["segments"]:
+        part["prompt"] = sound_prompt.apply(part["prompt"], sound_mode)
     return {
-        "task": task, "provider": provider, "seconds_used": round(time.monotonic() - started, 1),
-        **_parse_storyboard(raw, schedule, refs, logic=action_logic, people=people,
-                            owners=performance.slots(chosen), story=tagged_text),
+        "task": task, "provider": provider, "seconds_used": round(time.monotonic() - started, 1), **result,
     }

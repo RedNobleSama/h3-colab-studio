@@ -1,7 +1,7 @@
 /* A finishing preset deliberately leaves subtitles, burn-in and track IDs on the target. */
 window.studioPostPresets = (() => {
   const path = "/api/presets/post";
-  const keys = ["canvas", "fit", "sharpen", "interpolate", "original_volume", "music_volume", "voice_volume"];
+  const keys = ["canvas", "fit", "sharpen", "interpolate", "original_volume", "music_volume", "voice_volume", "original_mode"];
   const post = (url, body) => api(url, {method: "POST", body: JSON.stringify(body)});
   function init({field, current, values, onApply}) {
     const panel = field("presets"), select = field("preset"), name = field("preset-name");
@@ -27,8 +27,10 @@ window.studioPostPresets = (() => {
       const row = selected(), s = row?.settings;
       name.value = row?.name || "";
       const canvas = s && [...field("canvas").options].find(o => o.value === s.canvas)?.textContent;
+      const mode = s && [...field("original-mode").options].find(o => o.value === s.original_mode);
       const list = s && [canvas, s.canvas === "original" ? "" : s.fit === "cover" ? "居中裁切" : "保留全图",
-        s.sharpen && "轻度锐化", s.interpolate && "48 fps", "原声 " + s.original_volume + "%",
+        s.sharpen && "轻度锐化", s.interpolate && "48 fps", mode?.textContent,
+        s.original_mode !== "mute" && "原声 " + s.original_volume + "%",
         "配乐 " + s.music_volume + "%", "配音 " + s.voice_volume + "%"];
       field("preset-preview").textContent = row?.error || (s ? list.filter(Boolean).join(" · ") :
         "调整好画面和混音后，填写名称即可保存。");
@@ -48,7 +50,7 @@ window.studioPostPresets = (() => {
       if (!owner?.info || loading) return;
       const row = selected();
       if (action === "delete" && !confirm("删除「" + row.name + "」？已有后期草稿和成片会保留。")) return;
-      if (action === "update" && !confirm("用当前画面设置和音量更新「" + row.name + "」？")) return;
+      if (action === "update" && !confirm("用当前画面和混音设置更新「" + row.name + "」？")) return;
       const id = ++generation;
       const valid = () => owner === current() && id === generation;
       loading = true;
@@ -68,6 +70,7 @@ window.studioPostPresets = (() => {
           if (!valid()) return;
           if (owner.busy || before !== JSON.stringify(capture())) throw new Error("设置已变化，请重新核对后再应用。");
           for (const key of ["canvas", "fit"]) field(key).value = s[key];
+          field("original-mode").value = s.original_mode || "original";
           for (const key of ["sharpen", "interpolate"]) field(key).checked = s[key];
           for (const key of ["original", "music", "voice"]) field(key + "-volume").value = String(s[key + "_volume"]);
           onApply();
