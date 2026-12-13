@@ -159,6 +159,48 @@ class TestPostprocess(StudioTestCase):
         self.assertEqual(response["srt"], "1\n00:00:00,000 --> 00:00:01,000\nHello\n")
         self.assertFalse(list(config.TMP_DIR.iterdir()))
 
+    def test_waveform_windows_reflect_audio_timing_and_ignore_short_audio_tail(self):
+        self.ffmpeg("-y", "-f", "lavfi", "-i", "color=c=black:s=64x64:r=8:d=32", "-f", "lavfi",
+                    "-i", "sine=f=500:d=31", "-af", "volume=0:enable='between(t,0,0.5)+between(t,29,30.5)'",
+                    "-c:v", "libx264", "-c:a", "aac", self.source)
+        info = post.prepare("source", {})
+        args = {"source_stamp": info["source_stamp"], "start_ms": 0}
+        first = post.waveform("source", args)
+        self.assertEqual((first["start_ms"], first["end_ms"], first["step_ms"]), (0, 30000, 20))
+        self.assertEqual(len(first["peaks"]), 1500)
+        self.assertEqual(max(first["peaks"][:20]), 0)
+        self.assertGreater(min(first["peaks"][30:900]), 10)
+        last = post.waveform("source", dict(args, start_ms=30000))
+        self.assertEqual((last["start_ms"], last["end_ms"]), (30000, 32000))
+        self.assertEqual(len(last["peaks"]), 100)
+        self.assertEqual(max(last["peaks"][:20]), 0)
+        self.assertGreater(min(last["peaks"][30:45]), 10)
+        self.assertEqual(max(last["peaks"][60:]), 0)
+        tail = post.waveform("source", dict(args, start_ms=31500))
+        self.assertEqual(tail["peaks"], [0] * 25)
+        self.assertEqual(post.waveform("source", dict(args, start_ms=31999))["peaks"], [0])
+        self.assertFalse(list(config.TMP_DIR.iterdir()))
+
+    def test_waveform_rejects_changes_invalid_positions_and_silent_video(self):
+        args = {"source_stamp": post.prepare("source", {})["source_stamp"], "start_ms": 0}
+        for change in [dict(start_ms=-1), dict(start_ms=1000), dict(start_ms=True), dict(start_ms=.1),
+                       dict(source_stamp="wrong"), dict(path="x.wav")]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                post.waveform("source", dict(args, **change))
+        run = post._run
+
+        def replace(*a, **kw):
+            run(*a, **kw)
+            self.source.write_bytes(self.original)
+
+        with patch.object(post, "_run", side_effect=replace), self.assertRaisesRegex(ValueError, "变化"):
+            post.waveform("source", args)
+        self.ffmpeg("-y", "-f", "lavfi", "-i", "color=c=black:s=64x64:r=8:d=1", "-c:v", "libx264", self.source)
+        args.update(source_stamp=post.prepare("source", {})["source_stamp"])
+        with self.assertRaisesRegex(ValueError, "没有音轨"):
+            post.waveform("source", args)
+        self.assertFalse(list(config.TMP_DIR.iterdir()))
+
     def test_http_prepare_validate_and_export(self):
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), server.StudioHandler)
         self.addCleanup(httpd.server_close)
@@ -179,6 +221,10 @@ class TestPostprocess(StudioTestCase):
 
         info = request("prepare", {})
         self.assertEqual(info["source"], "dialogue")
+        peaks = request("waveform", dict(source_stamp=info["source_stamp"], start_ms=500))
+        self.assertEqual(len(peaks["peaks"]), 25)
+        self.assertGreater(min(peaks["peaks"]), 5)
+        request("waveform", dict(source_stamp="bad", start_ms=0), expected=400)
         self.assertIn("你好", info["srt"])
         edited = request("prepare", {"source": "lines", "text": "第一行\n第二行"})["srt"]
         self.assertIn("00:00:00,500 --> 00:00:01,000", edited)

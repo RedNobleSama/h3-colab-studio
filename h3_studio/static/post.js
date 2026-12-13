@@ -1,6 +1,6 @@
 /* Local video finishing. Uses the studio's API, toast and job refresh helpers. */
 (() => {
-  let dialog, editor;
+  let dialog, editor, timing, presets;
   const pending = new Map();
   const unsaved = new Map();
   const rendering = new Set();
@@ -193,26 +193,18 @@
     }
   }
 
-  function timing(text) {
-    const match = text.trim().match(/^(\d+):(\d\d):(\d\d)[,.](\d\d\d)$/);
-    return match ? match[1] * 3600 + match[2] * 60 + Number(match[3]) + match[4] / 1000 : NaN;
-  }
-
   function updateCues() {
-    editor.cues = [];
-    for (const block of field("srt").value.split(/\n[ \t]*\n/)) {
-      const lines = block.trim().split("\n");
-      if (/^\d+$/.test(lines[0])) lines.shift();
-      const [start, end] = (lines.shift() || "").split("-->").map(timing);
-      if (start < end) editor.cues.push({ start, end, text: lines.join("\n") });
-    }
+    const {cues, error} = window.studioTiming.parse(field("srt").value, Math.round(editor.info.duration * 1000));
+    editor.cues = cues;
+    editor.cueError = error;
+    timing.refresh();
     field("font").hidden = !!editor.info.font_zh || !/[\u3400-\u9fff\uf900-\ufaff]/.test(field("srt").value);
     showCaption();
   }
 
   function showCaption() {
     if (!editor) return;
-    const now = field("video").currentTime;
+    const now = Math.round(field("video").currentTime * 1000);
     const cue = editor.cues?.find((c) => now >= c.start && now < c.end);
     field("caption").textContent = cue?.text || "";
   }
@@ -235,6 +227,8 @@
 
   function restore(c, info, recover = true) {
     resetMix(c);
+    timing.reset();
+    presets.reset();
     c.info = info;
     c.revision = info.draft_revision;
     c.saved = !!info.draft;
@@ -459,6 +453,33 @@
         <section>
           <div class="post-preview"><div id="post-frame"><video id="post-video" playsinline controls></video><div id="post-caption"></div></div></div>
           <p class="muted">视频播放原声，可预览画幅和字幕。到「混音」试听配乐和配音。</p>
+          <details id="post-timing" class="post-tools">
+            <summary>原声波形与字幕校时</summary>
+            <div class="post-row post-clock">
+              <button type="button" class="btn-link" id="post-prev">上一段</button>
+              <span id="post-window"></span>
+              <button type="button" class="btn-link" id="post-next">下一段</button>
+            </div>
+            <div class="post-waveform">
+              <canvas id="post-wave" aria-hidden="true"></canvas>
+              <input type="range" step="1" id="post-seek" aria-label="定位原片时间" />
+            </div>
+            <div class="post-row post-clock">
+              <button type="button" class="btn-link" id="post-back">−0.05 秒</button>
+              <span id="post-at"></span>
+              <button type="button" class="btn-link" id="post-forward">+0.05 秒</button>
+            </div>
+            <p class="muted" id="post-wave-hint" role="status"></p>
+            <button type="button" class="btn-link" id="post-retry-wave" hidden>重读波形</button>
+            <select id="post-cue" aria-label="选择要调整的字幕"></select>
+            <p id="post-timing-hint" role="status"></p>
+            <div class="post-row">
+              <button type="button" class="btn btn-sm btn-secondary" id="post-play-cue">播放本句</button>
+              <button type="button" class="btn btn-sm btn-secondary" id="post-mark-start">设为开始</button>
+              <button type="button" class="btn btn-sm btn-secondary" id="post-mark-end">设为结束</button>
+              <button type="button" class="btn-link" id="post-undo-time">撤销校时</button>
+            </div>
+          </details>
           <div class="post-options">
             <label>导出画幅<select id="post-canvas">
               <option value="original">保持原画幅</option>
@@ -472,6 +493,23 @@
           </div>
           <div class="post-row"><label><input id="post-sharpen" type="checkbox">轻度锐化</label>
             <label title="快速运动可能出现重影"><input id="post-interpolate" type="checkbox">混合补帧至 48 fps</label></div>
+          <details id="post-presets" class="post-tools">
+            <summary>常用成片预设</summary>
+            <p class="muted">复用画幅、适配、锐化、补帧和音量。保留当前字幕、烧录开关、配音和配乐素材。</p>
+            <select id="post-preset" aria-label="选择成片预设"></select>
+            <p id="post-preset-preview"></p>
+            <div class="post-row">
+              <button type="button" class="btn btn-sm btn-secondary" id="post-apply">应用预设</button>
+              <button type="button" class="btn-link" id="post-refresh">刷新</button>
+              <button type="button" class="btn-link" id="post-delete">删除</button>
+            </div>
+            <input id="post-preset-name" type="text" maxlength="48" aria-label="成片预设名称" placeholder="例如，竖屏访谈" />
+            <div class="post-row">
+              <button type="button" class="btn btn-sm btn-secondary" id="post-create">存为新预设</button>
+              <button type="button" class="btn-link" id="post-update">更新所选</button>
+            </div>
+            <p id="post-preset-status" role="status"></p>
+          </details>
         </section>
         <section>
           <div class="post-row"><strong>字幕</strong><button class="btn btn-sm btn-secondary" type="button" id="post-whisper">本地识别</button>
@@ -504,6 +542,17 @@
         <button id="post-save" class="btn btn-secondary">保存草稿</button>
         <button id="post-render" class="btn btn-primary">导出新成片</button></footer>`;
     document.body.appendChild(dialog);
+    const current = () => editor;
+    timing = window.studioTiming.init({field, current, request, onEdit(text) {
+      applyText(text, "已按播放位置调整字幕，可播放核对。");
+      changed();
+    }});
+    presets = window.studioPostPresets.init({field, current, values, onApply() {
+      resetMix();
+      preview();
+      updateVolumes();
+      changed();
+    }});
     const flushOnLeave = () => {
       if (editor && !editor.discarding && !editor.error) flush(editor);
     };
@@ -515,6 +564,8 @@
     dialog.oncancel = e => { if (editor?.discarding) e.preventDefault(); };
     dialog.onclose = () => {
       const current = editor;
+      timing.reset();
+      presets.reset();
       resetMix(current);
       editor = null;
       if (current && !current.discarding && !current.error) flush(current);
@@ -528,8 +579,8 @@
       field("hint").textContent = "按 SRT 格式编辑，或替换为每行一句的纯台词后逐行估时。";
       updateCues();
     };
-    field("video").ontimeupdate = showCaption;
-    field("video").onplay = () => field("mix").pause();
+    field("video").ontimeupdate = () => { showCaption(); timing.position(); };
+    field("video").onplay = () => { field("mix").pause(); timing.follow(); };
     field("mix").onplay = () => field("video").pause();
     field("listen").onclick = listen;
     field("position").onclick = () => {

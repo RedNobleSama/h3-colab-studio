@@ -291,9 +291,10 @@ class StudioHandler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     self._request_failed(exc, status=400)
                 return
-            if path == "/api/presets/cast":
+            m = re.fullmatch(r"/api/presets/(cast|post)", path)
+            if m:
                 try:
-                    self._send_json({"ok": True, "presets": presets.list_presets("cast")})
+                    self._send_json({"ok": True, "presets": presets.list_presets(m[1])})
                 except ValueError as exc:
                     self._request_failed(exc, status=400)
                 return
@@ -404,11 +405,12 @@ class StudioHandler(BaseHTTPRequestHandler):
             except _CLIENT_DISCONNECT:
                 self.close_connection = True
                 return
-            if path == "/api/presets/cast":
-                self._send_json({"ok": True, "preset": presets.save("cast", body)})
-                return
-            if path == "/api/presets/cast/apply":
-                self._send_json({"ok": True, **presets.resolve("cast", body)})
+            m = re.fullmatch(r"/api/presets/(cast|post)(/apply)?", path)
+            if m:
+                if m[2]:
+                    self._send_json({"ok": True, **presets.resolve(m[1], body)})
+                else:
+                    self._send_json({"ok": True, "preset": presets.save(m[1], body)})
                 return
             if path == "/api/creative-drafts":
                 self._send_json({"ok": True, "record": recovery.save(body)})
@@ -586,13 +588,15 @@ class StudioHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "job": job})
                 return
 
-            m = re.fullmatch(r"/api/jobs/([^/]+)/post/(prepare|draft|preview|queue|export)", path)
+            m = re.fullmatch(r"/api/jobs/([^/]+)/post/(prepare|draft|waveform|preview|queue|export)", path)
             if m:
                 job_id = urllib.parse.unquote(m.group(1))
                 if m.group(2) == "prepare":
                     self._send_json({"ok": True, **postprocess.prepare(job_id, body)})
                 elif m.group(2) == "draft":
                     self._send_json({"ok": True, **postprocess.update_draft(job_id, body)})
+                elif m.group(2) == "waveform":
+                    self._send_json({"ok": True, **postprocess.waveform(job_id, body)})
                 elif m.group(2) == "preview":
                     wav, stamp = postprocess.preview_mix(job_id, body)
                     self.send_response(200)
@@ -656,7 +660,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                 package_transfers.discard(match.group(1))
                 self._send_json({"ok": True})
                 return
-            m = re.fullmatch(r"/api/presets/(cast)/([0-9a-f]{32})", path)
+            m = re.fullmatch(r"/api/presets/(cast|post)/([0-9a-f]{32})", path)
             if m:
                 revision = urllib.parse.parse_qs(parsed.query).get("revision", ["0"])[0]
                 presets.delete(m[1], m[2], int(revision))

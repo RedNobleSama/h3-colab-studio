@@ -1,12 +1,14 @@
 """Local post-production. All inputs are managed asset/job IDs, never client paths."""
 from __future__ import annotations
 
+import array
 import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -220,7 +222,8 @@ def prepare(job_id: str, req: dict) -> dict:
         source = "saved" if srt else "dialogue"
         srt = output_srt(srt, duration) if srt else estimate_srt(job, duration)
         saved = post_drafts.read(job_id)
-        editing = {"draft_revision": saved["revision"], "draft": saved["draft"]}
+        editing = {"draft_revision": saved["revision"], "draft": saved["draft"],
+                   "source_stamp": _mix_sources(job, path, _settings({}))[1]}
     else:
         raise ValueError("未知的字幕来源。")
     return {**info, **editing, "srt": srt, "source": source, "font_zh": _font_zh(), "audio": _audio_assets(),
@@ -359,6 +362,47 @@ def _mix(opts: dict, info: dict, paths: dict[str, Path], *,
     filters.append(mix + "[mix]")
     codec = ["-c:a", "pcm_s16le"] if preview else ["-c:a", "aac", "-b:a", "192k"]
     return inputs, ["-filter_complex", ";".join(filters), "-map", "[mix]", *codec]
+
+
+def waveform(job_id: str, req: dict) -> dict:
+    """Return 20 ms peaks from one 30 s window of the managed original audio."""
+    if (not isinstance(req, dict) or set(req) != {"start_ms", "source_stamp"}
+            or type(req["start_ms"]) is not int or not isinstance(req["source_stamp"], str)):
+        raise ValueError("请指定波形起点并重新核对原片。")
+    job, path, info = _video(job_id)
+    opts = _settings({})
+    stamp = _mix_sources(job, path, opts)[1]
+    if stamp != req["source_stamp"]:
+        raise ValueError("原片已变化，请重新打开后期。")
+    if not info["has_audio"]:
+        raise ValueError("原片没有音轨。仍可用画面位置调整字幕。")
+    start = req["start_ms"]
+    end = min(round(info["duration"] * 1000), start + 30000)
+    if not 0 <= start < end:
+        raise ValueError("波形起点应在原片时长内。")
+    # Seek locally before decoding, preserving any leading silence in the window.
+    # Cap both duration and output bytes even for malformed timestamps.
+    samples = (end - start) * 8
+    with tempfile.TemporaryDirectory(dir=config.TMP_DIR) as directory:
+        folder = Path(directory)
+        _run([media.ffmpeg_exe(), "-v", "error", "-nostdin", "-n", *media.LOCAL_MEDIA_OPTIONS,
+              "-ss", f"{start / 1000:.3f}", "-i", str(path), "-vn", "-map", "0:a:0",
+              "-af", "aresample=8000:async=1:first_pts=0,apad", "-ac", "1", "-ar", "8000",
+              "-t", f"{(end - start) / 1000:.3f}", "-fs", str(samples * 2),
+              "-f", "s16le", "source.pcm"], folder, "读取原声波形", timeout=30)
+        _check_sources(job_id, opts, stamp)
+        with (folder / "source.pcm").open("rb") as audio:
+            data = audio.read(samples * 2 + 1)
+    if len(data) != samples * 2:
+        raise ValueError("原声音轨长度异常，请检查视频。")
+    pcm = array.array("h", data)
+    if sys.byteorder != "little":
+        pcm.byteswap()
+    peaks = []
+    for i in range(0, samples, 160):
+        chunk = pcm[i:i + 160]
+        peaks.append(round(255 * max(-min(chunk), max(chunk)) / 32768))
+    return dict(start_ms=start, end_ms=end, step_ms=20, peaks=peaks)
 
 
 def preview_mix(job_id: str, req: dict) -> tuple[bytes, str]:

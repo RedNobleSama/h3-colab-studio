@@ -5,7 +5,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-const script = fs.readFileSync(path.join(__dirname, "../h3_studio/static/post.js"), "utf8");
+const script = ["post_timing", "post_presets", "post"].map(name =>
+  fs.readFileSync(path.join(__dirname, "../h3_studio/static/" + name + ".js"), "utf8")).join("\n");
 const source = { id: "source", mode: "text", status: "done", local_file: "clip.mp4" };
 const srt = "1\n00:00:00,000 --> 00:00:01,000\n你好";
 const info = { width: 640, height: 360, duration: 1, has_audio: true, audio: [], srt };
@@ -21,7 +22,7 @@ function studio({drafts = new Map(), storage = new Map()} = {}) {
       assert.ok(this.innerHTML.includes('id="post-' + id + '"'), id);
       return controls[id] ??= {
         classList: { toggle() {} }, value: "", style: {}, checked: false, currentTime: 0,
-        load() {}, pause() {}, removeAttribute() {}, add() {},
+        load() {}, paused: true, pause() {}, removeAttribute() {}, add() {},
         reset() {
           $("canvas").value = "original";
           $("fit").value = "contain";
@@ -69,6 +70,65 @@ test("后期只接受本地成片并保留字幕下载入口", () => {
   assert.equal(actions.length, 0);
   add({ ...source, postprocess: { srt } });
   assert.deepEqual(actions.map((a) => a.textContent), ["后期成片", "下载字幕"]);
+});
+
+test("逐句校时只改选中的一个时码，保留编号、换行、空白和其他段落", () => {
+  const {parse, mark} = studio().ctx.window.studioTiming;
+  const text = "\uFEFF9\n 00:00:00,100  -->  00:00:00,900  \n第一句\n第二行\n \n" +
+    "10\n000:00:01.000 --> 000:00:01.900\n第二句\n\n";
+  const data = parse(text, 2000);
+  assert.equal(data.error, "");
+  assert.equal(data.cues.length, 2);
+  assert.equal(data.cues[1].start, 1000);
+  assert.equal(data.cues[0].text, "第一句\n第二行");
+  assert.equal(mark(text, 2000, 1, "start", 900), text.replace("000:00:01.000", "00:00:00,900"));
+  assert.equal(mark(text, 2000, 0, "end", 1000), text.replace("00:00:00,900", "00:00:01,000"));
+  assert.equal(mark(text, 2000, 1, "end", 2000), text.replace("000:00:01.900", "00:00:02,000"));
+  for (const [i, edge, ms] of [[1, "start", 899], [0, "end", 1001], [1, "end", 2001],
+                              [0, "start", 900], [0, "end", 100], [0, "start", -1]]) {
+    assert.throws(() => mark(text, 2000, i, edge, ms), /重叠/);
+  }
+});
+
+test("校时拒绝纯台词、非法时码或只写了一半的字幕，不把已有段落重新排序", () => {
+  const {parse, mark} = studio().ctx.window.studioTiming;
+  for (const raw of ["还没写完", "", srt + "\n\n2", srt + "\n\n" + srt, srt.replace("01,", "61,"),
+    srt.replace("00,000", "01,000"), srt.replace("你好", ""), srt.replace("01,000", "01,001")]) {
+    assert.ok(parse(raw, 1000).error);
+    assert.throws(() => mark(raw, 1000, 0, "end", 500));
+  }
+});
+
+test("折叠时不请求波形，无音轨按画面校时，切换视频后忽略过期波形", async () => {
+  const { $, actions, add, calls, dialog, setPrepare, reply, tick, drafts } = studio();
+  setPrepare({...info, source_stamp: "first"});
+  add(source);
+  add({...source, id: "silent"});
+  let finish;
+  reply.waveform = () => new Promise(resolve => { finish = resolve; });
+  await actions[0].onclick();
+  assert.equal(calls.length, 1);
+  $("timing").open = true;
+  $("timing").ontoggle();
+  assert.deepEqual(calls[1], ["/api/jobs/source/post/waveform", {source_stamp: "first", start_ms: 0}]);
+  dialog.close();
+  setPrepare({...info, source_stamp: "second", has_audio: false});
+  await actions[1].onclick();
+  $("timing").open = true;
+  $("timing").ontoggle();
+  finish({start_ms: 0, end_ms: 1000, step_ms: 20, peaks: new Array(50).fill(5)});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match($("wave-hint").textContent, /无音轨/);
+  assert.equal(calls.length, 3);
+  $("seek").value = "350";
+  $("seek").oninput();
+  $("mark-start").onclick();
+  await tick();
+  assert.equal(drafts.get("silent").draft.srt, srt.replace("00,000", "00,350"));
+  $("srt").value = "写了一半";
+  $("srt").oninput();
+  assert.equal($("mark-end").disabled, true);
+  assert.equal($("undo-time").disabled, true);
 });
 
 test("字幕、混音与画幅参数用于另存，不发送本地路径或原任务参数", async () => {

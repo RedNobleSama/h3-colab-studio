@@ -8,12 +8,12 @@ import time
 import uuid
 from pathlib import Path
 
-from . import config, jobs, reference_check
+from . import config, jobs, postprocess, reference_check
 from .portable_assets import asset_id
 
 
 def _path(kind: str) -> Path:
-    if kind != "cast":
+    if kind not in ("cast", "post"):
         raise ValueError("未知的预设类型。")
     path = config.DATA_DIR / f"{kind}_presets.json"
     if path.is_symlink():
@@ -83,6 +83,14 @@ def _cast(selection: dict, index: dict, *, segmented: bool = False, engine: str 
 
 
 def _preview(kind: str, selection: dict, index: dict, **options) -> tuple[dict, dict]:
+    if kind == "post":
+        keys = ("canvas", "fit", "sharpen", "interpolate", "original_volume", "music_volume", "voice_volume")
+        if not isinstance(selection, dict) or set(selection) != set(keys):
+            raise ValueError("成片预设仅保存画幅、适配方式、锐化、补帧和三路音量。")
+        settings = postprocess._settings(selection)
+        clean = {key: settings[key] for key in keys}
+        stamp = hashlib.sha256(json.dumps(clean, sort_keys=True).encode()).hexdigest()
+        return clean, dict(settings=clean, stamp=stamp)
     return _cast(selection, index, **options)
 
 
@@ -94,7 +102,7 @@ def _public(row: dict, preview: dict) -> dict:
 def list_presets(kind: str) -> list[dict]:
     with config.STORAGE_LOCK:
         rows = _records(kind)
-        index = {a["id"]: a for a in jobs.list_assets()}
+        index = {a["id"]: a for a in jobs.list_assets()} if kind == "cast" else {}
         result = []
         for row in rows:
             try:
@@ -117,7 +125,7 @@ def save(kind: str, req: dict) -> dict:
         previous = _find(rows, req["id"], req["revision"]) if "id" in req else None
         if any(row["name"].casefold() == name.casefold() and row is not previous for row in rows):
             raise ValueError("名称已被使用，请换个名字或选择原预设后再更新。")
-        index = {a["id"]: a for a in jobs.list_assets()}
+        index = {a["id"]: a for a in jobs.list_assets()} if kind == "cast" else {}
         selection, preview = _preview(kind, req["selection"], index)
         row = dict(id=previous["id"] if previous else uuid.uuid4().hex, name=name, updated=time.time(),
                    revision=previous["revision"] + 1 if previous else 1, selection=selection, stamp=preview["stamp"])
@@ -129,6 +137,15 @@ def save(kind: str, req: dict) -> dict:
 
 def resolve(kind: str, req: dict) -> dict:
     """Confirm what was previewed. Never submit a workflow or modify the project."""
+    if kind == "post":
+        if not isinstance(req, dict) or set(req) != {"id", "revision", "stamp"}:
+            raise ValueError("请核对成片预设。")
+        with config.STORAGE_LOCK:
+            row = _find(_records(kind), req["id"], req["revision"])
+            selection, preview = _preview(kind, row["selection"], {})
+            if preview["stamp"] != req["stamp"]:
+                raise ValueError("成片预设已变化，请刷新后再核对。")
+            return dict(selection=selection)
     if (not isinstance(req, dict) or set(req) != {"id", "revision", "stamp", "segmented", "engine"}
             or type(req["segmented"]) is not bool or req["engine"] not in ("lite", "enhanced")):
         raise ValueError("请核对组合和当前视频引擎。")

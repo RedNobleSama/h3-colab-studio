@@ -9,6 +9,39 @@ from h3_studio import config, jobs, presets, reference_check
 from tests.studio_test_case import StudioTestCase
 
 
+class TestPostPresets(StudioTestCase):
+    def setUp(self):
+        super().setUp()
+        self.settings = dict(canvas="portrait", fit="cover", sharpen=True, interpolate=False,
+                             original_volume=0, music_volume=35, voice_volume=150)
+        self.body = dict(name="竖屏", selection=self.settings)
+
+    def test_cross_project_post_preset_is_independent_of_media_and_revisioned(self):
+        with patch.object(jobs, "list_assets", side_effect=AssertionError):
+            row = presets.save("post", self.body)
+            self.assertEqual(presets.list_presets("post"), [row])
+            request = {key: row[key] for key in ("id", "revision", "stamp")}
+            self.assertEqual(presets.resolve("post", request), {"selection": self.settings})
+            with self.assertRaisesRegex(ValueError, "变化"):
+                presets.resolve("post", dict(request, stamp="stale"))
+            updated = presets.save("post", dict(self.body, id=row["id"], revision=1, name="竖屏裁切"))
+            with self.assertRaisesRegex(ValueError, "已修改"):
+                presets.resolve("post", request)
+            with self.assertRaisesRegex(ValueError, "已修改"):
+                presets.delete("post", row["id"], 1)
+            presets.delete("post", updated["id"], 2)
+            self.assertFalse(presets.list_presets("post"))
+        self.assertFalse((config.DATA_DIR / "cast_presets.json").exists())
+        self.assertFalse(config.JOBS_PATH.exists())
+
+    def test_do_not_store_captions_track_ids_burn_or_unchecked_settings(self):
+        for delta in [dict(srt="a"), dict(voice_id="a"), dict(music_id="b"), dict(burn=True),
+                      dict(voice_volume=True), dict(original_volume=201), dict(sharpen=1), dict(fit="bad")]:
+            with self.subTest(delta=delta), self.assertRaises(ValueError):
+                presets.save("post", dict(self.body, selection=dict(self.settings, **delta)))
+        self.assertFalse(presets.list_presets("post"))
+
+
 class TestCastPresets(StudioTestCase):
     def setUp(self):
         super().setUp()

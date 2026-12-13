@@ -29,6 +29,29 @@
 .post-options label { min-width: 0; }
 .post-dialog select { margin-top: 4px; padding: 7px; min-width: 0; }
 .post-dialog select:disabled { opacity: .6; }
+.post-tools {
+  min-width: 0; margin-top: 12px; border: 1px solid var(--border);
+  border-radius: 9px; padding: 10px 12px; background: var(--panel-2);
+}
+.post-tools summary { cursor: pointer; font-weight: 600; }
+.post-tools[open] summary { margin-bottom: 9px; }
+.post-tools select, #post-preset-name { display: block; width: 100%; max-width: 100%; }
+#post-preset-name { margin: 12px 0 8px; padding: 8px; }
+.post-tools .btn-link { font-size: 13px; padding: 5px 0; }
+.post-tools .btn-link:disabled { opacity: .45; cursor: default; }
+.post-tools .post-clock { justify-content: space-between; font-size: 12px; font-variant-numeric: tabular-nums; }
+.post-waveform { position: relative; border-radius: 6px; overflow: hidden; background: #161825; }
+.post-waveform:focus-within { outline: 2px solid var(--primary); }
+#post-wave { width: 100%; height: 76px; display: block; }
+#post-seek {
+  appearance: none; position: absolute; inset: 0; width: 100%; height: 100%;
+  cursor: crosshair; border: none; padding: 0; margin: 0; background: transparent;
+}
+#post-seek::-webkit-slider-thumb {
+  appearance: none; background: #fff3bd; width: 3px; height: 76px; box-shadow: 0 0 4px #161825;
+}
+#post-seek::-moz-range-thumb { background: #fff3bd; border: 0; width: 3px; height: 76px; }
+#post-at { color: var(--text); font-weight: 600; }
 .post-row, .post-audio { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
 .post-dialog input { accent-color: var(--primary); vertical-align: middle; }
 .post-dialog strong { font-size: 14px; margin-right: auto; }

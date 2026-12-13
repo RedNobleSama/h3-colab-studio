@@ -160,6 +160,82 @@ class BrowserWorkflow(unittest.TestCase):
         self.assertNotIn("/api/jobs", calls)
         self.assertFalse(self.errors + self.outside)
 
+    def test_post_timing_and_preset_between_videos(self):
+        audio = config.DATA_DIR / "tone.wav"
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=f=440:d=1",
+                        str(audio)], check=True, timeout=5)
+        track = jobs.add_asset_file(audio)
+        source = config.OUTPUTS_DIR / "source.mp4"
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=192x108:r=12:d=32",
+                        "-f", "lavfi", "-i", "sine=f=600:d=32", "-c:v", "libx264", "-preset", "ultrafast",
+                        "-c:a", "aac", str(source)], check=True, timeout=15)
+        rows = [dict(id=name, mode="text", task="T2VA", engine="enhanced", status="done", prompt=name,
+                     width=192, height=108, seconds=32, local_file=name + ".mp4") for name in ["source", "other"]]
+        shutil.copyfile(source, config.OUTPUTS_DIR / "other.mp4")
+        config.save_json(config.JOBS_PATH, rows)
+        page = self.open(390)
+        get = page.locator
+        get('button[data-pane="jobs"]').click()
+        buttons = get(".job-card").get_by_text("后期成片", exact=True)
+        buttons.first.click()
+        raw = "1\n00:00:00,000 --> 00:00:01,000\n第一句\n\n2\n00:00:30,000 --> 00:00:31,500\n第二句"
+        get("#post-srt").fill(raw)
+        get("#post-timing summary").click()
+        expect(get("#post-wave-hint")).to_contain_text("原声波形")
+        expect(get("#post-window")).to_contain_text("0.000 – 30.000")
+        get("#post-cue").select_option("1")
+        expect(get("#post-window")).to_contain_text("30.000 – 32.000")
+        expect(get("#post-wave-hint")).to_contain_text("原声波形")
+        get("#post-forward").click()
+        get("#post-mark-start").click()
+        expect(get("#post-srt")).to_have_value(raw.replace("30,000", "30,050"))
+        get("#post-undo-time").click()
+        expect(get("#post-srt")).to_have_value(raw)
+        get("#post-prev").click()
+        get("#post-mark-start").click()
+        expect(get("#post-timing-hint")).to_contain_text("重叠")
+        expect(get("#post-srt")).to_have_value(raw)
+        get("#post-cue").select_option("0")
+        get("#post-forward").click()
+        get("#post-mark-start").click()
+        edited = raw.replace("00,000", "00,050")
+        expect(get("#post-srt")).to_have_value(edited)
+        get("#post-play-cue").click()
+        page.wait_for_function("() => { const v = document.querySelector('#post-video');"
+                               "return v.paused && Math.abs(v.currentTime - 1) < 0.05 }")
+        get("#post-canvas").select_option("portrait")
+        get("#post-fit").select_option("cover")
+        get("#post-sharpen").check()
+        get("#post-original-volume").press("ArrowLeft")
+        get("#post-presets summary").click()
+        get("#post-preset-name").fill("竖屏配音")
+        get("#post-create").click()
+        expect(get("#post-preset-status")).to_contain_text("已保存")
+        expect(get("#post-preset-preview")).to_contain_text("原声 99%")
+        self.assertFalse(get(".post-dialog").evaluate("el => el.scrollWidth > el.clientWidth + 2"))
+        get("#post-close").click()
+        buttons.nth(1).click()
+        get("#post-srt").fill("另一条片的未完成字幕")
+        get("#post-voice").select_option(track["id"])
+        get("#post-burn").check()
+        get("#post-presets summary").click()
+        get("#post-preset").select_option(label="竖屏配音")
+        get("#post-apply").click()
+        expect(get("#post-preset-status")).to_contain_text("已应用")
+        expect(get("#post-voice")).to_have_value(track["id"])
+        expect(get("#post-srt")).to_have_value("另一条片的未完成字幕")
+        expect(get("#post-burn")).to_be_checked()
+        expect(get("#post-fit")).to_have_value("cover")
+        expect(get("#post-original-volume")).to_have_value("99")
+        expect(get("#post-sharpen")).to_be_checked()
+        get("#post-delete").click()
+        expect(get("#post-preset-status")).to_contain_text("已删除")
+        get("#post-close").click()
+        buttons.first.click()
+        expect(get("#post-srt")).to_have_value(edited)
+        self.assertFalse(self.errors + self.outside)
+        self.assertFalse(self.worker.prompts)
+
     def test_dual_loras_same_seed_and_reuse_on_mobile(self):
         lead, style = self.worker.loras = ["sdxl/lead.safetensors", "sdxl/ink.safetensors"]
         page = self.open(390)
