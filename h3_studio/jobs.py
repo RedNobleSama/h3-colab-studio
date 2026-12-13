@@ -1,15 +1,18 @@
 """Local asset library, job submission, remote upload sync, progress estimation, and auto-download."""
 from __future__ import annotations
 
+import io
 import logging
+import os
 import re
+import subprocess
 import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 from . import cast, continuity, direction, enhance, lora_jobs, media, projects, sd, sequence, storyboard
 from .comfy_client import COMFY, MONITOR, ComfyError, PromptRejected, verify_prompt_row
@@ -37,6 +40,7 @@ from .config import (
 )
 from .media import conform_video, detect_kind, extract_last_frame, join_clips, make_thumbnail, probe_media
 from .rewriter import (
+    MENTION_RE,
     BILLING_ERROR, check_destination, raw_video_prompt, replace_mentions, rewrite_image_prompt, rewrite_sd_prompt, rewrite_video_prompt,
     strip_sd_references, with_character_reference,
 )
@@ -57,7 +61,8 @@ logger = logging.getLogger(__name__)
 REMOTE_STATES = ("queued", "running", "unconfirmed")
 TRANSFER_STATES = ("downloading", "joining")
 LOCAL_STATES = TRANSFER_STATES + ("preparing", "submitting", "directing")
-ACTIVE_STATES = REMOTE_STATES + LOCAL_STATES + ("review",)
+POLL_STATES = REMOTE_STATES + LOCAL_STATES
+ACTIVE_STATES = POLL_STATES + ("review",)
 _SYNCING: set[str] = set()
 _TRANSFERRING: set[str] = set()
 REF_WORK = 1280 * 720 * 240  # baseline reference work unit
@@ -165,53 +170,72 @@ def set_scene(asset_id: str, name: str) -> dict[str, Any]:
 
 def add_asset_bytes(filename: str, data: bytes, *, source_job_id: str | None = None,
                     sd_recipe: dict[str, Any] | None = None) -> dict[str, Any]:
+    return add_asset_stream(filename, io.BytesIO(data), len(data), source_job_id=source_job_id, sd_recipe=sd_recipe)
+
+
+def add_asset_file(path: Path, *, filename: str | None = None, source_job_id: str | None = None,
+                   sd_recipe: dict[str, Any] | None = None) -> dict[str, Any]:
+    with path.open("rb") as stream:
+        return add_asset_stream(filename or path.name, stream, os.fstat(stream.fileno()).st_size,
+                                source_job_id=source_job_id, sd_recipe=sd_recipe)
+
+
+def add_asset_stream(filename: str, stream: BinaryIO, length: int, *, source_job_id: str | None = None,
+                     sd_recipe: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Read exactly one file / HTTP body, leaving any following request untouched."""
+    if type(length) is not int or length <= 0:
+        raise ValueError("素材文件不能为空。")
     ensure_dirs()
     kind = detect_kind(filename)
     aid = uuid.uuid4().hex[:10]
     safe = _safe_filename(filename)
     stored_name = f"{aid}_{safe}"
     dest = LIBRARY_DIR / stored_name
-    dest.write_bytes(data)
-
     thumb_name = f"{aid}.jpg"
     thumb = THUMBS_DIR / thumb_name
+    output = dest.open("xb")
     try:
-        meta = probe_media(dest, kind, timing=True) if kind == "video" else probe_media(dest, kind)
+        with output:
+            remaining = length
+            while remaining:
+                chunk = stream.read(min(remaining, 256 * 1024))
+                if not chunk or len(chunk) > remaining:
+                    raise ValueError("素材文件传输不完整，请重新导入。")
+                output.write(chunk)
+                remaining -= len(chunk)
+        meta = probe_media(dest, kind, timing=kind == "video", local_only=True)
         has_thumb = make_thumbnail(dest, kind, thumb)
-    except Exception:
+        item = {
+            "id": aid,
+            "name": Path(filename).name,
+            "kind": kind,
+            "file": stored_name,
+            "remote_name": f"h3s_{stored_name}",
+            "thumb": thumb_name if has_thumb else None,
+            "width": meta.get("width"),
+            "height": meta.get("height"),
+            "duration": meta.get("duration"),
+            "has_audio": bool(meta.get("has_audio")),
+            "size_bytes": length,
+            "created": time.time(),
+        }
+        if meta.get("fps"):
+            item["fps"] = meta["fps"]
+        if source_job_id is not None:
+            item["source_job_id"] = source_job_id
+        if kind == "image" and sd_recipe:
+            item["sd_recipe"] = sd_recipe
+        with storage_transaction():
+            assets = load_json(ASSETS_PATH, [])
+            assets.insert(0, item)
+            save_json(ASSETS_PATH, assets)
+        return item
+    except Exception as exc:
         dest.unlink(missing_ok=True)
         thumb.unlink(missing_ok=True)
+        if isinstance(exc, (subprocess.CalledProcessError, UnidentifiedImageError)):
+            raise ValueError("无法读取素材，请检查文件是否完整且格式受支持。") from exc
         raise
-
-    item = {
-        "id": aid,
-        "name": Path(filename).name,
-        "kind": kind,
-        "file": stored_name,
-        "remote_name": f"h3s_{stored_name}",
-        "thumb": thumb_name if has_thumb else None,
-        "width": meta.get("width"),
-        "height": meta.get("height"),
-        "duration": meta.get("duration"),
-        "has_audio": bool(meta.get("has_audio")),
-        "size_bytes": len(data),
-        "created": time.time(),
-    }
-    if meta.get("fps"):
-        item["fps"] = meta["fps"]
-    if source_job_id is not None:
-        item["source_job_id"] = source_job_id
-    if kind == "image" and sd_recipe:
-        item["sd_recipe"] = sd_recipe
-    with storage_transaction():
-        assets = load_json(ASSETS_PATH, [])
-        assets.insert(0, item)
-        save_json(ASSETS_PATH, assets)
-    return item
-
-
-def add_asset_file(path: Path) -> dict[str, Any]:
-    return add_asset_bytes(path.name, path.read_bytes())
 
 
 def delete_asset(asset_id: str) -> None:
@@ -256,10 +280,12 @@ def asset_with_path(item: dict[str, Any], extra: dict[str, Any] | None = None) -
 # ------------------------------------------------------------------ Input resolution
 
 
-def resolve_video_inputs(req: dict[str, Any], *, include_tail: bool = True) -> tuple[str, dict[str, list[dict[str, Any]]], str, dict[str, Any] | None]:
+def resolve_video_inputs(req: dict[str, Any], *, include_tail: bool = True,
+                         index: dict[str, dict] | None = None) -> tuple[str, dict[str, list[dict[str, Any]]], str, dict[str, Any] | None]:
     mode = req.get("mode", "ref")
     prompt = str(req.get("prompt") or "")
-    index = {a["id"]: a for a in list_assets()}
+    if index is None:
+        index = {a["id"]: a for a in list_assets()}
     character_id = req.get("character_id")
     if (character_id is not None or req.get("co_star_ids")) and mode != "ref":
         raise ValueError("人物参考仅支持参考生视频模式。")
@@ -270,8 +296,13 @@ def resolve_video_inputs(req: dict[str, Any], *, include_tail: bool = True) -> t
         portrait_ids = {item["id"] for item in people}
         tray_by_kind["image"].extend(asset_with_path(item) for item in people)
         extend_src: dict[str, Any] | None = None
-        for entry in req.get("tray") or []:
-            aid = entry["id"] if isinstance(entry, dict) else str(entry)
+        tray = req.get("tray", [])
+        if not isinstance(tray, list):
+            raise ValueError("请使用素材列表。")
+        for entry in tray:
+            aid = entry.get("id") if isinstance(entry, dict) else entry
+            if not isinstance(aid, str) or not aid:
+                raise ValueError("请检查所选素材的编号。")
             item = index.get(aid)
             if not item:
                 raise ValueError(f"素材库中找不到素材：{aid}")
@@ -286,8 +317,14 @@ def resolve_video_inputs(req: dict[str, Any], *, include_tail: bool = True) -> t
             elif aid not in portrait_ids:
                 tray_by_kind[item["kind"]].append(asset_with_path(item, {"use_audio": use_audio}))
 
+        # Keep the visible number alongside the model slot after @ reordering.
+        for pool in tray_by_kind.values():
+            for number, item in enumerate(pool, 1):
+                item["tray_slot"] = number
         tagged, chosen = replace_mentions(prompt, tray_by_kind, pinned_images=len(people))
         cast.attach(chosen, index)
+        if req.get("segmented") and len(chosen["image"]) > 8:
+            raise ValueError("分段生成最多支持 8 张参考图，需预留一张用于上一段尾帧。")
         if len(chosen["image"]) > (8 if extend_src else 9):
             raise ValueError("参考图片最多 9 张（延伸视频时最多 8 张）。")
         if len(chosen["video"]) > 3:
@@ -529,6 +566,8 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
         raise ValueError("提供分镜时请启用分段生成。")
     seconds = sequence.duration(req) if segmented else clamp_video_seconds(req.get("seconds", 10))
     engine = req.get("engine", "enhanced")  # "enhanced" | "lite"
+    if mode == "ref" and "segment_prompts" not in req and MENTION_RE.search(str(req.get("final_prompt") or "")):
+        raise ValueError("请在主描述中用 @ 选择素材，最终提示词请使用 <Picture 1>、<Video 1>、<Audio 1> 等模型编号。")
     tagged, chosen, task, extend_src = resolve_video_inputs(req, include_tail=not segmented)
 
     if extend_src and engine == "lite":
@@ -905,6 +944,31 @@ def _progress(job: dict[str, Any], stats: dict[str, Any]) -> dict[str, Any]:
     return progress
 
 
+def jobs_revision() -> tuple:
+    """Detect atomic replacements by any studio or CLI process, even for equal-length edits."""
+    try:
+        st = JOBS_PATH.stat()
+    except FileNotFoundError:
+        return (JOBS_PATH,)
+    return (JOBS_PATH, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+_idle_revision: tuple | None = None
+
+
+def _jobs_to_sync() -> list[dict[str, Any]]:
+    """Skip reading the whole history on every idle background poll."""
+    global _idle_revision
+    with STORAGE_LOCK:
+        revision = jobs_revision()
+        if revision == _idle_revision:
+            return []
+        pending = [j for j in _read_jobs() if j["status"] in POLL_STATES]
+        if not pending and revision == jobs_revision():
+            _idle_revision = revision
+        return pending
+
+
 def list_jobs() -> list[dict[str, Any]]:
     """Read a local snapshot. A slow remote endpoint must never block the jobs UI."""
     jobs = _read_jobs()
@@ -1039,7 +1103,7 @@ def _after_clip(job: dict, parts: list[dict]) -> dict:
     if job.get("pause_after_retake"):
         updates.update(status="review", review_reason="retake", review_message="重拍已完成，请选定要保留的版本。")
     elif job.get("review_on_warning") and warning:
-        updates.update(status="review", review_reason="warning", review_message="发现疑似重复或卡帧，请核对后再继续。")
+        updates.update(status="review", review_reason="warning", review_message="画面检查发现异常，请核对后再继续。")
     elif job.get("review"):
         updates.update(status="review")
     elif final:
@@ -1133,7 +1197,8 @@ def _run_sequence(job: dict[str, Any], *, checked: bool = False) -> None:
             # or make an otherwise valid clip unavailable to the user.
             try:
                 previous = [(OUTPUTS_DIR / part["file"], part["frames"]) for part in parts[:idx]]
-                check = continuity.inspect_segment(output, parts[idx]["frames"], previous)
+                check = continuity.inspect_segment(output, parts[idx]["frames"], previous,
+                                                   long_take=bool(job.get("long_take")))
                 if check.get("available"):
                     parts[idx]["continuity"] = check
             except Exception:
@@ -1552,7 +1617,7 @@ def _sync_endpoint(url: str, jobs: list[dict[str, Any]]) -> None:
 def refresh_jobs(job_id: str | None = None, *, background: bool = False) -> list[dict[str, Any]]:
     """One poll per endpoint. The server polls independently, the CLI waits for its job only."""
     groups: dict[str, list[dict[str, Any]]] = {}
-    for job in _read_jobs():
+    for job in _jobs_to_sync():
         if job_id is not None and job["id"] != job_id:
             continue
         if job["status"] in LOCAL_STATES:
@@ -1702,7 +1767,7 @@ def save_output_to_library(job_id: str, *, character: bool = False) -> dict[str,
     family = target["engine"] if target.get("engine") in sd.SD_ENGINES else "h3"
     label = f"{family}_{target.get('task', 'out').lower()}_{short_id}{src.suffix}"
     if not is_image:
-        return add_asset_bytes(label, src.read_bytes())
+        return add_asset_file(src, filename=label)
     if detect_kind(src.name) != "image":
         raise ValueError("该任务的本地成品不是图片。")
 
@@ -1736,4 +1801,4 @@ def save_output_to_library(job_id: str, *, character: bool = False) -> dict[str,
                     save_json(ASSETS_PATH, assets)
         if existing:
             return existing
-        return add_asset_bytes(label, src.read_bytes(), source_job_id=job_id, sd_recipe=recipe)
+        return add_asset_file(src, filename=label, source_job_id=job_id, sd_recipe=recipe)

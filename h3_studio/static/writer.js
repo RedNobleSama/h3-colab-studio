@@ -57,6 +57,7 @@ globalThis.studioWriter = (() => {
 
   function context(kind) {
     // Send only creative fields to the local endpoint. No worker, job or project settings.
+    if (!syncPromptReferences()) throw new Error("请先核对主描述中的素材编号。");
     const invalidNotes = continuityError();
     if (invalidNotes) throw new Error(invalidNotes);
     const {mode, engine, prompt, seconds, aspect, segmented, long_take, continuity_notes, tray, first_id, last_id,
@@ -108,6 +109,7 @@ globalThis.studioWriter = (() => {
       "上方描述" + (clearFinal ? "，并清空旧的最终提示词" : "") + (board ? "，原分镜将保留供核对" : ""),
       ({prompt}) => {
         $("promptInput").value = prompt;
+        syncPromptReferences(true);
         if (clearFinal) $("btnClearFinalPrompt").click();
         updateStoryboardWarning();
         $("promptInput").focus();

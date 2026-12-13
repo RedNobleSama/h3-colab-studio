@@ -41,7 +41,7 @@ function setup(changes = {}) {
   };
   review.addActions(job, actions);
   const dialog = body.children[0];
-  return { button: actions.children[0], calls, dialog, ctx, field: key => dialog.querySelector("[data-review=" + key + "]") };
+  return { button: actions.children[0], actions, calls, dialog, ctx, field: key => dialog.querySelector("[data-review=" + key + "]") };
 }
 
 test("审核后可改用旧版，按服务器的审核版本和文件确认", async () => {
@@ -485,4 +485,25 @@ test("连续性设置随重拍词传给改写服务，末段通过只做本地�
   assert.equal(calls[0].keep_next_prompt, undefined);
   assert.equal(calls[0].disable_director, undefined);
   assert.equal(calls[0].colab_url, undefined);
+});
+
+test("已完成分段任务按需载入衔接总览，关闭时释放临时地址且可转入选择重拍", async () => {
+  const {ctx, actions, dialog} = setup({status: "done", extend: {frames: 24}});
+  const els = {}, calls = [];
+  const $ = ctx.$ = key => els[key] ??= Object.assign(new Element(), {classList: {add() {}, remove() {}}});
+  ctx.AbortController = AbortController;
+  ctx.URL = {createObjectURL: () => "blob:sheet", revokeObjectURL: url => calls.push(url)};
+  ctx.fetch = async url => {
+    calls.push(url);
+    return {ok: true, blob: async () => ({})};
+  };
+  assert.equal(actions.children[1].textContent, "衔接总览");
+  assert.equal(calls.length, 0);
+  await actions.children[1].onclick();
+  assert.equal($("seamsSave").href, "blob:sheet");
+  assert.match($("seamsStatus").textContent, /延伸原片/);
+  $("seamsRetake").onclick();
+  assert.equal(dialog.open, true);
+  assert.equal($("seamsImage").children.length, 0);
+  assert.deepEqual(calls, ["/api/jobs/sample/seams.jpg", "blob:sheet"]);
 });

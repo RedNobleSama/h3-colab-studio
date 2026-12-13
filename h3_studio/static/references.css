@@ -1,0 +1,36 @@
+#checkRefs { margin-left: auto; margin-right: 14px; }
+#checkBatchRefs { margin-left: 6px; }
+.studio-dialog.media-dialog { width: min(560px, 95vw); font-size: 14px; }
+.media-dialog[open] { display: flex; flex-direction: column; max-height: 90dvh; }
+.media-dialog .modal-body { gap: 13px; overscroll-behavior: contain; }
+.media-dialog .muted { line-height: 1.65; font-size: 13px; }
+#refsList { display: grid; gap: 12px; }
+.ref-take { background: var(--inset); border: 1px solid var(--border); border-radius: 12px; padding: 13px; min-width: 0; }
+.ref-take > summary { cursor: pointer; }
+.ref-take > strong, .ref-take > summary { font-size: 13px; font-weight: 600; }
+.refs-ok { color: var(--primary); }
+.refs-warn { color: #ffd390; }
+.ref-take div.refs-warn { margin-top: 7px; font-size: 13px; overflow-wrap: anywhere; }
+.ref-row, .trim-duration { display: flex; gap: 12px; align-items: center; justify-content: space-between; }
+.ref-row, .ref-tail { border-top: 1px solid var(--border); margin-top: 10px; padding-top: 10px; }
+.ref-row .btn-link { flex-shrink: 0; }
+.ref-info { min-width: 0; overflow-wrap: anywhere; }
+.ref-info > * { display: block; }
+.ref-info strong, .ref-tail { color: var(--accent); font-size: 13px; font-weight: 500; }
+.ref-tail, #trimSource { overflow-wrap: anywhere; }
+#trimSource, .trim-duration { font-variant-numeric: tabular-nums; }
+#trimPlayer > * { display: block; width: 100%; border-radius: 10px; }
+#trimPlayer video { max-height: min(30vh, 320px); background: #05090b; }
+.trim-inputs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.trim-inputs > div { display: grid; align-content: start; gap: 6px; }
+.trim-inputs .btn-link { text-align: left; white-space: normal; }
+.trim-inputs input { width: 100%; min-width: 0; }
+#trimError { color: #ffb1aa; }
+#trimError:empty { display: none; }
+#seamsDialog { width: min(930px, 96vw); }
+#seamsImage img { display: block; width: 100%; border-radius: 10px; }
+#seamsSave { text-decoration: none; }
+@media (max-width: 520px) {
+  .media-dialog .modal-body { padding: 12px; }
+  .trim-inputs .btn-link { font-size: 12px; }
+}

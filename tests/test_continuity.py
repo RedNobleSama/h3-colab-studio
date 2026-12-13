@@ -86,3 +86,42 @@ class TestContinuity(unittest.TestCase):
         current = self._clip("original", self.pattern)
         history = [(current, 192)] + [(self.root / "missing.mp4", 192)] * 12
         self.assertEqual(inspect_segment(current, 192, history)["warning"], "")
+
+    def test_long_take_cut_uses_adjacent_retained_frame_only(self) -> None:
+        # The discarded 12 frames already match the next shot.
+        prior = self._clip("padded", "color=red:s=256x192:r=24:d=4.5,"
+                          "drawbox=c=blue:t=fill:enable='gte(n,96)'")
+        current = self._clip("current", "color=blue:s=256x192:r=24:d=4")
+        previous = [(current, 96), (prior, 96)]
+        self.assertEqual(inspect_segment(current, 96, previous)["warning"], "")
+        self.assertEqual(inspect_segment(current, 96, [], long_take=True)["warning"], "")
+        report = inspect_segment(current, 96, previous, long_take=True)
+        self.assertTrue(report["available"])
+        self.assertEqual((report["kind"], report["previous_segment"]), ("cut", 2))
+        self.assertIn("疑似跳切", report["warning"])
+        self.assertEqual(inspect_segment(current, 96, [(prior, 108)], long_take=True)["warning"], "")
+        previous.append((self.root / "missing.mp4", 96))
+        self.assertEqual(inspect_segment(current, 96, previous, long_take=True)["warning"], "")
+
+    def test_long_take_cut_respects_short_render_padding_limit(self) -> None:
+        prior = self._clip("prior", "color=red:s=256x192:r=24:d=4")
+        current = self._clip("current", "color=blue:s=256x192:r=24:d=4")
+        self.assertEqual(inspect_segment(current, 96, [(prior, 102)], long_take=True)["kind"], "cut")
+        self.assertEqual(inspect_segment(current, 96, [(prior, 103)], long_take=True)["warning"], "")
+
+    def test_long_take_ignores_brief_and_fading_flashes(self) -> None:
+        prior = self._clip("prior", "color=red:s=256x192:r=24:d=4")
+        flash = self._clip("flash", "color=red:s=256x192:r=24:d=4,drawbox=c=blue:t=fill:enable='lt(n,3)'")
+        self.assertEqual(inspect_segment(flash, 96, [(prior, 96)], long_take=True)["warning"], "")
+        black = self._clip("black", "color=black:s=256x192:r=24:d=4")
+        fade = self._clip("fade", "color=white:s=256x192:r=24:d=4,fade=t=out:s=0:n=6")
+        self.assertEqual(inspect_segment(fade, 96, [(black, 96)], long_take=True)["warning"], "")
+
+    def test_long_take_distinguishes_a_scene_change_from_continued_motion(self) -> None:
+        first = self._clip("first", self.pattern + ",trim=end_frame=96")
+        second = self._clip("second", self.pattern + ",trim=start_frame=96,setpts=PTS-STARTPTS")
+        previous = [(first, 96)]
+        self.assertEqual(inspect_segment(second, 96, previous, long_take=True)["warning"], "")
+        changed = self._clip("changed", self.pattern + ",trim=start_frame=96,setpts=PTS-STARTPTS,negate")
+        self.assertEqual(inspect_segment(changed, 96, previous, long_take=True)["kind"], "cut")
+        self.assertEqual(inspect_segment(changed, 96, [(changed, 96), *previous], long_take=True)["kind"], "repeat")

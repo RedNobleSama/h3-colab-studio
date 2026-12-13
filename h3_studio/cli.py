@@ -13,7 +13,7 @@ from typing import Any
 
 from PIL import Image
 
-from . import direction, drafts, enhance, jobs, lora_jobs, rewriter, sd, storyboard
+from . import direction, drafts, enhance, jobs, lora_jobs, reference_check, rewriter, sd, storyboard
 from .comfy_client import COMFY, MONITOR
 from .config import OUTPUTS_DIR, PROJECT_ROOT, load_config, save_config
 from .jobs import add_asset_file, refresh_jobs, run_rewrite, submit_image_job, submit_video_job
@@ -274,7 +274,7 @@ def _build_request(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError("指定参考素材或延伸原片时请使用 --mode ref。")
         frames = plan_frames(args.seconds)
         req["segmented"] = True
-        if req.get("auto_direct"):
+        if req.get("auto_direct") and not getattr(args, "check_only", False):
             target = direction.director_target(load_config())
             req["director_consent"] = target
             print(f"已启用 AI 导演。每次衔接会向 {target.get('base_url', 'Gemini')} 的 {target['model']} "
@@ -451,11 +451,16 @@ def _cmd_enhance(args: argparse.Namespace) -> int:
 
 
 def _cmd_video(args: argparse.Namespace) -> int:
+    if args.check_only and args.mode != "ref":
+        raise ValueError("--check-only 用于核对参考视频素材，请使用 --mode ref。")
     req = _build_request(args)
     req.update(
         aspect=args.aspect, resolution=args.resolution, fast=not args.quality,
         intensity=args.intensity, engine="lite" if args.lite else "enhanced", seed=args.seed,
     )
+    if args.check_only:
+        print(json.dumps(reference_check.inspect(req), ensure_ascii=False, indent=2))
+        return 0
     if args.rewrite:
         print("正在使用外部 LLM 规划分镜..." if args.segmented else "正在改写 H3 提示词...", flush=True)
         rw = run_rewrite(req)
@@ -650,6 +655,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_vid = sub.add_parser("video", help="在 Colab 上生成 MiniMax H3 音视频", allow_abbrev=False)
     s_vid.add_argument("--url", help="Colab trycloudflare 地址")
     s_vid.add_argument("--mode", choices=["ref", "frames", "text"], default="ref")
+    s_vid.add_argument("--check-only", action="store_true", help="仅将文件导入本地素材库并核对 ref 模式的引用与时长，输出 JSON，不连接模型或算力端")
     s_vid.add_argument("--prompt", default="")
     s_vid.add_argument("--prompt-file")
     s_vid.add_argument("--rewrite", action="store_true", help="先用 Gemini/OpenAI 改写为 H3 规范英文提示词")
@@ -658,7 +664,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_continuity_options(s_vid)
     review = s_vid.add_mutually_exclusive_group()
     review.add_argument("--review", action="store_true", help="每段都暂停，在网页审核通过后才继续")
-    review.add_argument("--review-on-warning", action="store_true", help="发现疑似卡帧、循环或跨段重复时暂停审核")
+    review.add_argument("--review-on-warning", action="store_true", help="疑似卡帧、循环、重复或连续长镜头出现跳切时暂停审核")
     s_vid.add_argument("--auto-direct", action="store_true",
                        help="同意逐段将剪辑点附近 3 帧、相邻分镜和连续性要求发往当前改写服务调整下一段，可能计费")
     _add_character_options(s_vid)

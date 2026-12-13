@@ -127,29 +127,59 @@ def _match(a: _Clip, b: _Clip, *, loop=False) -> dict | None:
     return best
 
 
-def inspect_segment(path: Path, frames: int, previous: list[tuple[Path, int]]) -> dict:
+def _jump(previous: _Clip, frames: int, current: _Clip) -> bool:
+    """Test an abrupt, persistent visual change at the retained cut."""
+    # The join can clone the last frame of a slightly short render. Never
+    # compare a truncated decode or our sampling limit as if it were the cut.
+    if frames > _LIMIT or frames - len(previous.images) > media._MAX_PAD_FRAMES:
+        return False
+    left, right = previous.images[-_STEP - 1:], current.images[:_STEP + 1]
+    jump = _distance(left[-1], right[0])
+    if jump < 24:
+        return False
+    # A pan or a flash can also change most pixels. Require a much larger
+    # change than the nearby motion and separation lasting a quarter second.
+    for side in (left, right):
+        if any(3 * _distance(a, b) >= jump for a, b in zip(side, side[1:])):
+            return False
+    return all(_distance(a, b) >= 0.65 * jump for a, b in (
+        (left[0], right[0]), (left[-1], right[-1]), (left[0], right[-1]),
+    ))
+
+
+def inspect_segment(path: Path, frames: int, previous: list[tuple[Path, int]], *, long_take: bool = False) -> dict:
     """Inspect a segment without modifying it. Prior clips are in timeline order."""
     current = _read(path, frames)
     clean = {"available": current is not None, "kind": "", "warning": ""}
-    # A still, a slow fade, or an isolated hard cut is not evidence of a fault.
-    if current is None or sum(bool(m) for m in current.motion[::_STEP]) < 4:
+    if current is None:
         return clean
-    frozen = _freeze(current)
-    if frozen:
+    moving = sum(bool(m) for m in current.motion[::_STEP]) >= 4
+    if moving and (frozen := _freeze(current)):
         return frozen
 
+    # A still is not a freeze, but two different stills can reveal a jump.
+    # Give the more specific repeat/loop warnings priority over a jump.
+    if not moving and not long_take:
+        return clean
+    history = _HISTORY if moving else 1
+    fallback = clean
     # Reuse earlier decodes in the same process and limit cold-cache work after restart.
     deadline = time.monotonic() + 4
-    for idx in reversed(range(max(0, len(previous) - _HISTORY), len(previous))):
+    for idx in reversed(range(max(0, len(previous) - history), len(previous))):
         if time.monotonic() > deadline:
             break
         prior = _read(*previous[idx])
-        if prior is not None and (hit := _match(current, prior)):
+        if prior is None:
+            continue
+        if moving and (hit := _match(current, prior)):
             seconds = hit["seconds"]
             return dict(available=True, kind="repeat", seconds=seconds, previous_segment=idx + 1,
                         warning=f"约 {seconds:.1f} 秒的画面和动作与第 {idx + 1} 段高度相似，请检查是否重复。")
-    if cycle := _match(current, current, loop=True):
+        if long_take and idx == len(previous) - 1 and _jump(prior, previous[idx][1], current):
+            fallback = dict(available=True, kind="cut", previous_segment=idx + 1,
+                            warning=f"与第 {idx + 1} 段衔接处疑似跳切，请对比上一段末帧和本段首帧。")
+    if moving and (cycle := _match(current, current, loop=True)):
         period = round(cycle["shift"] / FPS, 2)
         return dict(available=True, kind="loop", period_seconds=period,
                     warning=f"画面和动作约每 {period:.2f} 秒重复一次，请检查是否出现循环。")
-    return clean
+    return fallback

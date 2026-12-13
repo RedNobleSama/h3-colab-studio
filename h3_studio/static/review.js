@@ -452,6 +452,40 @@
     dialog.showModal();
   }
 
+  async function showSheet(job) {
+    const dialog = $("seamsDialog"), status = $("seamsStatus"), save = $("seamsSave");
+    const controller = new AbortController();
+    let url;
+    status.textContent = "正在本机提取各段剪辑点的画面…";
+    save.classList.add("hidden");
+    $("seamsImage").replaceChildren();
+    $("seamsRetake").onclick = () => { dialog.close(); open(job); };
+    dialog.onclose = () => {
+      controller.abort();
+      if (url) URL.revokeObjectURL(url);
+      $("seamsImage").replaceChildren();
+      save.removeAttribute("href");
+    };
+    dialog.showModal();
+    try {
+      const res = await fetch("/api/jobs/" + encodeURIComponent(job.id) + "/seams.jpg", {signal: controller.signal});
+      if (!res.ok) throw new Error((await res.json()).error || "无法提取衔接画面。");
+      const blob = await res.blob();
+      if (controller.signal.aborted || !dialog.open) return;
+      const image = document.createElement("img");
+      image.alt = "逐行对照前一段最后一帧和下一段第一帧";
+      url = URL.createObjectURL(blob);
+      image.src = save.href = url;
+      save.download = job.id + "-seams.jpg";
+      save.classList.remove("hidden");
+      $("seamsImage").appendChild(image);
+      status.textContent = "左边是上一段结尾，右边是下一段开头。时间按成片计算。" +
+        (job.extend ? "已计入延伸原片的时长，仅列出新生成段落之间的衔接。" : "");
+    } catch (e) {
+      if (!controller.signal.aborted) status.textContent = e.message;
+    }
+  }
+
   function addActions(job, actions) {
     if (!job.segmented || !job.segments?.length) return;
     if (job.parent_id) {
@@ -477,6 +511,13 @@
       return;
     }
     actions.appendChild(button);
+    if (job.status === "done" && job.segments.length > 1) {
+      const sheet = document.createElement("button");
+      sheet.className = "btn btn-sm btn-secondary";
+      sheet.textContent = "衔接总览";
+      sheet.onclick = () => showSheet(job);
+      actions.appendChild(sheet);
+    }
   }
 
   window.studioReview = { init, addActions };

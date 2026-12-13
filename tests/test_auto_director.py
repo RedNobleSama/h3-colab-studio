@@ -125,6 +125,19 @@ class TestAutoDirector(StudioTestCase):
         self.assertNotIn("auto_direct", new)
         self.assertNotIn("director_target", new)
 
+    def test_long_take_cut_pause_precedes_next_director_and_gpu_request(self):
+        jump = {"available": True, "kind": "cut", "warning": "疑似跳切", "previous_segment": 1}
+        self.inspect.side_effect = [CLEAN, jump]
+        first = self.submit(long_take=True, review_on_warning=True)
+        second = self.poll(first)
+        paused = self.poll(second)
+        self.assertEqual((paused["status"], paused["review_reason"]), ("review", "warning"))
+        self.assertEqual(paused["segments"][1]["continuity"], jump)
+        self.assertTrue(self.inspect.call_args.kwargs["long_take"])
+        self.assertEqual(len(self.inspect.call_args.args[2]), 1)
+        self.assertEqual(self.remote.queue_prompt.call_count, 2)
+        self.llm.assert_called_once()
+
     def test_warning_pauses_before_either_service_and_retake_keeps_warning_mode(self):
         self.inspect.side_effect = [WARNING, CLEAN, CLEAN, WARNING]
         first = self.poll(self.submit(review_on_warning=True))

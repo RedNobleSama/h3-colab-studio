@@ -25,6 +25,10 @@ class Element {
   click() { this.onclick?.(); }
   showModal() { this.open = true; }
   close() { this.open = false; this.onclose?.(); }
+  pause() { this.playing = false; }
+  play() { this.playing = true; }
+  load() {}
+  removeAttribute(key) { delete this[key]; }
   addEventListener(event, handler) { this["on" + event] = handler; }
   querySelector(selector) {
     return this.children.find(child => child.tagName === selector) || (this[selector] ??= new Element());
@@ -54,7 +58,7 @@ class Element {
   set innerHTML(markup) { this.markup = markup; this.children = []; }
 }
 
-async function studio({workspace = false, assets = [], cache = new Map()} = {}) {
+async function studio({workspace = false, assets = [], cache = new Map(), references = false} = {}) {
   const elements = {};
   const $ = (id) => elements[id] ??= new Element();
   function createElement(tagName) {
@@ -104,6 +108,7 @@ async function studio({workspace = false, assets = [], cache = new Map()} = {}) 
   }
   vm.runInContext(fs.readFileSync(path.join(__dirname, "../h3_studio/static/studio.js"), "utf8"), ctx);
   vm.runInContext(fs.readFileSync(path.join(__dirname, "../h3_studio/static/writer.js"), "utf8"), ctx);
+  if (references) vm.runInContext(fs.readFileSync(path.join(__dirname, "../h3_studio/static/references.js"), "utf8"), ctx);
   vm.runInContext(source, ctx);
   await new Promise(setImmediate);
   calls.length = 0;
@@ -474,6 +479,7 @@ test("手动分镜按原描述的首次引用顺序编号，并保留原始素�
   setUrl("https://worker.invalid");
   enableSegments(ctx, $, 16);
   state.tray = ["a", "b", "v", "s"].map((id) => ({ id }));
+  state.assets = state.tray.map(({id}, i) => ({id, kind: ["image", "image", "video", "audio"][i]}));
   const original = "@图片2 @音频1 @图片1 @Image2 @视频1";
   $("promptInput").value = original;
   $("btnManualStoryboard").onclick();
@@ -1505,6 +1511,7 @@ test("描述按行直接提交，参考标签按全文映射，手动分镜保�
   const {ctx, $, state, setUrl, calls, responses} = await studio();
   setUrl("https://worker.invalid");
   state.tray = [{id:"a"}, {id:"b"}];
+  state.assets = state.tray.map(({id}) => ({id, kind: "image"}));
   $("promptInput").value = "@图片2 入场\n@图片1 打招呼\n@图片2 坐下";
   ctx.syncSecondsUI(30);
   $("reviewInput").checked = true;
@@ -1702,6 +1709,7 @@ test("分段审核三选一，改为短片、Lite 或生图时不夹带连续镜
   assert.equal(payload().continuity_notes, "右手端杯\n侧面来光。");
   toggleControl($, "longTakeInput");
   assert.match($("continuitySummary").textContent, /已填要求/);
+  assert.match($("reviewHint").textContent, /跳切/);
   responses["/api/generate/video"] = {job:{}};
   await ctx.doGenerate();
   assert.equal(calls[0].body.long_take, true);
@@ -1952,4 +1960,292 @@ test("恢复自动导演会提示额外费用，重拍段下载后先停下供�
   await action("重试下载").onclick();
   assert.equal(notices.length, 2);
   assert.ok(calls.some(c => c.url === "/api/jobs/lost/retry"));
+});
+
+test("任务轮询复用 ETag，未变化时不读响应体、不重绘，隐藏页面暂停轮询", async () => {
+  const { ctx, state, $ } = await studio();
+  const sent = [];
+  let renders = 0, parsed = 0;
+  const render = ctx.renderJobs;
+  ctx.renderJobs = () => { ++renders; render(); };
+  ctx.fetch = async (url, options) => {
+    assert.equal(url, "/api/jobs");
+    const tag = options.headers["If-None-Match"];
+    sent.push(tag);
+    if (tag) return { status: 304, ok: false, async json() { ++parsed; } };
+    return {
+      ok: true, status: 200, headers: { get: () => '"v1"' },
+      async json() { ++parsed; return { jobs: [{ id: "done", status: "done" }] }; },
+    };
+  };
+  await ctx.loadJobs();
+  const saved = state.jobs;
+  await ctx.loadJobs(true);
+  assert.equal(state.jobs, saved);
+  assert.equal(parsed, 1);
+  assert.equal(renders, 1);
+  assert.equal($("jobsCount").textContent, "1 条记录");
+  ctx.document.hidden = true;
+  await ctx.loadJobs(true);
+  await ctx.loadJobs();
+  assert.equal(renders, 2);
+  assert.deepEqual(sent, [undefined, '"v1"', undefined]);
+});
+
+test("轮询中触发主动刷新时补一次完整读取，失败后不留过期状态", async () => {
+  const { ctx, $ } = await studio();
+  const sent = [];
+  let finish;
+  ctx.fetch = async (_url, options) => {
+    sent.push(options.headers["If-None-Match"]);
+    if (sent.length === 2) return new Promise(resolve => { finish = resolve; });
+    if (sent.length === 4) throw new Error("offline");
+    return { ok: true, headers: { get: () => '"v2"' }, json: async () => ({ jobs: [] }) };
+  };
+  await ctx.loadJobs();
+  const polling = ctx.loadJobs(true);
+  await ctx.loadJobs();
+  await ctx.loadJobs();
+  assert.equal(sent.length, 2);
+  finish({ status: 304, ok: false });
+  await polling;
+  assert.deepEqual(sent, [undefined, '"v2"', undefined]);
+  await ctx.loadJobs(true);
+  assert.match($("jobsCount").textContent, /刷新失败/);
+  await ctx.loadJobs(true);
+  assert.deepEqual(sent.slice(-2), ['"v2"', undefined]);
+  assert.equal($("jobsCount").textContent, "0 条记录");
+});
+
+const refsApi = "/api/references/check";
+const videoApi = "/api/generate/video";
+
+function mockReport(warning = false) {
+  return {max_files: 12, max_seconds: 15, takes: [{
+    peak_files: 2, durations: {video: 19}, warnings: warning ? ["建议减少至少 4 秒。"] : [],
+    references: [
+      {id: "v", name: "a.mp4", label: "<Video 1>", tag: "@视频2", kind: "video", seconds: 12},
+      {id: "b", name: "b.mp4", label: "<Video 2>", tag: "@视频1", kind: "video", seconds: 7},
+    ],
+  }]};
+}
+
+async function referenceStudio() {
+  const v = {id: "v", kind: "video", name: "a.mp4", file: "v_a.mp4", duration: 12};
+  const b = {id: "b", kind: "video", name: "b.mp4", file: "b_b.mp4", duration: 7};
+  const env = await studio({workspace: true, references: true, assets: [v, b]});
+  const {ctx, $, state, setUrl, responses} = env;
+  ctx.confirm = () => true;
+  setUrl("https://worker.invalid");
+  state.tray = [{id: "b"}, {id: "v"}];
+  $("promptInput").value = "@视频2 接 @视频1";
+  ctx.renderTray();
+  responses[refsApi] = mockReport(true);
+  responses[videoApi] = {job: {task: "Ref2VA"}};
+  return env;
+}
+
+test("断开算力也能预览实际引用，核对时只发送本地所需字段", async () => {
+  const {calls, $, setUrl} = await referenceStudio();
+  setUrl("");
+  $("finalPromptInput").value = "private final prompt";
+  const preview = $("checkRefs").onclick();
+  await new Promise(setImmediate);
+  assert.equal($("refsDialog").open, true);
+  assert.equal($("refsSubmit").classList.contains("hidden"), true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, refsApi);
+  assert.equal(calls[0].body.prompt, "@视频2 接 @视频1");
+  assert.equal(calls[0].body.final_prompt, undefined);
+  assert.equal(calls[0].body.colab_url, undefined);
+  const row = $("refsList").children[0].children[2];
+  assert.equal(row.children[0].children[0].textContent, "@视频2 → <Video 1>");
+  $("refsDialog").close();
+  await preview;
+  assert.equal(calls.length, 1);
+});
+
+test("超限时先核对，关闭即取消，确认后仅提交一次", async () => {
+  const {ctx, calls, $} = await referenceStudio();
+  for (const accept of [false, true]) {
+    calls.length = 0;
+    const pending = ctx.doGenerate();
+    await new Promise(setImmediate);
+    assert.equal($("refsDialog").open, true);
+    assert.equal($("refsSubmit").classList.contains("hidden"), false);
+    await ctx.doGenerate();
+    assert.deepEqual(calls.map(c => c.url), [refsApi]);
+    if (accept) $("refsSubmit").onclick();
+    else $("refsDialog").close();
+    await pending;
+    assert.equal(calls.filter(c => c.url === videoApi).length, Number(accept));
+    assert.equal($("btnGenerate").disabled, false);
+  }
+});
+
+test("核对期间更换算力地址或素材时不会误发，预检失败也不上传", async () => {
+  const {ctx, calls, state, responses, setUrl} = await referenceStudio();
+  let finish;
+  responses[refsApi] = new Promise(resolve => { finish = resolve; });
+  const pending = ctx.doGenerate();
+  setUrl("https://other.invalid");
+  finish(mockReport());
+  await pending;
+  responses[refsApi] = () => { state.tray.pop(); return mockReport(); };
+  await ctx.doGenerate();
+  state.tray.push({id: "v"});
+  responses[refsApi] = {ok: false, error: "素材不存在"};
+  await ctx.doGenerate();
+  assert.deepEqual(calls.map(c => c.url), [refsApi, refsApi, refsApi]);
+  responses[refsApi] = mockReport();
+  await ctx.doGenerate();
+  assert.equal(calls.find(c => c.url === videoApi).body.colab_url, "https://other.invalid");
+});
+
+test("从提示进入截取会取消上传，按可用时长预填，显式替换延续批量编号", async () => {
+  const {ctx, calls, $, responses, state} = await referenceStudio();
+  $("videoTakes").value = "@视频1\n@视频2";
+  ctx.syncTakeReferences();
+  const pending = ctx.doGenerate();
+  await new Promise(setImmediate);
+  $("refsList").children[0].children[2].children[1].onclick({stopPropagation() {}});
+  await pending;
+  assert.equal($("trimDialog").open, true);
+  assert.equal($("trimEnd").value, "8");
+  assert.equal($("trimReplace").checked, false);
+  const player = $("trimPlayer").children[0];
+  player.currentTime = 2;
+  $("trimSetStart").onclick();
+  assert.equal($("trimStart").value, "2");
+  await $("trimPlay").onclick();
+  assert.equal(player.playing, true);
+  player.currentTime = 8.1;
+  player.ontimeupdate();
+  assert.equal(player.playing, false);
+  $("trimEnd").value = 3;
+  $("trimEnd").oninput();
+  assert.equal($("trimSave").disabled, true);
+  $("trimEnd").value = 8;
+  $("trimEnd").oninput();
+  $("trimReplace").checked = true;
+  const url = "/api/assets/v/trim";
+  responses[url] = {asset: {id: "new", file: "new.mp4", name: "new", kind: "video", duration: 6}};
+  await Promise.all([$("trimSave").onclick(), $("trimSave").onclick()]);
+  assert.deepEqual(calls.map(c => c.url), [refsApi, url]);
+  assert.deepEqual(calls.at(-1).body, {start: 2, end: 8});
+  assert.equal(state.assets.length, 3);
+  assert.equal(state.tray[1].id, "new");
+  assert.equal(state.takeRefs.Video[1], "new");
+  assert.equal($("videoTakes").value, "@视频1\n@视频2");
+  assert.equal(ctx.syncTakeReferences(), true);
+  assert.equal(player.src, undefined);
+});
+
+test("人物声音不自动替换，截取失败保留范围可重试", async () => {
+  const {ctx, $, state, responses} = await referenceStudio();
+  const sound = {id: "a", name: "voice.wav", file: "voice.wav", kind: "audio", duration: 19};
+  const portrait = {id: "hero", kind: "image", name: "hero", character_profile: {name: "A", voice_id: "a"}};
+  state.assets = [sound, portrait];
+  state.characterId = portrait.id;
+  state.tray = [{id: "a"}];
+  ctx.renderAssets();
+  $("assetList").children[0].children[0].onclick({stopPropagation() {}});
+  assert.equal($("trimReplaceRow").classList.contains("hidden"), true);
+  assert.equal($("trimEnd").value, "15");
+  $("trimReplace").checked = true;
+  const url = "/api/assets/a/trim";
+  responses[url] = {ok: false, error: "文件不可读"};
+  await $("trimSave").onclick();
+  assert.equal($("trimError").textContent, "文件不可读");
+  assert.equal($("trimDialog").open, true);
+  assert.equal($("trimSave").disabled, false);
+  responses[url] = {asset: {...sound, id: "new", duration: 15}};
+  await $("trimSave").onclick();
+  assert.equal($("trimDialog").open, false);
+  assert.equal(state.tray[0].id, "a");
+  assert.equal(portrait.character_profile.voice_id, "a");
+});
+
+test("批量引用按行检查，单条警告取消整批，预检通过后原样提交", async () => {
+  const {calls, $, responses} = await referenceStudio();
+  $("videoTakes").value = "  @视频2\n\n  全部素材 ";
+  const report = mockReport();
+  report.takes.push(mockReport(true).takes[0]);
+  responses[refsApi] = report;
+  const queued = $("queueVideos").onclick();
+  await new Promise(setImmediate);
+  assert.equal($("refsList").children.length, 2);
+  assert.equal($("refsList").children[1].open, true);
+  assert.deepEqual(calls[0].body.prompts, ["@视频2", "全部素材"]);
+  assert.equal(calls[0].body.prompt, undefined);
+  $("refsDialog").close();
+  await queued;
+  assert.equal(calls.length, 1);
+  responses[refsApi].takes[1].warnings = [];
+  responses[videoApi + "s"] = {jobs: [{}, {}]};
+  await $("queueVideos").onclick();
+  assert.deepEqual(calls.find(c => c.url === videoApi + "s").body.prompts, calls[0].body.prompts);
+});
+
+test("主描述按 ID 调整编号，移除后拦住生成和改写，重新选回可修复", async () => {
+  const {ctx, $, state, calls} = await referenceStudio();
+  $("promptInput").value = "跟随 @Video 2";
+  $("promptInput").oninput();
+  const extend = $("trayItems").children[0].querySelector('input[type="checkbox"]');
+  extend.checked = true;
+  extend.onchange();
+  assert.equal($("promptInput").value, "跟随 @Video 1");
+  $("trayItems").children[1].querySelector(".btn-icon").onclick();
+  assert.equal($("promptRefsWarning").classList.hidden, false);
+  assert.match($("promptRefsIssue").textContent, /@Video 1/);
+  const unextend = $("trayItems").children[0].querySelector('input[type="checkbox"]');
+  unextend.checked = false;
+  unextend.onchange();
+  assert.equal($("promptRefsWarning").classList.hidden, false);
+  await ctx.doGenerate();
+  await ctx.doRewrite();
+  await $("writeIdea").onclick();
+  await $("checkRefs").onclick();
+  assert.equal(calls.length, 0);
+  ctx.onAssetClick(state.assets.find(a => a.id === "v"));
+  assert.equal($("promptInput").value, "跟随 @Video 2");
+  assert.equal($("promptRefsWarning").classList.hidden, true);
+});
+
+test("主描述保留未解决的引用，重开项目和切换模式不会悄悄替换素材", async () => {
+  const {ctx, $, calls, responses} = await referenceStudio();
+  localProjects(responses);
+  $("promptInput").value = "放大 @视频1";
+  $("promptInput").oninput();
+  $("trayItems").children[0].querySelector(".btn-icon").onclick();
+  $("projectName").value = "素材检查";
+  await $("saveProject").onclick();
+  $("newProject").click();
+  $("projectSelect").value = "abc";
+  await $("projectSelect").onchange();
+  ctx.setMode("image");
+  ctx.setMode("ref");
+  calls.length = 0;
+  await ctx.doGenerate();
+  assert.equal(calls.length, 0);
+  assert.equal($("promptRefsWarning").classList.hidden, false);
+  ctx.confirm = () => false;
+  $("relinkPrompt").click();
+  assert.equal($("promptRefsWarning").classList.hidden, false);
+  ctx.confirm = () => true;
+  $("relinkPrompt").click();
+  assert.equal($("promptRefsWarning").classList.hidden, true);
+  responses[refsApi] = mockReport();
+  await ctx.doGenerate();
+  assert.deepEqual(calls.find(c => c.url === videoApi).body.tray.map(t => t.id), ["v"]);
+});
+
+test("单段最终提示词包含未转换的 @ 标签时不上传其他素材", async () => {
+  const {ctx, $, calls} = await referenceStudio();
+  $("promptInput").value = "";
+  $("finalPromptInput").value = "match @视频2";
+  await ctx.doGenerate();
+  assert.equal(calls.length, 0);
+  assert.equal($("finalPromptDetails").open, true);
+  assert.equal($("finalPromptInput").focused, true);
 });

@@ -96,8 +96,8 @@ def _submit_candidates(requests: list[dict[str, Any]]) -> dict[str, Any]:
     return {"job": submitted[0], "jobs": submitted}
 
 
-def submit_videos(req: dict[str, Any]) -> dict[str, Any]:
-    """Queue independent takes with one cast and one worker, in the order supplied."""
+def video_prompts(req: dict[str, Any]) -> list[str]:
+    """Use the same independent lines for local reference checks and submission."""
     if not isinstance(req, dict):
         raise ValueError("批量视频请求必须是 JSON 对象。")
     prompts = req.get("prompts")
@@ -107,13 +107,19 @@ def submit_videos(req: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("请提供 2–8 条独立视频描述。")
     if req.get("mode") not in ("ref", "text", "frames") or req.get("segmented") or req.get("review") or "segment_prompts" in req:
         raise ValueError("独立视频批量模式不支持自动分段和逐段审核。")
+    return [text.strip() for text in prompts]
+
+
+def submit_videos(req: dict[str, Any]) -> dict[str, Any]:
+    """Queue independent takes with one cast and one worker, in the order supplied."""
+    prompts = video_prompts(req)
     if not isinstance(req.get("colab_url"), str) or not req["colab_url"].strip():
         raise ValueError("请先指定本批视频的算力地址。")
     if req.get("final_prompt"):
         raise ValueError("请直接使用每条视频的独立描述。")
     params = {k: v for k, v in req.items() if k != "prompts"}
     group = uuid.uuid4().hex
-    requests = [dict(params, prompt=p.strip(), seed=seed) for p, seed in zip(prompts, _seeds(req.get("seed", -1), len(prompts)))]
+    requests = [dict(params, prompt=p, seed=seed) for p, seed in zip(prompts, _seeds(req.get("seed", -1), len(prompts)))]
     for item in requests:
         jobs.resolve_video_inputs(item, include_tail=False)
     submitted = []

@@ -14,6 +14,12 @@ from PIL import Image, ImageOps
 
 from .config import AUDIO_EXT, FPS, IMAGE_EXT, VIDEO_EXT
 
+# Restrict user-supplied clips to the library's containers, never playlists.
+LOCAL_MEDIA_OPTIONS = (
+    "-protocol_whitelist", "file", "-format_whitelist",
+    "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,wav,mp3,flac,ogg,aac",
+)
+
 # Allow a small discrepancy at the cut, never a long synthetic still.
 _MAX_PAD_FRAMES = FPS // 4
 
@@ -76,7 +82,7 @@ def _rate(value: str | None) -> float:
         return 0.0
 
 
-def _video_duration(path: Path, stream: dict[str, Any]) -> float | None:
+def _video_duration(path: Path, stream: dict[str, Any], options: tuple[str, ...] = ()) -> float | None:
     if seconds := _duration(stream):
         return seconds
     # Matroska often stores the end timestamp as a per-track tag instead
@@ -94,7 +100,7 @@ def _video_duration(path: Path, stream: dict[str, Any]) -> float | None:
     # or keeping every packet in memory. B-frames can arrive out of order.
     rate = _rate(stream.get("avg_frame_rate")) or _rate(stream.get("r_frame_rate"))
     first, last = math.inf, -math.inf
-    cmd = [ffprobe_exe(), "-v", "error", "-select_streams", "V:0", "-show_entries",
+    cmd = [ffprobe_exe(), "-v", "error", *options, "-select_streams", "V:0", "-show_entries",
            "packet=pts_time,duration_time", "-of", "csv=p=0", str(path)]
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as proc:
         for line in proc.stdout:
@@ -110,7 +116,7 @@ def _video_duration(path: Path, stream: dict[str, Any]) -> float | None:
     return None
 
 
-def probe_media(path: Path, kind: str, *, timing: bool = False) -> dict[str, Any]:
+def probe_media(path: Path, kind: str, *, timing: bool = False, local_only: bool = False) -> dict[str, Any]:
     info: dict[str, Any] = {"width": None, "height": None, "duration": None, "has_audio": False}
     if kind == "image":
         with Image.open(path) as im:
@@ -118,9 +124,11 @@ def probe_media(path: Path, kind: str, *, timing: bool = False) -> dict[str, Any
             info["width"], info["height"] = im.size
         return info
 
+    options = LOCAL_MEDIA_OPTIONS if local_only else ()
     cmd = [
         ffprobe_exe(),
         "-v", "error",
+        *options,
         "-print_format", "json",
         "-show_format",
         "-show_streams",
@@ -136,7 +144,7 @@ def probe_media(path: Path, kind: str, *, timing: bool = False) -> dict[str, Any
             info["height"] = stream.get("height")
             if kind == "video":
                 # A longer audio track should not turn into frozen frames at the cut.
-                info["duration"] = _video_duration(path, stream)
+                info["duration"] = _video_duration(path, stream, options)
                 if timing:
                     nominal = _rate(stream.get("r_frame_rate"))
                     avg = _rate(stream.get("avg_frame_rate"))
@@ -195,26 +203,20 @@ def make_thumbnail(src_path: Path, kind: str, dest_path: Path, max_side: int = 3
             im.save(dest_path, format="JPEG", quality=85)
         return True
     if kind == "video":
+        # The thumbnail filter buffers a batch of frames. Bound both sides of
+        # each frame first, including portrait phone footage and fallback images.
+        scale = (f"scale='min({max_side},iw)':'min({max_side},ih)':"
+                 "force_original_aspect_ratio=decrease:force_divisible_by=2")
         cmd = [
-            ffmpeg_exe(), "-y", "-loglevel", "error",
-            "-i", str(src_path),
-            "-vf", f"thumbnail,scale='min({max_side},iw)':-2",
-            "-frames:v", "1",
-            str(dest_path),
+            ffmpeg_exe(), "-nostdin", "-y", "-loglevel", "error", *LOCAL_MEDIA_OPTIONS,
+            "-threads", "2", "-filter_threads", "1", "-i", str(src_path),
+            "-map", "0:V:0", "-frames:v", "1", "-threads:v", "1",
         ]
-        try:
-            subprocess.run(cmd, check=True, capture_output=True)
-            return dest_path.is_file()
-        except subprocess.CalledProcessError:
-            # Fallback to very first frame
-            cmd_fb = [
-                ffmpeg_exe(), "-y", "-loglevel", "error",
-                "-i", str(src_path),
-                "-frames:v", "1",
-                str(dest_path),
-            ]
-            subprocess.run(cmd_fb, check=False, capture_output=True)
-            return dest_path.is_file()
+        for filters in (f"{scale},thumbnail", scale):
+            result = subprocess.run([*cmd, "-vf", filters, str(dest_path)], capture_output=True)
+            if result.returncode == 0 and dest_path.is_file() and dest_path.stat().st_size:
+                return True
+            dest_path.unlink(missing_ok=True)
     return False
 
 

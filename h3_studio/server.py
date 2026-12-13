@@ -1,6 +1,7 @@
 """Local HTTP server for H3 Colab Studio Web Console & REST API."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import mimetypes
@@ -13,8 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import cut_preview, drafts, enhance, lora_jobs, postprocess
-from . import projects
+from . import clips, cut_preview, drafts, enhance, lora_jobs, postprocess, projects, reference_check
 from .batch import submit_images, submit_videos, submit_views
 from .comfy_client import COMFY, MONITOR, ComfyError
 from .config import (
@@ -29,11 +29,13 @@ from .config import (
     save_config,
 )
 from .jobs import (
+    POLL_STATES,
     _get_job,
-    add_asset_bytes,
+    add_asset_stream,
     cancel_job,
     delete_asset,
     delete_job,
+    jobs_revision,
     list_assets,
     list_jobs,
     recover_jobs,
@@ -54,6 +56,7 @@ from .rewriter import guides_status, sync_official_guides, test_provider
 RANGE_RE = re.compile(r"bytes=(\d+)-(\d*)")
 LOG = logging.getLogger(__name__)
 _last_url_update = 0
+_idle_jobs_tag: tuple[tuple, str] | None = None
 
 
 def _save_config(patch: dict[str, Any], *, started: int | None = None) -> dict[str, Any]:
@@ -95,6 +98,35 @@ class StudioHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(raw)
+
+    def _send_jobs(self) -> None:
+        """Cache only the validator. Live progress and ETA can change without a disk write."""
+        global _idle_jobs_tag
+        tags = {s.strip().removeprefix("W/") for s in self.headers.get("If-None-Match", "").split(",")}
+        revision = jobs_revision()
+        connected = MONITOR.connected
+        key = (revision, connected)
+        cached = _idle_jobs_tag
+        if cached and cached[0] == key and cached[1] in tags:
+            tag, raw = cached[1], None
+        else:
+            records = list_jobs()
+            payload = {"ok": True, "jobs": records, "ws_connected": connected}
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            tag = '"' + hashlib.sha256(raw).hexdigest() + '"'
+            if not any(j["status"] in POLL_STATES for j in records) and revision == jobs_revision():
+                _idle_jobs_tag = (key, tag)
+            if tag in tags or "*" in tags:
+                raw = None
+        self.send_response(HTTPStatus.NOT_MODIFIED if raw is None else HTTPStatus.OK)
+        self.send_header("ETag", tag)
+        self.send_header("Cache-Control", "no-store")
+        if raw is not None:
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        if raw is not None:
+            self.wfile.write(raw)
 
     def _send_error(self, message: str, status: int = 400) -> None:
         self._send_json({"ok": False, "error": message}, status=status)
@@ -227,17 +259,20 @@ class StudioHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "assets": list_assets()})
                 return
             if path == "/api/jobs":
-                self._send_json({"ok": True, "jobs": list_jobs(), "ws_connected": MONITOR.connected})
+                self._send_jobs()
                 return
 
-            match = re.fullmatch(r"/api/jobs/([^/]+)/cut-preview", path)
+            match = re.fullmatch(r"/api/jobs/([^/]+)/(cut-preview|seams\.jpg)", path)
             if match:
                 try:
-                    query = urllib.parse.parse_qs(parsed.query, strict_parsing=True, max_num_fields=3)
-                    if set(query) != {"index", "file", "slot"} or not re.fullmatch(r"[0-9]{1,3}", query["index"][0]):
-                        raise ValueError("请选择分段及其版本。")
                     job = _get_job(urllib.parse.unquote(match.group(1)))
-                    image = cut_preview.render(job, int(query["index"][0]), query["file"][0], query["slot"][0])
+                    if match.group(2) == "seams.jpg":
+                        image = cut_preview.sheet(job)
+                    else:
+                        query = urllib.parse.parse_qs(parsed.query, strict_parsing=True, max_num_fields=3)
+                        if set(query) != {"index", "file", "slot"} or not re.fullmatch(r"[0-9]{1,3}", query["index"][0]):
+                            raise ValueError("请选择分段及其版本。")
+                        image = cut_preview.render(job, int(query["index"][0]), query["file"][0], query["slot"][0])
                 except ValueError as exc:
                     self._send_error(str(exc), status=400)
                     return
@@ -259,17 +294,29 @@ class StudioHandler(BaseHTTPRequestHandler):
 
         try:
             if path == "/api/assets/upload":
-                length = int(self.headers.get("Content-Length") or 0)
-                if length <= 0:
-                    self._send_error("空文件")
-                    return
-                raw_name = urllib.parse.unquote(self.headers.get("X-Filename") or "upload.png")
-                data = self.rfile.read(length)
-                item = add_asset_bytes(raw_name, data)
+                try:
+                    lengths = self.headers.get_all("Content-Length", [])
+                    if (len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0])
+                            or "Transfer-Encoding" in self.headers):
+                        raise ValueError("请提供明确的素材文件大小。")
+                    raw_name = urllib.parse.unquote(self.headers.get("X-Filename") or "upload.png")
+                    item = add_asset_stream(raw_name, self.rfile, int(lengths[0]))
+                except Exception:
+                    # A rejected or interrupted body must never be parsed as the next request.
+                    self.close_connection = True
+                    raise
                 self._send_json({"ok": True, "asset": item})
                 return
 
             body = self._read_json()
+            if path == "/api/references/check":
+                self._send_json({"ok": True, **reference_check.inspect(body)})
+                return
+            m = re.fullmatch(r"/api/assets/([^/]+)/trim", path)
+            if m:
+                asset = clips.trim(urllib.parse.unquote(m.group(1)), body)
+                self._send_json({"ok": True, "asset": asset})
+                return
             if path == "/api/training/check":
                 self._send_json({"ok": True, **lora_jobs.check(body)})
                 return

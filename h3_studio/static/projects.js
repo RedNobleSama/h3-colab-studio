@@ -19,7 +19,7 @@ globalThis.studioProjects = (() => {
       version: 1, mode: state.mode, media, prompts,
       values: Object.fromEntries(fields.map(key => [key, $(key).value])),
       characterId: state.characterId, coStarIds: state.coStarIds,
-      takeRefs: state.takeRefs,
+      takeRefs: state.takeRefs, promptRefs: state.promptRefs,
       firstId: state.firstId, lastId: state.lastId, videoAspectSelected: state.videoAspectSelected,
       segmented: state.segmented, review: $("reviewInput").checked, storyboard: state.storyboard,
       reviewOnWarning: $("reviewWarningInput").checked, longTake: $("longTakeInput").checked,
@@ -80,6 +80,7 @@ globalThis.studioProjects = (() => {
     $("videoBatch").open = !!values.videoTakes;
     // A legacy project with deleted assets no longer has a trustworthy slot order.
     state.takeRefs = data.takeRefs ?? (lost.size && values.videoTakes ? {} : null);
+    state.promptRefs = data.promptRefs ?? (lost.size && media.get("video")?.prompt ? {} : null);
     $("projectName").value = name || "";
     state.mode = data.mode;
     state.characterId = exists(data.characterId) ? data.characterId : null;
@@ -209,18 +210,25 @@ globalThis.studioProjects = (() => {
     if (prompts.length < 2 || prompts.length > 8) return toast("每行一条，最多 8 条，至少 2 条。", "err");
     if (!confirm(`仅按下方各行描述提交 ${prompts.length} 条独立视频？每条 ${payload.seconds} 秒，将分别占用 Colab GPU。`)) return;
     if (state.projectId) payload.project_id = state.projectId;
-    const body = JSON.stringify({...payload, prompt: "", final_prompt: "", colab_url: url, prompts});
+    const request = {...payload, prompt: "", final_prompt: "", colab_url: url, prompts};
+    const body = JSON.stringify(request);
     $("queueVideos").disabled = true;
     const status = msg => { $("videoBatchStatus").textContent = msg; };
-    status("正在逐条提交，请勿重复操作…");
+    let submitting = false;
     try {
+      if (globalThis.studioReferences?.needed(request)) {
+        status("在本机逐条核对素材…");
+        if (!await studioReferences.allow(request)) return status("已取消，本次未提交。");
+      }
+      submitting = true;
+      status("正在逐条提交，请勿重复操作…");
       const result = await api("/api/generate/videos", {method: "POST", body});
       status(result.batch_error || `已提交 ${result.jobs.length} 条独立视频，请在任务区查看。`);
     } catch (e) {
-      status(e.message + " 请核对任务和远端队列后再试。");
+      status(e.message + (submitting ? " 请核对任务和远端队列后再试。" : " 本次未提交。"));
     } finally {
       $("queueVideos").disabled = false;
-      await loadJobs();
+      if (submitting) await loadJobs();
     }
   }
 

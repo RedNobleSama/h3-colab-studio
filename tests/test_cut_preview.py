@@ -59,7 +59,7 @@ class TestCutPreview(StudioTestCase):
             self.assertEqual(cut_preview.render(job, 0, "earlier.mp4", "previous"), b"preview")
             self.assertEqual(decode.call_args.args[:4], (path, 88, 64, 64))
 
-    def test_http_route_only_returns_one_local_jpeg_and_refuses_stale_previews(self):
+    def test_http_routes_only_return_local_jpegs_in_the_right_phase(self):
         name = "旧版 & 1.mp4"
         (config.OUTPUTS_DIR / name).write_bytes(b"take")
         self.job["segments"][1]["versions"].append(dict(file=name))
@@ -70,8 +70,8 @@ class TestCutPreview(StudioTestCase):
             thread.start()
             conn = HTTPConnection(*httpd.server_address, timeout=3)
 
-            def fetch(params):
-                conn.request("GET", "/api/jobs/series/cut-preview?" + params)
+            def fetch(params, endpoint="cut-preview?"):
+                conn.request("GET", "/api/jobs/series/" + endpoint + params)
                 res = conn.getresponse()
                 return res, res.read()
 
@@ -85,25 +85,37 @@ class TestCutPreview(StudioTestCase):
                     for invalid in ("", query + "&slot=start", query.replace("index=1", "index=-1"),
                                     "index=1&file=other.mp4&slot=end"):
                         self.assertEqual(fetch(invalid)[0].status, 400)
+                    self.assertEqual(fetch("", "seams.jpg")[0].status, 400)
                     config.save_json(config.JOBS_PATH, [dict(self.job, id="series", status="done")])
                     self.assertEqual(fetch(query)[0].status, 400)
                     decode.assert_called_once()
+                    sample = io.BytesIO()
+                    Image.new("RGB", (64, 64)).save(sample, "JPEG")
+                    decode.return_value = sample.getvalue()
+                    res, body = fetch("", "seams.jpg")
+                    self.assertEqual(res.status, 200)
+                    self.assertEqual(res.getheader("Content-Type"), "image/jpeg")
+                    self.assertEqual(res.getheader("Cache-Control"), "no-store")
+                    with Image.open(io.BytesIO(body)) as sheet:
+                        self.assertEqual(sheet.format, "JPEG")
+                    self.assertEqual(fetch("", "seamsXjpg")[0].status, 404)
             finally:
                 conn.close()
                 httpd.shutdown()
                 thread.join()
 
+    def _make(self, name, color):
+        source = (f"color={color}:s=96x64:r=24:d=2,drawbox=color=lime:t=fill:enable='eq(n,11)',"
+                  "drawbox=color=blue:t=fill:enable='gte(n,24)'")
+        subprocess.run(["ffmpeg", "-y", "-nostdin", "-v", "error", "-f", "lavfi", "-i", source,
+                        "-c:v", "libx264", "-threads", "1", str(config.OUTPUTS_DIR / name)],
+                       check=True, timeout=10)
+
     @unittest.skipUnless(shutil.which("ffmpeg"), "requires FFmpeg")
     def test_local_stills_match_visible_cuts_not_surplus_frames(self):
-        def make(name, color):
-            source = (f"color={color}:s=96x64:r=24:d=2,drawbox=color=lime:t=fill:enable='eq(n,11)',"
-                      "drawbox=color=blue:t=fill:enable='gte(n,24)'")
-            subprocess.run(["ffmpeg", "-y", "-nostdin", "-v", "error", "-f", "lavfi", "-i", source,
-                            "-c:v", "libx264", "-threads", "1", str(config.OUTPUTS_DIR / name)],
-                           check=True, timeout=10)
-        make("earlier.mp4", "red")
-        make("take.mp4", "red")
-        make("older.mp4", "blue")
+        self._make("earlier.mp4", "red")
+        self._make("take.mp4", "red")
+        self._make("older.mp4", "blue")
         original = copy.deepcopy(self.job)
 
         def channel(name, slot):
@@ -120,7 +132,7 @@ class TestCutPreview(StudioTestCase):
         self.assertEqual(channel("older.mp4", "previous"), 1)
         self.assertEqual(self.job, original)
         # Replacement invalidates the in-memory preview even at the same path.
-        make("take.mp4", "blue")
+        self._make("take.mp4", "blue")
         self.assertEqual(channel("take.mp4", "start"), 2)
         self.job.update(width=1280, height=720)
         with Image.open(io.BytesIO(cut_preview.render(self.job, 1, "take.mp4", "end"))) as frame:
@@ -128,3 +140,52 @@ class TestCutPreview(StudioTestCase):
         self.job["segments"][1]["frames"] = 55
         with self.assertRaises(ValueError):
             cut_preview.render(self.job, 1, "take.mp4", "end")
+
+    def test_sheet_validates_all_current_segments_before_decoding(self):
+        job = dict(self.job, status="done")
+        first, second = job["segments"]
+        (config.OUTPUTS_DIR / "link.mp4").symlink_to(config.OUTPUTS_DIR / "other.mp4")
+        with patch.object(cut_preview, "_jpeg") as decode:
+            for case in (dict(status="review"), dict(status="queued"), dict(segmented=False),
+                         dict(segments=[first]), dict(segments=[first] * 100), dict(extend={"frames": False}),
+                         dict(width=0), dict(width=2**24), dict(height=123), dict(height="256")):
+                with self.subTest(case=case), self.assertRaises(ValueError):
+                    cut_preview.sheet(dict(job, **case))
+            for item in (None, {}, dict(second, frames=0), dict(second, frames=2**24),
+                         dict(second, file="missing.mp4"), dict(second, file="../take.mp4"),
+                         dict(second, file="link.mp4")):
+                with self.subTest(item=item), self.assertRaises(ValueError):
+                    cut_preview.sheet(dict(job, segments=[first, item]))
+            decode.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "requires FFmpeg")
+    def test_sheet_matches_selected_cuts_and_includes_extension_in_clock(self):
+        self._make("earlier.mp4", "red")
+        self._make("take.mp4", "red")
+        self._make("other.mp4", "blue")
+        # The old version is unreadable. The extension has already been deleted.
+        job = dict(self.job, status="done", extend={"frames": 89, "source_id": "deleted"})
+        job["segments"].append(dict(file="other.mp4", frames=24))
+        original = copy.deepcopy(job)
+        files = set(config.OUTPUTS_DIR.iterdir())
+        for width, height in ((160, 90), (90, 160)):
+            request = dict(job, width=width, height=height)
+            draw = cut_preview.ImageDraw.ImageDraw
+            with patch.object(draw, "text", autospec=True, side_effect=draw.text) as text, \
+                    patch.object(subprocess, "run", wraps=subprocess.run) as run:
+                data = cut_preview.sheet(request)
+                self.assertEqual(cut_preview.sheet(request), data)
+                self.assertEqual(run.call_count, 4)
+                labels = [call.args[2] for call in text.call_args_list]
+                self.assertIn("00:04.208", labels)
+                self.assertIn("00:05.208", labels)
+            with Image.open(io.BytesIO(data)) as sheet:
+                self.assertEqual(sheet.format, "JPEG")
+                left, right = sheet.width // 4, sheet.width * 3 // 4
+                top, bottom = sheet.height // 3, sheet.height * 4 // 5
+                for x, y, channel in ((left, top, 1), (right, top, 0), (left, bottom, 0), (right, bottom, 2)):
+                    pixel = sheet.getpixel((x, y))
+                    self.assertGreater(pixel[channel], 200)
+                    self.assertEqual(pixel.index(max(pixel)), channel)
+        self.assertEqual(job, original)
+        self.assertEqual(set(config.OUTPUTS_DIR.iterdir()), files)

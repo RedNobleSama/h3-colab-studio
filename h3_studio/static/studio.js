@@ -69,6 +69,8 @@ globalThis.studioUI = (() => {
     $("promptTitle").textContent = img ? "描述图片" : state.segmented ? "写下故事" : "描述画面";
     $("trayTitle").textContent = img ? (usingSD() ? "底图（可选，限 1 张）" : "参考图（可选）") : usingCharacter() || state.tray.length ? "已选素材" : "添加参考素材";
     $("btnClearTray").classList.toggle("hidden", !usingCharacter() && !state.tray.length);
+    $("checkRefs").classList.toggle("hidden", mode !== "ref" || (!usingCharacter() && !state.tray.length));
+    $("checkBatchRefs").classList.toggle("hidden", mode !== "ref" || (!usingCharacter() && !state.tray.length));
     $("pickHint").classList.toggle("hidden", !state.frameTarget);
     $("pickHint").textContent = state.frameTarget === "lastId" ? "选一张图作为尾帧" : "选一张图作为首帧";
     $("firstSlot").classList.toggle("picking", state.frameTarget === "firstId");
@@ -85,8 +87,8 @@ globalThis.studioUI = (() => {
       : [`${seconds} 秒`, format, $("resInput").value, ...options].filter(Boolean).join(" · ");
     if (state.segmented) {
       $("reviewHint").textContent = $("reviewInput").checked ? "每段完成后暂停，可核对画面、重拍或确认继续。"
-        : $("reviewWarningInput").checked ? "本地检测到疑似卡帧、循环或跨段重复时暂停，等你核对后再继续。"
-        : "各段自动接续。疑似卡帧或重复时只提醒，不会自动重拍。";
+        : $("reviewWarningInput").checked ? "本地检测到疑似卡帧、循环、跨段重复" + (shot ? "或跳切" : "") + "时暂停，等你核对后再继续。"
+        : "各段自动接续。发现异常时只提醒，不会自动重拍。";
       $("directorCalls").textContent = `最多额外调用 ${count - 1} 次 AI`;
       $("continuitySummary").textContent = [
         shot, $("continuityNotes").value.trim() && "已填要求", director
@@ -158,6 +160,7 @@ globalThis.studioUI = (() => {
     if (board) setStoryboard(null);
     $("btnClearFinalPrompt").click();
     $("promptInput").value = examplePrompt();
+    syncPromptReferences(true);
     if (long) createManualStoryboard();
     else {
       updateStoryboardWarning();

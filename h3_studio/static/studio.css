@@ -57,7 +57,7 @@ textarea::placeholder, input::placeholder { color: #8396a4; }
 .panel-header .ui-icon { color: var(--primary); }
 #exampleStory .ui-icon, .library-tools .ui-icon { width: 15px; height: 15px; }
 .asset-list, .job-list, .editor-body { flex: 1; min-height: 0; max-height: none; overflow-y: auto; }
-.asset-list { align-content: start; grid-template-columns: repeat(auto-fill,minmax(min(98px,100%),1fr)); }
+.asset-list { align-content: start; grid-auto-rows: max-content; grid-template-columns: repeat(auto-fill,minmax(min(98px,100%),1fr)); }
 .asset-card { min-width: 0; }
 .dropzone {
   display: grid; justify-items: center; gap: 6px; padding: 22px 6px; border: 1px dashed #3d5a60;
@@ -145,7 +145,7 @@ textarea::placeholder, input::placeholder { color: #8396a4; }
 .submit-row { display: flex; gap: 10px; align-items: center; justify-content: space-between; padding: 14px calc(var(--gap) + 4px); border-top: 1px solid var(--border); background: #172027; }
 .summary-line { font-size: 13px; color: #c0cfd9; font-variant-numeric: tabular-nums; }
 #promptSource { font-size: inherit; text-align: left; margin-top: 3px; }
-#takesWarning { color: #f7c675; margin-bottom: 8px; overflow-wrap: anywhere; }
+#takesWarning, #promptRefsWarning { color: #f7c675; margin-bottom: 8px; overflow-wrap: anywhere; }
 #btnGenerate { width: auto; min-width: min(44%,225px); padding: 12px 20px; border-radius: 10px; font-weight: 700; }
 #runSummary { order: 5; border-top: 1px solid var(--border); padding-top: 10px; }
 .job-list { padding: 0; }

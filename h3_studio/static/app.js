@@ -21,6 +21,7 @@ const state = {
   frameTarget: null,
   storyboard: null,
   takeRefs: null,
+  promptRefs: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -273,6 +274,7 @@ function renderAssets() {
       card.appendChild(role);
     }
     if (a.kind === "image") globalThis.studioCast?.sceneButton(card, a);
+    if (a.kind === "audio" || a.kind === "video") globalThis.studioReferences?.trimButton(card, a);
     if (a.kind === "video") globalThis.studioEnhance?.assetButton(card, a);
     card.querySelector(".asset-del").addEventListener("click", async (ev) => {
       ev.stopPropagation();
@@ -347,6 +349,7 @@ function insertAtCursor(tag) {
   ta.focus();
   const pos = start + tag.length + 1;
   ta.setSelectionRange(pos, pos);
+  syncPromptReferences();
   updateStoryboardWarning();
 }
 
@@ -402,7 +405,12 @@ function changeCharacter(id, others = id ? state.coStarIds.filter((a) => a !== i
   const before = [...castIds(), ...images];
   const roles = id ? [id, ...others] : [];
   const after = [...roles, ...images.filter((a) => !roles.includes(a))];
-  const prompt = (draft?.prompt ?? input.value).replace(/(@(?:图片|圖片|Image)\s?)(\d+)/gi, (tag, prefix, n) => {
+  // When an earlier removal left a tag unresolved, don't reinterpret it
+  // during a cast change. The regular slot resolver will check the saved IDs.
+  const saved = state.promptRefs?.Picture;
+  const unresolved = state.promptRefs && (!saved || Object.entries(saved).some(([n, aid]) => before[n] !== aid));
+  const text = draft?.prompt ?? input.value;
+  const prompt = unresolved ? text : text.replace(/(@(?:图片|圖片|Image)\s?)(\d+)/gi, (tag, prefix, n) => {
     const old = before[Number(n) - 1];
     if (!old) return tag;
     if (old === state.characterId) return id ? tag : /image/i.test(tag) ? "the main character" : "主角";
@@ -411,6 +419,7 @@ function changeCharacter(id, others = id ? state.coStarIds.filter((a) => a !== i
   });
   if (draft) draft.prompt = prompt;
   else input.value = prompt;
+  if (state.promptRefs && !unresolved) state.promptRefs.Picture = after;
   state.characterId = id;
   state.coStarIds = others;
   if (state.mode === "ref") state.tray = tray.filter((t) => !roles.includes(t.id));
@@ -461,6 +470,7 @@ async function updateProfile(remove = false) {
 
 function renderTray() {
   syncTakeReferences();
+  syncPromptReferences();
   globalThis.studioUI?.refresh();
   updateStoryboardWarning();
   $("segmentRefHint").classList.toggle("hidden", state.mode !== "ref");
@@ -864,7 +874,18 @@ function mentionType(kind) {
 function syncTakeReferences(relink = false) {
   // Each batch line is resolved against the visible tray, independently of the main description.
   if (state.mode === "image") return false;
-  const field = $("videoTakes");
+  return syncReferences("takeRefs", $("videoTakes"), "takesWarning", "takesIssue", "relinkTakes", relink);
+}
+
+function syncPromptReferences(relink = false) {
+  if (state.mode !== "ref") {
+    $("promptRefsWarning").classList.add("hidden");
+    return true;
+  }
+  return syncReferences("promptRefs", $("promptInput"), "promptRefsWarning", "promptRefsIssue", "relinkPrompt", relink);
+}
+
+function syncReferences(key, field, warning, issue, relinkButton, relink) {
   const current = {Picture: [], Video: [], Audio: []};
   if (state.mode === "ref") {
     const assets = new Map(state.assets.map(asset => [asset.id, asset.kind]));
@@ -873,10 +894,10 @@ function syncTakeReferences(relink = false) {
       if (kind && !extend) current[mentionType(kind)].push(id);
     }
   }
-  const previous = relink ? current : state.takeRefs ?? current;
+  const previous = relink ? current : state[key] ?? current;
   const mentioned = {Picture: {}, Video: {}, Audio: {}};
   let lost = "", invalid = false;
-  const updated = field.value.split("\n").map(line => line.replace(MENTION, (tag, kind, number) => {
+  const renumber = line => line.replace(MENTION, (tag, kind, number) => {
     const type = mentionType(kind);
     const index = Number(number) - 1;
     const id = previous[type]?.[index] ?? (previous[type] ? current[type][index] : "");
@@ -885,20 +906,21 @@ function syncTakeReferences(relink = false) {
     if (!current[type][index]) invalid = true;
     if (next < 0) lost ||= tag;
     return next < 0 || next === index ? tag : tag.slice(0, -number.length) + (next + 1);
-  })).join("\n");
+  });
+  const updated = key === "takeRefs" ? field.value.split("\n").map(renumber).join("\n") : renumber(field.value);
   // Don't partially renumber a draft. Re-adding the original asset can then repair it safely.
-  $("takesWarning").classList.toggle("hidden", !lost);
-  $("relinkTakes").classList.toggle("hidden", invalid);
+  $(warning).classList.toggle("hidden", !lost);
+  $(relinkButton).classList.toggle("hidden", invalid);
   if (lost) {
     // Keep only existing mentions so newly typed numbers use the current tray.
-    state.takeRefs = mentioned;
-    $("takesIssue").textContent = state.mode !== "ref" ? "请切回参考视频模式，或删除各行中的 @ 素材编号。"
+    state[key] = mentioned;
+    $(issue).textContent = state.mode !== "ref" ? "请切回参考视频模式，或删除各行中的 @ 素材编号。"
       : invalid ? `${lost} 无法匹配原素材，请重新选入素材或修改编号。`
-      : `${lost} 对应的原素材已移除，已保留各行原文。请重新选入素材或核对所有编号。`;
+      : `${lost} 对应的原素材已移除，已保留原文。请重新选入素材或核对所有编号。`;
     return false;
   }
   if (updated !== field.value) field.value = updated;
-  state.takeRefs = state.mode === "ref" ? current : null;
+  state[key] = state.mode === "ref" ? current : null;
   return true;
 }
 
@@ -934,6 +956,7 @@ function storyBeats(text, count, sentences = false) {
 }
 
 function createManualStoryboard() {
+  if (!syncPromptReferences()) return toast("请先核对主描述中的素材编号。", "err");
   const payload = collectRequestPayload();
   if (!payload.segmented || $("btnRewrite").disabled) return;
   if (state.storyboard && !confirm("手动分镜会按当前时长重新创建所有分段。确定替换现有分镜吗？")) return;
@@ -1042,6 +1065,7 @@ function rewriteSource({ mode, engine, prompt, seconds, tray, character_id, expe
 
 async function doRewrite() {
   if ($("btnRewrite").disabled) return;
+  if (!syncPromptReferences()) return toast("请先核对主描述中的素材编号。", "err");
   if (usingSD() && $("writePair").checked) return globalThis.studioWriter?.writePair();
   const invalidNotes = continuityError();
   if (invalidNotes) return toast(invalidNotes, "err");
@@ -1123,6 +1147,7 @@ function confirmDirector(payload) {
 
 async function doGenerate() {
   if ($("btnGenerate").disabled) return;
+  if (!syncPromptReferences()) return toast("请先核对主描述中的素材编号。", "err");
   if ($("btnRewrite").disabled) return toast("请等待 AI 写作完成，再确认提示词并提交。", "err");
   const topUrl = $("colabUrlInput").value.trim();
   if (!topUrl) {
@@ -1169,6 +1194,11 @@ async function doGenerate() {
     const beats = storyBeats(prompt, count);
     if (beats.length === count) payload.segment_prompts = beats;
   }
+  if (payload.mode === "ref" && !payload.segment_prompts && payload.final_prompt.search(MENTION) !== -1) {
+    $("finalPromptDetails").open = true;
+    $("finalPromptInput").focus();
+    return toast("请在主描述中用 @ 选择素材，最终提示词请使用「核对素材」中的 <Picture 1> 等模型编号。", "err");
+  }
   if (state.rewriteSource && payload.final_prompt.trim() && state.rewriteSource !== rewriteSource(payload)) {
     $("finalPromptDetails").open = true;
     if (!confirm("创作内容已变化，仍要使用上次改写的最终提示词吗？选择取消可重新改写或清空最终提示词。")) return;
@@ -1187,7 +1217,13 @@ async function doGenerate() {
   btn.textContent = payload.count ? `正在提交 ${payload.count} 张候选图...` : "上传素材并提交中...";
   try {
     const endpoint = payload.mode === "image" ? "/api/generate/image" : "/api/generate/video";
-    const res = await api(endpoint, { method: "POST", body: JSON.stringify(payload) });
+    const body = JSON.stringify(payload);
+    if (globalThis.studioReferences?.needed(payload)) {
+      btn.textContent = "在本机核对素材…";
+      if (!await studioReferences.allow(payload)) return;
+      btn.textContent = "上传素材并提交中...";
+    }
+    const res = await api(endpoint, { method: "POST", body });
     if (state.config) state.config.colab_url = res.job.colab_url || topUrl;
     if (payload.count) {
       $("sdBatchNotice").textContent = res.batch_error || "";
@@ -1715,19 +1751,29 @@ function renderJobs() {
 
 let jobsLoading = false;
 let jobsReloadPending = false;
+let jobsEtag = null;
 
 async function loadJobs(poll = false) {
+  if (poll && document.hidden) return;
   if (jobsLoading) {
     if (!poll) jobsReloadPending = true;
     return;
   }
   jobsLoading = true;
   try {
-    const data = await api("/api/jobs");
+    const tag = poll && jobsEtag;
+    const response = await fetch("/api/jobs", {
+      cache: "no-store", headers: tag ? { "If-None-Match": tag } : {},
+    });
+    if (tag && response.status === 304) return;
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !data || data.ok === false) throw new Error(data?.error || `HTTP ${response.status}`);
     globalThis.studioTraining?.syncCompleted(state.jobs, data.jobs || []);
     state.jobs = data.jobs || [];
     renderJobs();
+    jobsEtag = response.headers?.get("ETag") || null;
   } catch (e) {
+    jobsEtag = null; // Force a full response to clear the error state on the next successful poll.
     $("jobsCount").textContent = "刷新失败，正在重试";
     if (!poll) toast(e.message, "err");
   } finally {
@@ -1841,6 +1887,7 @@ function init() {
   globalThis.studioReview?.init();
   globalThis.studioPost?.init();
   globalThis.studioEnhance?.init();
+  globalThis.studioReferences?.init();
   globalThis.studioCast?.init();
   globalThis.studioTraining?.init();
   globalThis.studioPortraits?.init();
@@ -1954,7 +2001,13 @@ function init() {
     state.segmentPreference = $("segmentedInput").checked;
     updateSegmentUI();
   });
-  $("promptInput").addEventListener("input", updateStoryboardWarning);
+  $("promptInput").addEventListener("input", () => { syncPromptReferences(); updateStoryboardWarning(); });
+  $("relinkPrompt").addEventListener("click", () => {
+    if (confirm("将按当前素材顺序重新关联主描述。已核对其中的 @ 编号吗？")) {
+      syncPromptReferences(true);
+      updateStoryboardWarning();
+    }
+  });
   $("videoTakes").addEventListener("input", () => syncTakeReferences());
   $("relinkTakes").addEventListener("click", () => {
     if (confirm("将按当前素材顺序重新关联所有批量描述。已核对每行的 @ 编号吗？")) syncTakeReferences(true);
@@ -2023,6 +2076,7 @@ function init() {
   loadAssets().then(() => globalThis.studioProjects?.init()).catch((e) => toast(e.message, "err"));
   loadJobs();
   setInterval(() => loadJobs(true), 3000);
+  document.addEventListener?.("visibilitychange", () => loadJobs(true));
 }
 
 init();
