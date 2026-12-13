@@ -593,6 +593,22 @@ test("导演失败默认保留原稿，明确取消跳过才重试，也能关�
   }
 });
 
+test("动作冲突暂停后通过默认用原稿，手动取消跳过才会再次请求看图", async () => {
+  for (const retry of [false, true]) {
+    const {button, field, calls} = setup({...director, review_reason:"action_conflict"});
+    button.onclick();
+    assert.match(field("reason").textContent, /复核本段动作/);
+    assert.equal(field("skip").checked, true);
+    if (retry) {
+      field("skip").checked = false;
+      field("skip").onchange();
+    }
+    await field("approve").onclick();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].keep_next_prompt, !retry);
+  }
+});
+
 test("手改或手动 AI 续写会保护草稿并跳过本次自动导演，即使返回内容等同原稿", async () => {
   for (const mode of ["edit", "manual"]) {
     const { button, field, ctx, calls } = setup(director);

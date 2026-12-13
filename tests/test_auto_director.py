@@ -141,6 +141,51 @@ class TestAutoDirector(StudioTestCase):
         self.assertIn("乙接稳", second["segments"][1]["action_cue"])
         self.assertNotIn("甲托着包裹", second["segments"][1]["action_cue"])
 
+    def test_clear_action_conflict_pauses_before_the_next_shot_with_no_extra_request(self):
+        self.llm.return_value = answer(json.dumps({"action_conflict": "包裹已落地，接收者仍空手。"}))
+        first = self.submit(shot_actions=["乙接稳包裹", "乙拆包", "展示内容"])
+        pending = self.poll(first)
+        self.assertEqual((pending["status"], pending["review_reason"], pending["segment_index"]),
+                         ("review", "action_conflict", 0))
+        self.assertIn("接收者仍空手", pending["review_message"])
+        self.assertFalse(pending.get("director_started"))
+        self.assertEqual(pending["segments"][1]["prompt"], "step two")
+        self.assertIn("action_conflict", self.llm.call_args.args[1]["messages"][0]["content"])
+        self.assertEqual(self.poll(pending), pending)
+        self.remote.queue_prompt.assert_called_once()
+        self.sample.assert_called_once()
+        self.llm.assert_called_once()
+        second = self.decide(pending)
+        self.assertEqual((second["status"], second["segment_index"]), ("queued", 1))
+        self.assertNotIn("review_reason", second)
+        self.assertEqual(second["segments"][1]["prompt"], "step two")
+        self.llm.assert_called_once()
+        self.assertEqual(self.remote.queue_prompt.call_count, 2)
+
+    def test_action_pause_can_be_overridden_with_explicit_direction_or_retake(self):
+        conflict = answer(json.dumps({"action_conflict": "门仍然关着。"}))
+        self.llm.side_effect = [conflict, answer("The door opens."), conflict]
+        first = self.poll(self.submit())
+        second = self.decide(first, keep_next_prompt=False)
+        self.assertTrue(second["segments"][1]["director_applied"])
+        paused = self.poll(second)
+        retaken = self.poll(self.decide(paused, "retake", action_note="先转动把手再拉开门。"))
+        self.assertEqual(retaken["review_reason"], "retake")
+        self.assertEqual(retaken["segments"][1]["action_note"], "先转动把手再拉开门。")
+        self.assertEqual(self.remote.queue_prompt.call_count, 3)
+        self.assertEqual(self.llm.call_count, 3)
+
+    def test_action_flag_disabled_or_invalid_report_cannot_become_a_director_prompt(self):
+        for enabled, value in ((False, "not enabled"), (True, "invalid <Picture 1>"), (True, ["wrong type"])):
+            with self.subTest(value=value):
+                self.llm.return_value = answer(json.dumps({"action_conflict": value}))
+                result = self.poll(self.submit(action_logic=enabled))
+                self.assertEqual(result["review_reason"], "director_error")
+                self.assertEqual(result["segments"][1]["prompt"], "step two")
+                self.assertNotIn(str(value), result["review_message"])
+                system = self.llm.call_args.args[1]["messages"][0]["content"]
+                self.assertEqual("action_conflict" in system, enabled)
+
     def test_director_uses_approved_visual_route_and_pins_it_before_sending(self):
         config.save_config({"rewriter": {"provider": "gemini", "vision_provider": "openai",
                                          "vision_model": "visual-route"}})

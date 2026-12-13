@@ -3,6 +3,7 @@
 Only a private temporary workspace and loopback worker are used. The fixtures
 provide media for the real HTTP client, review decisions and FFmpeg exporter.
 """
+import json
 import os
 import shutil
 import subprocess
@@ -89,6 +90,11 @@ class BrowserWorkflow(unittest.TestCase):
         expect(get("#actionOptions")).not_to_be_visible()
         get('[data-mode="text"]').click()
         get("#promptInput").fill("他倒出咖啡粉。")
+        get('[data-mode="image"]').click()
+        get("#guideOpen").click()
+        get("#guideActions").click()
+        expect(get("#promptInput")).to_have_value("他倒出咖啡粉。")
+        expect(get("#checkActions")).to_be_focused()
         get("#btnGenerate").click()
         expect(get("#planShots")).to_contain_text("接收容器")
         get("#planFix").click()
@@ -135,6 +141,77 @@ class BrowserWorkflow(unittest.TestCase):
         self.assertIn("只有一只玻璃瓶", prompt)
         self.assertIn("右手持瓶", prompt)
         self.assertNotIn("圆槽", prompt)
+        self.assertFalse(self.errors + self.outside)
+
+    def test_review_selected_frames_suggestions_and_old_takes_without_submitting(self):
+        config.save_config({"rewriter": {"gemini": {"api_key": "offline-only"}}})
+        self.clip(4.25)
+        for name in ("first", "second", "old", "whole"):
+            (config.OUTPUTS_DIR / (name + ".mp4")).write_bytes(self.worker.video)
+        job = dict(id="short", status="done", created=1234, mode="text", engine="enhanced", width=240, height=240,
+                   seconds=4, task="T2VA", local_file="whole.mp4", prompt="倒粉", final_prompt="倒粉",
+                   seed=2, action_logic=True)
+        series = dict(job, id="long", created=1220, segmented=True, review_revision=1, segment_index=1, seconds=8,
+                      segments=[dict(file="first.mp4", frames=96, seconds=4, prompt="转身", seed=1),
+                                dict(file="second.mp4", frames=96, seconds=4, prompt="倒粉", seed=2,
+                                     versions=[dict(file="old.mp4", prompt="开门", seed=3)])])
+        config.save_json(config.JOBS_PATH, [job, series])
+        before = config.JOBS_PATH.read_bytes()
+        page = self.open(360)
+        get = page.locator
+        get('[data-mode="text"]').click()
+        get("#promptInput").fill("倒粉")
+        get('.compact-nav [data-pane="jobs"]').click()
+        report = dict(verdict="mismatch", evidence="模拟观察，粉末未落入容器。", fix="袋口先对准滤杯再倾斜。", frames=[2, 3])
+        with patch.object(rewriter, "_call_gemini", return_value=json.dumps(report)) as call:
+            get('[data-job-id="short"]').get_by_role("button", name="复核动作").click()
+            expect(get("#interactionFrames img")).to_have_count(6)
+            get("#interactionFrames button").nth(2).click()
+            get("#interactionFocus").click()
+            expect(get("#interactionFrames img")).to_have_count(5)
+            page.evaluate("window.confirm = text => { window.notice = text; return false; }")
+            get("#interactionCheck").click()
+            self.assertIn("5 张抽帧", page.evaluate("window.notice"))
+            call.assert_not_called()
+            page.evaluate("window.confirm = () => true")
+            get("#interactionCheck").click()
+            expect(get("#interactionFix")).to_have_value(report["fix"])
+            expect(get("#interactionFrames button.cited")).to_have_count(2)
+            self.assertEqual(len(call.call_args.args[3]), 6)
+            self.assertFalse(get("#interactionDialog .modal-body").evaluate("el => el.scrollWidth > el.clientWidth + 2"))
+            get("#interactionReset").click()
+            expect(get("#interactionFrames img")).to_have_count(6)
+            expect(get("#interactionResult")).not_to_be_visible()
+            expect(get("#interactionFix")).to_have_value("")
+            expect(get("#interactionApply")).to_be_disabled()
+            get("#interactionFix").fill("保留我的草稿")
+            get("#interactionCheck").click()
+            expect(get("#interactionResult")).to_contain_text(report["fix"])
+            expect(get("#interactionFix")).to_have_value("保留我的草稿")
+            get("#interactionResult button").click()
+            get("#interactionApply").click()
+            expect(get("#actionNotes")).to_have_value(report["fix"])
+            get('.compact-nav [data-pane="jobs"]').click()
+            get('[data-job-id="long"]').get_by_role("button", name="复核动作").click()
+            expect(get("#interactionFrames img")).to_have_count(6)
+            get("#interactionSegment").select_option("1")
+            expect(get("#interactionSource")).to_contain_text("第 2 段")
+            get("#interactionFix").fill("对准杯口")
+            get("#interactionApply").click()
+            expect(get('[data-review="interaction"]')).to_have_value("对准杯口")
+            expect(get('[data-review="only"]')).to_be_checked()
+            get('[data-review="version"]').select_option("1")
+            get('[data-review="inspect"]').click()
+            expect(get("#interactionSource")).to_contain_text("所选旧版")
+            expect(get("#interactionText")).to_contain_text("开门")
+            get("#interactionFix").fill("先转动门把手")
+            get("#interactionApply").click()
+            expect(get('[data-review="interaction"]')).to_have_value("先转动门把手")
+            get('[data-review="version"]').select_option("0")
+            expect(get('[data-review="interaction"]')).to_have_value("对准杯口")
+            self.assertEqual(call.call_count, 2)
+        self.assertEqual(config.JOBS_PATH.read_bytes(), before)
+        self.assertFalse(self.worker.prompts)
         self.assertFalse(self.errors + self.outside)
 
     def test_independent_ai_routes_and_preserved_draft(self):

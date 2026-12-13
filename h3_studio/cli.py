@@ -884,7 +884,7 @@ def build_parser() -> argparse.ArgumentParser:
     review.add_argument("--review-on-warning", action="store_true", help="疑似卡帧、循环、重复或连续长镜头出现跳切时暂停审核")
     review.add_argument("--review-on-unchecked", action="store_true", help="发现异常或画面抽样未完成时暂停审核")
     s_vid.add_argument("--auto-direct", action="store_true",
-                       help="同意逐段将剪辑点附近 3 帧、相邻分镜和连续性要求发往当前改写服务调整下一段，可能计费")
+                       help="同意将剪辑点附近 3 帧、相邻分镜、动作与连续性要求发往当前看图服务调整下一段，可能计费。开启动作逻辑时发现明显冲突会暂停")
     _add_character_options(s_vid)
     s_vid.add_argument("--image", action="append", help="参考图片（可重复）")
     s_vid.add_argument("--video", action="append", help="参考视频（可重复）")

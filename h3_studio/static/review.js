@@ -24,6 +24,7 @@
           <div class="review-cuts" data-review="cuts" role="group" aria-label="剪辑点画面对照" hidden></div>
           <div class="review-meta">
             <span data-review="duration"></span>
+            <button class="btn-link" data-review="inspect">复核本段动作</button>
             <a data-review="download">下载原段</a>
           </div>
           <p class="review-raw-note">这里预览完整原段。拼接时会按计划时长裁切或补帧。</p>
@@ -191,10 +192,10 @@
     return true;
   }
 
-  function open(job, fixedIndex) {
+  function open(job, fixedIndex, suggestion) {
     init();
     const fork = job.status === "done";
-    const fromEditor = fixedIndex !== undefined;
+    const fromEditor = fixedIndex !== undefined && suggestion === undefined;
     const singleReview = !fork && job.retake_only === true;
     const restore = !fork && job.status !== "review";
     const segment = field("segment"), version = field("version"), video = field("video");
@@ -215,6 +216,7 @@
       warning: "画面检查发现异常，已暂停。请核对衔接画面，选择通过或重拍。",
       unchecked: "画面检测未完成，已暂停。请手动核对后继续。",
       director_error: "AI 导演未完成续写。可使用原稿或手动修改后继续。",
+      action_conflict: "结尾可能与动作要求冲突。请先复核本段动作，再决定重拍或通过。",
       retake: "重拍已完成，请选择要保留的版本。",
     }[job.review_reason] || "") : "";
     reason.hidden = !reason.textContent;
@@ -222,8 +224,8 @@
     segment.value = String(fork ? fixedIndex ?? 0 : job.segment_index);
     const lockScope = !fork || fromEditor;
     segment.disabled = field("scope").hidden = lockScope;
-    only.checked = fromEditor;
-    onward.checked = !fromEditor;
+    only.checked = fixedIndex !== undefined;
+    onward.checked = !only.checked;
     match.checked = false;
     const single = () => fork ? fromEditor || only.checked : singleReview;
     const hasNext = () => Number(segment.value) + 1 < job.segments.length;
@@ -244,8 +246,8 @@
     const extra = continuity.length ? "、" + continuity.join("、") : "";
     const direct = canEditNext && job.auto_direct;
     const skip = field("skip"), disableDirector = field("disableDirector");
-    const directorFailed = job.review_reason === "director_error";
-    let preferSkip = directorFailed;
+    const directorPaused = ["director_error", "action_conflict"].includes(job.review_reason);
+    let preferSkip = directorPaused;
     disableDirector.checked = false;
     field("director").hidden = !direct;
     const target = job.director_target || {};
@@ -271,7 +273,7 @@
       field("directorNote").textContent = disableDirector.checked ? "通过后关闭自动续写，保留各段草稿。"
         : edited ? "将采用已编辑的草稿，AI 不会再改写下一段。"
         : skip.checked ? "下一段沿用原稿。取消跳过可启用本次自动续写。"
-        : (directorFailed ? "将重新请求 " : "将请求 ") + destination + " 看画面续写下一段，可能收费。";
+        : (directorPaused ? "将重新请求 " : "将请求 ") + destination + " 看画面续写下一段，可能收费。";
     }
     skip.onchange = () => { preferSkip = skip.checked; directorStatus(); };
     disableDirector.onchange = directorStatus;
@@ -286,7 +288,7 @@
     function setBusy(value) {
       busy = value;
       for (const input of [field("close"), retake, approve, writeRetake, undoRetake, suggest, undo, next, prompt, seed,
-                           url, onward, only, match, interaction, nextAction]) {
+                           url, onward, only, match, interaction, nextAction, field("inspect")]) {
         input.disabled = busy;
       }
       reset.disabled = busy || !changed();
@@ -432,6 +434,17 @@
     segment.onchange = pickSegment;
     version.onchange = preview;
     pickSegment();
+    if (suggestion !== undefined) interaction.value = suggestion;
+    field("inspect").hidden = restore || !globalThis.studioActionReview;
+    field("inspect").onclick = () => {
+      if (busy) return;
+      video.pause();
+      studioActionReview.open(job, {index: Number(segment.value), file: take.file, apply(text) {
+        if (interaction.value.trim() && interaction.value.trim() !== text && !confirm("替换当前版本的重拍动作要求吗？")) return false;
+        interaction.value = text;
+        return true;
+      }});
+    };
 
     suggest.onclick = async () => {
       if (busy || !canEditNext) return;
@@ -493,7 +506,7 @@
         payload.file = take.file;
         if (action === "approve" && direct) {
           directorStatus();
-          if (skip.checked || directorFailed) payload.keep_next_prompt = skip.checked;
+          if (skip.checked || directorPaused) payload.keep_next_prompt = skip.checked;
           if (disableDirector.checked) payload.disable_director = true;
         }
         if (action === "approve" && changed()) {
@@ -505,7 +518,7 @@
           }
         }
         if (!restore && (prompt.value !== take.prompt || seed.value !== "-1" || interaction.value !== (take.action_note || "")) &&
-            !confirm("已改动的提示词或种子仅用于重拍。放弃编辑并通过当前预览版本吗？")) return;
+            !confirm("已改动的提示词、动作要求或种子仅用于重拍。放弃编辑并通过当前预览版本吗？")) return;
       }
       if (action === "retake" || (action === "approve" && canEditNext)) {
         payload.colab_url = url.value.trim();
@@ -629,5 +642,5 @@
     }
   }
 
-  window.studioReview = { init, addActions, openSingle };
+  window.studioReview = { init, addActions, openSingle, open };
 })();

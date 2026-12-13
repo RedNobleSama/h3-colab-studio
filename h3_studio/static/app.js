@@ -1209,7 +1209,8 @@ function confirmDirector(payload) {
   if (!model?.trim()) throw new Error("请先在「设置」中填写支持看图的模型名称。");
   const count = segmentCount(payload.seconds) - 1;
   const notice = `启用 AI 导演并提交这次生成？\n\n将把上一段剪辑点前的 3 帧画面、相邻两段分镜、动作要求、起止状态和连续性要求发送给\n${title}\n\n` +
-    `AI 会自动调整下一段。最多额外调用 ${count} 次，可能产生费用，重拍另计。调用失败时会暂停，等你审核。`;
+    `AI 会自动调整下一段。最多额外调用 ${count} 次，可能产生费用，重拍另计。调用失败时会暂停，等你审核。` +
+    (payload.action_logic === false ? "" : "\n如 AI 看到会影响下一段的明显动作冲突，也会暂停审核。这项检查共用同一次请求。");
   if (!confirm(notice)) return false;
   payload.auto_direct = true;
   payload.director_consent = {provider, model, ...(provider === "openai" ? {base_url: url} : {})};
@@ -1688,7 +1689,8 @@ function renderJobs() {
       running: [isTraining ? "训练中" : isEnhance ? "增强中" : "生成中", "warn"],
       downloading: ["下载中", "warn"],
       joining: ["拼接中", "warn"],
-      review: [{warning: "异常待审核", unchecked: "检测未完成", retake: "重拍待审核", director_error: "AI 导演已暂停"}[job.review_reason] || "待审核", "warn"],
+      review: [{warning: "异常待审核", unchecked: "检测未完成", retake: "重拍待审核",
+        director_error: "AI 导演已暂停", action_conflict: "动作待核对"}[job.review_reason] || "待审核", "warn"],
       done: ["已完成", "ok"],
       cancelled: ["已取消", ""],
       error: ["失败", ""],
@@ -1790,6 +1792,7 @@ function renderJobs() {
     }
 
     globalThis.studioReview?.addActions(job, actions);
+    globalThis.studioActionReview?.addButton(job, actions);
     globalThis.studioEnhance?.addActions(job, actions);
     if (isTraining) globalThis.studioTraining?.addActions(job, actions);
     else globalThis.studioPost?.addActions(job, actions);
@@ -2160,6 +2163,7 @@ function init() {
     updateSegmentUI();
   });
   for (const id of ["autoDirectInput", "longTakeInput"]) $(id).addEventListener("change", () => updateSegmentUI());
+  $("actionLogic").addEventListener("change", () => globalThis.studioUI?.refresh());
   $("continuityNotes").addEventListener("input", () => {
     globalThis.studioUI?.refresh();
     updateStoryboardWarning();

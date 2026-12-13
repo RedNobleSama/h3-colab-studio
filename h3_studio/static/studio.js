@@ -93,7 +93,11 @@ globalThis.studioUI = (() => {
       $("reviewHint").textContent = $("reviewInput").checked ? "每段完成后暂停，可核对画面、重拍或确认继续。"
         : $("reviewStrictInput").checked ? "发现疑似异常或抽样检测未完成时暂停，等你核对后再继续。"
         : $("reviewWarningInput").checked ? "本地检测到疑似卡帧、循环、跨段重复" + (shot ? "或跳切" : "") + "时暂停，等你核对后再继续。"
-        : "各段自动接续。发现异常时只提醒，不会自动重拍。";
+        : "各段自动接续。本机检测到异常时只提醒，不会自动重拍。";
+      if (director && !$("reviewInput").checked) {
+        $("reviewHint").textContent += " AI 导演调用失败" +
+          (globalThis.studioActions?.enabled() ? "或发现影响下一段的明显动作冲突" : "") + "时会暂停。";
+      }
       $("directorCalls").textContent = `最多额外调用 ${count - 1} 次 AI`;
       $("continuitySummary").textContent = [
         shot, $("continuityNotes").value.trim() && "已填要求", director

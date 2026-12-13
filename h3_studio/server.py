@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import (action_logic, clips, cut_preview, drafts, edit_drafts, edit_queue, edit_timeline, edit_usage, editing, enhance, history,
+from . import (action_logic, action_review, clips, cut_preview, drafts, edit_drafts, edit_queue, edit_timeline, edit_usage, editing, enhance, history,
                lora_jobs, package_transfers, postprocess, presets, project_package, projects, recovery, reference_check)
 from .batch import submit_images, submit_videos, submit_views
 from .comfy_client import COMFY, MONITOR, ComfyError
@@ -579,6 +579,12 @@ class StudioHandler(BaseHTTPRequestHandler):
                     except OSError:
                         LOG.exception("任务已提交，保存默认 Colab 地址失败")
                 self._send_json({"ok": True, **result})
+                return
+
+            m = re.fullmatch(r"/api/jobs/([^/]+)/(action-frames|action-check)", path)
+            if m:
+                handler = action_review.preview if m.group(2) == "action-frames" else action_review.check
+                self._send_json({"ok": True, **handler(urllib.parse.unquote(m.group(1)), body)})
                 return
 
             m = re.fullmatch(r"/api/jobs/([^/]+)/suggest-next", path)

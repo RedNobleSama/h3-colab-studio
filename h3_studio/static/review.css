@@ -191,3 +191,34 @@
 @media (max-width: 380px) {
   .review-cuts button { flex-basis: 40%; }
 }
+
+#interactionDialog { width: min(890px, 96vw); }
+#interactionDialog [hidden] { display: none !important; }
+#interactionDialog .modal-body { overflow-wrap: anywhere; line-height: 1.6; }
+#interactionDialog .modal-footer { flex-wrap: wrap; gap: 7px; }
+#interactionDialog .modal-header { gap: 12px; flex-wrap: wrap; }
+#interactionSegment { width: auto; flex: 0 1 auto; font-size: 13px; }
+#interactionClose { margin-left: auto; }
+.interaction-compare { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
+#interactionVideo { width: 100%; height: clamp(150px, 31dvh, 295px); display: block; background: #080e13;
+  border-radius: 8px; margin-bottom: 8px; object-fit: contain; }
+#interactionFrames { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; margin-bottom: 7px; }
+#interactionFrames button { background: var(--inset); border: 1px solid var(--border); border-radius: 7px;
+  padding: 3px; cursor: pointer; color: var(--muted); font: 12px/1.8 system-ui; }
+#interactionFrames button:is(:hover, :focus, .cited) { border-color: var(--primary); color: var(--primary); }
+#interactionFrames img { aspect-ratio: 4 / 3; object-fit: contain; background: #080e13; display: block; width: 100%; }
+#interactionPlan summary { color: var(--accent); cursor: pointer; }
+#interactionText { white-space: pre-wrap; max-height: 170px; overflow: auto; font-size: 13px; }
+#interactionStatus:empty { display: none; }
+#interactionFix { width: 100%; resize: vertical; min-height: 58px; margin-top: 5px; font-size: 14px; }
+#interactionCheck { margin-right: auto; }
+#interactionResult { margin-top: 0; }
+#interactionResult[data-verdict="mismatch"] { background: #3a3026; }
+#interactionResult[data-verdict="mismatch"] strong { color: #f0c182; }
+@media (max-width: 700px) {
+  .interaction-compare { grid-template-columns: minmax(0, 1fr); gap: 9px; }
+  #interactionDialog .modal-header, #interactionDialog .modal-footer { padding: 10px; gap: 6px; }
+  #interactionDialog .modal-footer .btn { padding: 9px; font-size: 13px; }
+  #interactionFrames button { font-size: 11px; }
+  #interactionVideo { height: clamp(135px, 22dvh, 210px); }
+}

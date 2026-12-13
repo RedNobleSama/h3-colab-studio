@@ -1244,8 +1244,8 @@ def _after_clip(job: dict, parts: list[dict]) -> dict:
     return updates
 
 
-def _pause_direction(job: dict, message: str) -> None:
-    _transition(job, status="review", director_started=None, review_reason="director_error",
+def _pause_direction(job: dict, message: str, *, reason: str = "director_error") -> None:
+    _transition(job, status="review", director_started=None, review_reason=reason,
                 review_message=f"{message} 已保留原稿，尚未提交下一段。")
 
 
@@ -1285,6 +1285,10 @@ def _direct_next(job: dict, assets: dict, *, checked: bool) -> dict | None:
         suggestion = direction.suggest_next(started, cfg, before_send=still_approved)
         prompt = sequence.validate_part_prompt(started, idx + 1, suggestion["prompt"], assets)
         prompt = direction.validate_directed(prompt, started["segments"][idx + 1]["prompt"])
+    except direction.ActionConflict as exc:
+        _pause_direction(started, f"AI 提醒第 {idx + 1} 段结尾可能与动作要求冲突。{exc} "
+                         "请先复核本段动作，再决定重拍或通过。", reason="action_conflict")
+        return None
     except Exception as exc:
         # Never persist raw errors from an external service.
         if str(exc) in SAFE_ERRORS:
@@ -1544,7 +1548,7 @@ def review_segment(job_id: str, req: dict[str, Any]) -> dict[str, Any]:
             if decision in req and (type(req[decision]) is not bool or not job.get("auto_direct")
                                     or action != "approve" or final):
                 raise ValueError("仅可在通过当前段时选择是否继续 AI 导演。")
-        skip_director = req.get("keep_next_prompt", job.get("review_reason") == "director_error")
+        skip_director = req.get("keep_next_prompt", job.get("review_reason") in ("director_error", "action_conflict"))
         if req.get("disable_director"):
             job.pop("director_target", None)
             job.pop("auto_direct", None)

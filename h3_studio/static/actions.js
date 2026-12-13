@@ -106,6 +106,14 @@ globalThis.studioActions = (() => {
     });
   }
   function init() {
+    $("guideActions").onclick = () => {
+      $("guideDialog").close();
+      if (state.mode === "image") setMode(mediaDrafts.get("video")?.mode || "text");
+      studioUI.pane("composer");
+      $("actionOptions").open = true;
+      (enabled() ? $("checkActions") : $("actionLogic")).focus();
+      $("actionOptions").scrollIntoView({block:"center"});
+    };
     $("checkActions").onclick = check;
     $("writeActions").onclick = write;
     $("actionLogic").onchange = $("actionNotes").oninput = () => {

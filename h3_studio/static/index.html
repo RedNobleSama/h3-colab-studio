@@ -174,6 +174,7 @@
       <button data-route="frames"><strong>指定开头或结尾的画面</strong><span>点击首帧或尾帧位置，再去素材库选图。只选一张也可以生成。</span></button>
       <button data-route="image"><strong>先用 SD 画人物</strong><span>描述人物长相和服装，提交生图。在满意的成品上点「用作人物参考」，再写动作。</span></button>
       <button data-route="long"><strong>试试 30 秒连续故事</strong><span>加载一份可编辑的三段示例。先写开头，再推进动作，最后收尾。无需调用外部 AI。</span></button>
+      <button id="guideActions"><strong>让物体的去向和动作顺序更清楚</strong><span>先点「本机检查描述」。例如递包裹时，对方托稳后才松手。拍完可从任务卡点「复核动作」看关键画面。</span></button>
       <button id="guideEdit"><strong>把几个视频剪成一条</strong><span>导入视频或选已有成片。长视频卡片上点「按分镜剪辑」，可检查接缝、试听并裁掉重复部分。导出后再加字幕和音乐。</span></button>
       <p>换电脑时，到「我的项目」导出包含原文件的项目包。勾选要带走的成片和后期草稿，导入后在「任务与成品」中点「后期成片」继续编辑字幕和混音。</p>
       <p>不知怎么写？在设置里选好 AI 服务，点「AI 写描述」或「AI 写故事」。可留空让 AI 构思，也能输入关键词或选素材。确认发送后会得到可编辑的草稿，点生成才用 Colab。</p>
@@ -420,7 +421,7 @@
                     <input id="autoDirectInput" type="checkbox" aria-describedby="directorHint" />
                     <strong>AI 导演</strong><span id="directorCalls"></span>
                   </label>
-                  <div class="muted" id="directorHint">开启后，将上一段结尾的 3 帧发给看图模型，自动调整下一段分镜。可能计费，失败时会暂停审核。</div>
+                  <div class="muted" id="directorHint">用上一段结尾的 3 帧调整下一段分镜，可能计费。调用失败时会暂停。开启动作逻辑后，若 AI 发现影响下一段的明显动作冲突，也会停下来等你审核。</div>
                 </div>
               </details>
             </div>
@@ -787,6 +788,43 @@
       <button class="btn btn-primary" id="editExport">后台导出</button>
     </div>
     <div class="dialog-toasts" role="status"></div>
+  </dialog>
+
+  <dialog id="interactionDialog" class="studio-dialog media-dialog" aria-labelledby="interactionTitle">
+    <div class="modal-header">
+      <h3 id="interactionTitle">复核动作</h3>
+      <select id="interactionSegment" aria-label="复核分段"></select>
+      <button class="btn-icon" id="interactionClose" aria-label="关闭动作复核">×</button>
+    </div>
+    <div class="modal-body">
+      <div id="interactionSource" class="muted"></div>
+      <div class="interaction-compare">
+        <div>
+          <video id="interactionVideo" controls playsinline preload="metadata" aria-label="当前镜头"></video>
+          <div class="action-tools">
+            <button class="btn btn-secondary btn-sm" id="interactionFocus">细看播放位置前后 1 秒</button>
+            <button class="btn-link" id="interactionReset">看整段</button>
+          </div>
+        </div>
+        <div>
+          <div id="interactionFrames" aria-label="按时间顺序抽帧"></div>
+          <div class="muted">点图定位到播放器。留意接触顺序、物体去向和动作后的状态。</div>
+        </div>
+      </div>
+      <details id="interactionPlan"><summary>本次画面的拍摄要求</summary><div id="interactionText"></div></details>
+      <div id="interactionStatus" role="status"></div>
+      <div id="interactionResult" class="action-card" hidden></div>
+      <div id="interactionEdit">
+        <label for="interactionFix">修改建议 <span class="muted" id="interactionHint"></span></label>
+        <textarea id="interactionFix" rows="2" maxlength="180" placeholder="例如，先把插头对准插孔，插稳后指示灯才亮。"></textarea>
+      </div>
+      <div class="muted">抽帧只在本机进行。AI 复核经确认后才发送当前抽帧和拍摄要求，可能计费。抽帧可能漏掉短暂动作。</div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-secondary" id="interactionCheck">AI 复核画面</button>
+      <button class="btn btn-ghost" id="interactionCopy">复制建议</button>
+      <button class="btn btn-primary" id="interactionApply">带回重拍</button>
+    </div>
   </dialog>
 
   <dialog id="refsDialog" class="studio-dialog media-dialog" aria-labelledby="refsTitle">
@@ -1205,6 +1243,7 @@
   <script src="/static/recovery.js"></script>
   <script src="/static/continuity.js"></script>
   <script src="/static/actions.js"></script>
+  <script src="/static/action_review.js"></script>
   <script src="/static/flow.js"></script>
   <script src="/static/packages.js"></script>
   <script src="/static/projects.js"></script>

@@ -28,7 +28,15 @@ ambient sound and music. Preserve each speaker and all dialogue in
 next_draft verbatim, including language tags and punctuation. No audio is supplied. Do not infer it.
 Keep all reference and subject labels in next_draft exactly as written and assigned. Do not copy any
 other labels from preceding_prompt. Never add an alignment instruction, the renderer adds it.
-No explanation, extra headings, JSON or Markdown fences."""
+No explanation, extra headings or Markdown fences."""
+
+_CONFLICT = """
+There is exactly one exception to returning the revised next_draft. If the ending frames clearly
+contradict a required outcome of preceding_prompt or preceding_action AND the next clip relies on
+that outcome, pause by returning only {"action_conflict":"one visible reason in Simplified Chinese"}.
+Keep the reason under 120 characters on one line. No markup, dialogue or reference labels.
+Missing evidence, occlusion, intermediate motion, intentional mistakes and fantasy are not conflicts.
+Otherwise return only the revised next_draft as usual, never JSON."""
 
 _LABEL = re.compile(r"(?:<\s*|@)(?:Picture|Video|Audio|Image|Subject)\s*\d+\s*>?", re.I)
 _DIALOGUE = re.compile(r'<d>.*?</d>|“[^”]*”|「[^」]*」|"[^"\n]+"', re.S | re.I)
@@ -115,6 +123,21 @@ class DirectionChanged(ValueError):
     """The original approval is no longer current."""
 
 
+class ActionConflict(ValueError):
+    """A visible contradiction needs human review before continuing."""
+
+
+def _check_conflict(raw: str) -> None:
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.I)
+    if text.startswith("{"):
+        result = json.loads(text)
+        if isinstance(result, dict) and set(result) == {"action_conflict"}:
+            reason = action_logic.note(result["action_conflict"])
+            if reason:
+                raise ActionConflict(reason)
+        raise ValueError("动作复核结果无效。")
+
+
 def suggest_next(job: dict[str, Any], cfg: dict[str, Any], *,
                  before_send: Callable[[], None] | None = None) -> dict[str, str]:
     """Read a selected take and the edited next draft without modifying or submitting the job."""
@@ -185,6 +208,8 @@ def suggest_next(job: dict[str, Any], cfg: dict[str, Any], *,
             system += action_logic.instructions(job)
             system += ("Prefer the observed object locations and ownership at the cut over preceding_action. "
                        "Bridge to the planned next action without resetting or duplicating objects.")
+        check_action = automatic and job.get("action_logic")
+        system += _CONFLICT if check_action else "\nDo not return JSON."
         raw = call(conf, rw, system, parts, **({"automatic": True} if automatic else {}))
     except (RuntimeError, OSError, json.JSONDecodeError) as exc:
         # A proxy may echo credentials or private request content in its error body.
@@ -193,5 +218,7 @@ def suggest_next(job: dict[str, Any], cfg: dict[str, Any], *,
         code = re.match(r"LLM HTTP (\d{3})", str(exc))
         status = f"（HTTP {code[1]}）" if code else ""
         raise RuntimeError(f"改写服务调用失败{status}，请检查网络、API Key 和模型是否支持图片。") from None
+    if check_action:
+        _check_conflict(raw)
     prompt = validate_directed(raw, draft) if automatic else _validate(raw, draft)
     return {"prompt": prompt, "provider": provider}
