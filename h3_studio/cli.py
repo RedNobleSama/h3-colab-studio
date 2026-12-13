@@ -62,9 +62,11 @@ def _wait_job(job_id: str, timeout_min: int = 40) -> dict[str, Any]:
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
+    if args.save_host and not args.host:
+        raise ValueError("保存监听地址时请同时指定 --host。")
     if args.url:
         save_config({"colab_url": args.url})
-    run_server(host=args.host, port=args.port)
+    run_server(host=args.host, port=args.port, save_host=args.save_host)
     return 0
 
 
@@ -848,8 +850,9 @@ def build_parser() -> argparse.ArgumentParser:
     unpack.add_argument("--name", help="导入后的项目名称")
 
     s_serve = sub.add_parser("serve", help="启动本地 Web 控制台")
-    s_serve.add_argument("--host", default="127.0.0.1")
-    s_serve.add_argument("--port", type=int, default=8190)
+    s_serve.add_argument("--host", help="本次监听地址。未保存时默认 127.0.0.1，0.0.0.0 监听所有 IPv4 网卡")
+    s_serve.add_argument("--save-host", action="store_true", help="成功监听后在当前数据目录记住 --host，供下次启动使用")
+    s_serve.add_argument("--port", type=int, default=8190, help="本次端口，默认 8190")
     s_serve.add_argument("--url", help="可选：启动时更新 Colab ComfyUI 链接")
     s_serve.set_defaults(func=_cmd_serve)
 

@@ -687,6 +687,16 @@ class BrowserWorkflow(unittest.TestCase):
         get(".job-card").last.get_by_text("查看分镜").click()
         expect(get("#promptModalBody")).to_contain_text("第 52 条的动作 2")
         self.assertEqual(calls.count("/api/jobs/details"), 1)
+        # Plain HTTP on a LAN can lack the clipboard API. Keep manual copy usable.
+        page.evaluate("Object.defineProperty(navigator, 'clipboard', {value: undefined, configurable: true})")
+        get("#btnCopyPromptModal").click()
+        expect(get(".toast")).to_contain_text(["已选中全文，请手动复制。"])
+        self.assertEqual(page.evaluate("getSelection().toString()"), get("#promptModalBody").text_content())
+        page.evaluate("""Object.defineProperty(navigator, 'clipboard', {
+            value: { writeText: async text => { window.copiedPrompt = text; } }
+        })""")
+        get("#btnCopyPromptModal").click()
+        self.assertEqual(page.evaluate("window.copiedPrompt"), get("#promptModalBody").text_content())
         get("#btnOkPromptModal").click()
         get("#historySearch").fill("小岚")
         expect(get(".job-card")).to_have_count(1)

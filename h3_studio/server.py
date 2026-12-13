@@ -20,6 +20,7 @@ from . import (action_logic, action_review, cast_review, clips, cut_preview, dra
 from .batch import submit_images, submit_videos, submit_views
 from .comfy_client import COMFY, MONITOR, ComfyError
 from .config import (
+    DATA_DIR,
     LIBRARY_DIR,
     OUTPUTS_DIR,
     STATIC_DIR,
@@ -27,8 +28,10 @@ from .config import (
     THUMBS_DIR,
     ensure_dirs,
     load_config,
+    load_json,
     public_config,
     save_config,
+    save_json,
 )
 from .jobs import (
     POLL_STATES,
@@ -731,9 +734,28 @@ def _background_poller(stop_event: threading.Event) -> None:
         stop_event.wait(4.0)
 
 
-def run_server(host: str = "127.0.0.1", port: int = 8190) -> None:
+def _listen_host(host: str | None, settings: Path) -> str:
+    invalid = "工作台监听地址无效，使用 --host 127.0.0.1 --save-host 可恢复本机访问。"
+    if host is None:
+        try:
+            saved = load_json(settings, {})
+        except ValueError as exc:
+            raise ValueError(invalid) from exc
+        host = saved.get("host", "127.0.0.1") if isinstance(saved, dict) else None
+    if not isinstance(host, str) or not host.strip() or not host.isprintable():
+        raise ValueError(invalid)
+    return host.strip()
+
+
+def run_server(host: str | None = None, port: int = 8190, *, save_host: bool = False) -> None:
     ensure_dirs()
+    # Listening is a local operator choice, separate from the writable Web config.
+    settings = DATA_DIR / "serve.json"
+    host = _listen_host(host, settings)
     with ThreadingHTTPServer((host, port), StudioHandler) as httpd:
+        if save_host:
+            save_json(settings, {"host": host})
+            print(f"已保存工作台监听地址 {host}", flush=True)
         recover_jobs()
         edit_queue.start()
         if not MONITOR.is_alive():
@@ -741,7 +763,13 @@ def run_server(host: str = "127.0.0.1", port: int = 8190) -> None:
         stop_event = threading.Event()
         poller = threading.Thread(target=_background_poller, args=(stop_event,), daemon=True)
         poller.start()
-        print(f"H3 Colab Studio Web Console running at http://{host}:{httpd.server_port}", flush=True)
+        address, port = httpd.server_address
+        local = "127.0.0.1" if address == "0.0.0.0" else host
+        print(f"H3 Colab Studio Web Console running at http://{local}:{port}", flush=True)
+        if address == "0.0.0.0":
+            print(f"正在监听 0.0.0.0:{port}，其他设备请用本机局域网 IPv4 地址和端口 {port} 访问。", flush=True)
+        if not address.startswith("127."):
+            print("工作台无需登录。能连接的设备可以查看素材、修改设置和提交任务，请仅在可信网络中使用。", flush=True)
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:

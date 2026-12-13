@@ -2298,8 +2298,17 @@ function init() {
   $("btnClosePromptModal").addEventListener("click", () => $("promptModal").classList.add("hidden"));
   $("btnOkPromptModal").addEventListener("click", () => $("promptModal").classList.add("hidden"));
   $("btnCopyPromptModal").addEventListener("click", async () => {
-    await navigator.clipboard.writeText($("promptModalBody").textContent);
-    toast("已复制到剪贴板", "ok");
+    const body = $("promptModalBody");
+    const text = body.textContent;
+    try {
+      await navigator.clipboard.writeText(text);
+      toast("已复制到剪贴板", "ok");
+    } catch {
+      // Clipboard access may be absent on an HTTP LAN origin or declined by the user.
+      if ($("promptModal").classList.contains("hidden") || body.textContent !== text) return;
+      document.getSelection()?.selectAllChildren(body);
+      toast("已选中全文，请手动复制。");
+    }
   });
 
   syncSecondsUI($("secondsInput").value);
