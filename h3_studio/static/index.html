@@ -13,6 +13,7 @@
   <link rel="stylesheet" href="/static/studio.css" />
   <link rel="stylesheet" href="/static/references.css" />
   <link rel="stylesheet" href="/static/editing.css" />
+  <link rel="stylesheet" href="/static/flow.css" />
 </head>
 <body>
   <header class="topbar">
@@ -39,6 +40,11 @@
       <span class="muted" role="status" id="projectStatus"></span>
       <label class="project-scope hidden" id="projectScope"><input type="checkbox" id="projectOnly" />只看本项目任务</label>
     </section>
+    <details class="project-pack" id="recoveryGroup" hidden>
+      <summary id="recoveryCount">可恢复的创作草稿</summary>
+      <p class="muted">本机保留最近 30 份创作副本。恢复后请保存项目，素材和模型需仍然可用。</p>
+      <div id="recoveryList"></div>
+    </details>
     <section class="project-pack" aria-label="项目备份与迁移">
       <h4>备份与迁移</h4>
       <p>打包当前草稿、分镜和关联素材，还可以带上剪辑草稿、原视频、成片和后期草稿。</p>
@@ -49,6 +55,31 @@
       </div>
     </section>
     <div class="dialog-toasts" role="status"></div>
+  </dialog>
+  <dialog class="studio-dialog media-dialog" id="planDialog" aria-labelledby="planTitle">
+    <div class="modal-header">
+      <h3 id="planTitle">提交前核对</h3>
+      <button class="btn-icon" id="planClose" aria-label="关闭提交清单">×</button>
+    </div>
+    <div class="modal-body">
+      <p class="muted" id="planTarget"></p>
+      <div id="planBudget"></div>
+      <div id="planWarning" class="refs-warn" role="status"></div>
+      <section id="planInputs">
+        <h4>将要使用的素材</h4>
+        <div id="planMaterials"></div>
+      </section>
+      <section>
+        <h4 id="planSource">实际使用的描述</h4>
+        <div id="planShots"></div>
+      </section>
+      <p class="muted" id="planPreviewHint"></p>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-ghost" id="planBack">返回修改</button>
+      <button class="btn btn-secondary" id="planPreview">只试拍 4 秒</button>
+      <button class="btn btn-primary" id="planSubmit">确认提交</button>
+    </div>
   </dialog>
   <dialog class="studio-dialog media-dialog" id="packageDialog" aria-labelledby="packageTitle">
     <div class="modal-header">
@@ -172,6 +203,28 @@
     <section class="panel composer-panel">
       <div class="editor-body" id="editorBody">
         <div class="panel-header composer-title"><h2>创作台</h2><button id="exampleStory" class="btn-link"><svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 5l11 7-11 7z"/></svg>试用 30 秒示例</button></div>
+        <div id="creativeBar">
+          <button id="resumeDraft" class="btn-link" hidden></button>
+          <button id="creativeStatus" class="btn-link" aria-live="polite"></button>
+          <button id="flowOpen" class="btn-link" hidden>短片引导</button>
+        </div>
+        <section id="flow" aria-label="短片引导">
+          <div class="flow-title">
+            <strong id="flowTitle">做一条 30 秒短片</strong>
+            <button id="flowHide" class="btn-link">收起引导</button>
+          </div>
+          <div id="flowChoices">
+            <button data-start="person">用 SD 画人物</button>
+            <button data-start="assets">已有素材</button>
+            <button data-start="story">只写故事</button>
+            <button data-start="project">继续项目</button>
+          </div>
+          <div id="flowStep" hidden>
+            <span id="flowTip"></span>
+            <button id="flowNext" class="btn btn-secondary btn-sm"></button>
+            <button id="flowHome" class="btn-link">换个起点</button>
+          </div>
+        </section>
         <div class="mode-tabs" id="modeTabs" role="group" aria-label="选择创作方式">
           <button class="tab active" data-mode="ref" title="参考生视频 / 数字人"><svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5h12v14H3zM15 10l6-3v10l-6-3z"/></svg>参考视频</button>
           <button class="tab" data-mode="frames"><svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5h8v14H2zm12 0h8v14h-8z"/></svg>首尾帧</button>
@@ -1043,6 +1096,8 @@
   </div>
 
   <div class="toast-container" id="toasts" role="status"></div>
+  <script src="/static/recovery.js"></script>
+  <script src="/static/flow.js"></script>
   <script src="/static/packages.js"></script>
   <script src="/static/projects.js"></script>
   <script src="/static/cast.js"></script>

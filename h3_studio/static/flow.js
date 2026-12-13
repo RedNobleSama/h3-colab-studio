@@ -1,0 +1,215 @@
+/* Guided creation uses the same composer, validation and submission path as expert mode. */
+globalThis.studioFlow = (() => {
+  let started = false, tracked = null, initialized = false;
+  const el = (tag, text) => {
+    const item = document.createElement(tag);
+    item.textContent = text;
+    return item;
+  };
+  const scroll = target => {
+    target?.focus();
+    target?.scrollIntoView({block: "center"});
+  };
+  function step(title, note, label, action) {
+    $("flowTitle").textContent = title;
+    $("flowTip").textContent = note;
+    $("flowNext").textContent = label;
+    $("flowNext").onclick = action;
+  }
+  function locate(job) {
+    studioUI.pane("jobs");
+    const card = Array.from($("jobList").children).find(item => item.dataset.jobId === job.id);
+    card?.scrollIntoView({block:"center"});
+  }
+  function refresh() {
+    if (!initialized) return;
+    $("flowChoices").hidden = started;
+    $("flowStep").hidden = !started;
+    if (!started) {
+      $("flowTitle").textContent = "做一条 30 秒短片";
+      return;
+    }
+    const job = state.jobs.find(j => j.id === tracked && (j.project_id || null) === state.projectId);
+    const image = state.mode === "image";
+    const prompt = $("promptInput");
+    if (job && image === (job.mode === "image")) {
+      if (job.status === "review") return step("审核镜头", "在任务卡对照画面，决定继续或重拍。", "去审核", () => locate(job));
+      if (job.submission_uncertain || job.sync_error || job.status === "unconfirmed") {
+        return step("先找回任务", "请核对原队列，避免重复生成。", "查看任务", () => locate(job));
+      }
+      if (!["done", "cancelled", "error"].includes(job.status)) {
+        return step("正在制作", "任务已提交，完成后可以在任务区预览。", "查看进度", () => locate(job));
+      }
+      if (job.status === "done" && image) return step("选定人物", "挑选一张清晰的人像，点「用作人物参考」。",
+        job.batch_id ? "对比候选图" : "查看图片", () => job.batch_id ? showBatch(job) : locate(job));
+      if (job.status === "done" && !image) return job.trial_for
+        ? step("试拍已完成", "先看小样。满意后点下方生成按钮，正式拍摄将重新生成各段。", "看 4 秒小样", () => locate(job))
+        : step("检查成片", "可下载、按分镜剪辑，或到后期成片加字幕配乐。", "查看成片", () => locate(job));
+    }
+    if (state.mode === "ref" && !usingCharacter() && !state.tray.length) {
+      return step("选素材", "从素材库选图，人物图可点「设为人物」。", "选择素材", () => $("chooseMaterial").click());
+    }
+    if (state.mode === "frames" && !(state.firstId || state.lastId)) {
+      return step("选择画面", "至少选一张开场图或结束图。", "选择首帧", () => $("chooseFirst").click());
+    }
+    if (!prompt.value.trim() && !$("finalPromptInput").value.trim() && !(state.segmented && state.storyboard)) {
+      return step(image ? "设计人物" : "写下故事", image ? "描述长相和服装，也可以点「AI 写描述」。" :
+        "每行写一个新动作，或让 AI 根据你的想法生成分镜。", "去填写", () => scroll(prompt));
+    }
+    if (state.segmented && !state.storyboard) {
+      return step("拆成分镜", "手动分镜在本机完成，也可点「AI 分镜」让模型规划。", "手动分镜", createManualStoryboard);
+    }
+    if (state.segmented && state.storyboard) {
+      const index = state.storyboard.segments.findIndex(shot => !shot.prompt.trim());
+      if (index >= 0) return step("补充第 " + (index + 1) + " 段", "写下与上一段不同的新动作。", "去补充",
+        () => scroll($("storyboardList").children[index].querySelector("textarea")));
+    }
+    if (!$("colabUrlInput").value.trim() || $("workerToken").value) {
+      return step("连接算力", "编辑可以离线完成，生成前需连接 Colab。", "连接 Colab", () => studioUI.connect());
+    }
+    step(image ? "准备生图" : "核对拍摄计划", "检查实际用到的素材、文字和生成次数，确认后才提交。",
+      "核对清单", () => $("btnGenerate").click());
+  }
+
+  function start(kind) {
+    if (kind === "project") return $("projectOpen").click();
+    if ($("btnGenerate").disabled || $("btnRewrite").disabled) return toast("请等待当前操作完成。");
+    if (!state.storyboard) {
+      $("engineInput").value = "enhanced";
+      state.segmentPreference = true;
+      $("longTakeInput").checked = true;
+      setReviewMode("reviewWarningInput");
+      syncSecondsUI(30);
+      updateEngineUI();
+    }
+    tracked = null;
+    started = true;
+    if (kind === "person") $("btnCreateCharacter").click();
+    else {
+      setMode(kind === "story" ? "text" : "ref");
+      if (kind === "assets") $("chooseMaterial").click();
+      else $("promptInput").focus();
+    }
+    refresh();
+  }
+  function trial(payload) {
+    if (!payload.segmented || !["ref", "text"].includes(payload.mode) || payload.tray?.some(t => t.extend)) return null;
+    const {segmented, segment_prompts, review, review_on_warning, long_take, continuity_notes,
+      auto_direct, director_consent, ...short} = payload;
+    return {...short, seconds: 4, trial_for: payload.seconds,
+      final_prompt: segment_prompts?.[0] || payload.final_prompt || ""};
+  }
+  function materials(payload, report) {
+    const take = report?.takes?.[0];
+    if (take) {
+      const lines = take.references.map(ref => [ref.label, ref.role, ref.name].filter(Boolean).join(" · "));
+      if (take.extension) lines.push("接续原片 · " + take.extension);
+      if (take.tail_label) lines.push(take.tail_label + " · 自动接入上一段末帧");
+      return lines;
+    }
+    const name = id => state.assets.find(a => a.id === id)?.name || "素材已移除";
+    if (payload.mode === "frames") return [payload.first_id && "首帧 · " + name(payload.first_id),
+      payload.last_id && "尾帧 · " + name(payload.last_id)].filter(Boolean);
+    if (payload.mode === "image") return payload.tray.map((t, i) => "图片 " + (i + 1) + " · " + name(t.id));
+    return [];
+  }
+  function present(payload, report) {
+    const dialog = $("planDialog");
+    const isImage = payload.mode === "image";
+    const preview = trial(payload);
+    const count = payload.segmented ? segmentCount(payload.seconds) : payload.count || 1;
+    const director = payload.segmented && $("autoDirectInput").checked;
+    const caps = state.colabInfo?.capabilities;
+    const engine = isImage ? IMAGE_ENGINES[payload.engine].label : payload.engine === "enhanced" ? "SelfLift 增强" : "Lite";
+    $("planTitle").textContent = isImage ? "核对生图计划" : "核对 " + payload.seconds + " 秒拍摄计划";
+    $("planTarget").textContent = [engine, payload.aspect, payload.resolution, payload.colab_url].filter(Boolean).join(" · ");
+    $("planBudget").textContent = [
+      "GPU 生成 " + count + " 次", director ? "AI 导演最多 " + (count - 1) + " 次，另行确认" : "不调用 AI 改写",
+      payload.segmented ? "本机拼接" : "下载到本机",
+    ].join("　·　");
+    const warnings = [];
+    if (!caps) warnings.push("尚未验证当前算力端，请核对地址。");
+    if (payload.segmented && !payload.segment_prompts) warnings.push("各段共用描述，可能重复相同动作。建议先建立分镜。");
+    if (payload.segmented && caps?.motion_context === false) warnings.push("缺少 Motion Context，无法分段接续。");
+    if (payload.segmented && payload.last_id && caps?.end_guide === false) warnings.push("缺少尾帧引导节点。");
+    const missing = isImage ? (payload.engine === "ph3" ? "ph3_image" : "sd_image") : payload.engine;
+    if (caps?.[missing] === false) warnings.push("算力端未检测到 " + engine + " 所需的模型或节点。" +
+      (caps.missing?.[missing] || []).slice(0, 4).join("、"));
+    $("planWarning").textContent = warnings.join(" ");
+    const refs = materials(payload, report);
+    $("planInputs").hidden = !refs.length;
+    $("planMaterials").replaceChildren(...refs.map(line => el("div", line)));
+    const shared = payload.final_prompt.trim() || payload.prompt.trim();
+    const prompts = payload.segment_prompts || Array(payload.segmented ? count : 1).fill(shared);
+    $("planSource").textContent = payload.segment_prompts ? "分镜与时长" : payload.final_prompt.trim() ? "最终提示词" : "主描述";
+    let frame = 0;
+    const total = Math.round((payload.seconds || 0) * 24);
+    const rows = prompts.map((prompt, i) => {
+      const row = el("div", "");
+      if (payload.segmented) {
+        const end = frame + Math.floor(total / count) + (i < total % count ? 1 : 0);
+        row.append(el("strong", "第 " + (i + 1) + " 段 · " + +(frame / 24).toFixed(2) + "–" + +(end / 24).toFixed(2) + " 秒"));
+        frame = end;
+      }
+      row.append(document.createTextNode(prompt || "尚未填写"));
+      return row;
+    });
+    if (payload.continuity_notes) rows.push(el("div", "连续性要求 · " + payload.continuity_notes));
+    if (payload.negative_prompt) rows.push(el("div", "负面词 · " + payload.negative_prompt));
+    if (payload.checkpoint) rows.push(el("div", "底模 · " + payload.checkpoint));
+    if (payload.lora_name) rows.push(el("div", "LoRA · " + payload.lora_name + " × " + payload.lora_strength));
+    $("planShots").replaceChildren(...rows);
+    $("planPreviewHint").textContent = preview
+      ? "试拍使用" + (payload.segment_prompts ? "首段描述" : "共用描述") +
+        "，单独生成 4 秒，不调用 AI 导演。不会续拍或覆盖分镜。之后正式拍摄需另生成 " + count + " 段。" : "";
+    $("planPreview").hidden = !preview;
+    $("planSubmit").textContent = isImage ? "生成 " + count + " 张" : "正式拍摄 " + payload.seconds + " 秒";
+    return new Promise(resolve => {
+      let choice = null;
+      function finish(value) { choice = value; dialog.close(); }
+      $("planBack").onclick = $("planClose").onclick = () => finish(null);
+      $("planSubmit").onclick = () => finish(payload);
+      $("planPreview").onclick = () => finish(preview);
+      dialog.onclose = () => resolve(choice);
+      dialog.showModal();
+      dialog.querySelector(".modal-body").scrollTop = 0;
+    });
+  }
+  async function choose(payload) {
+    const stamp = () => JSON.stringify([collectRequestPayload(), state.storyboard, state.projectId,
+      $("colabUrlInput").value.trim(), $("autoDirectInput").checked]);
+    const before = stamp();
+    let chosen;
+    if (globalThis.studioReferences?.needed(payload)) {
+      const ok = await studioReferences.allow(payload, async report => {
+        chosen = await present(payload, report);
+        return !!chosen;
+      });
+      if (!ok) return null;
+    } else chosen = await present(payload);
+    if (chosen && (before !== stamp() || $("workerToken").value)) {
+      throw new Error("创作内容或算力地址已变化，请重新核对。本次未提交。");
+    }
+    return chosen;
+  }
+  function init() {
+    initialized = true;
+    const visibility = hidden => {
+      $("flow").hidden = hidden;
+      $("flowOpen").hidden = !hidden;
+      try { localStorage.setItem("h3.hideGuide", hidden ? "1" : "0"); } catch {}
+      refresh();
+    };
+    try { visibility(localStorage.getItem("h3.hideGuide") === "1"); } catch { refresh(); }
+    $("flowHide").onclick = () => visibility(true);
+    $("flowOpen").onclick = () => visibility(false);
+    $("flowHome").onclick = () => { started = false; tracked = null; refresh(); };
+    document.querySelectorAll("[data-start]").forEach(btn => { btn.onclick = () => start(btn.dataset.start); });
+    $("editorBody").addEventListener("input", refresh);
+    $("editorBody").addEventListener("change", refresh);
+    $("colabUrlInput").addEventListener("input", refresh);
+  }
+  return {init, refresh, choose, trial,
+    submitted(job) { tracked = job.id; refresh(); },
+    reset() { tracked = null; started = false; refresh(); }};
+})();

@@ -112,7 +112,9 @@ def _video_duration(path: Path, stream: dict[str, Any], options: tuple[str, ...]
                 continue
             first, last = min(start, first), max(start + duration, last)
         if proc.wait() == 0 and math.isfinite(last - first) and last > first:
-            return last - first
+            # FFprobe reports PTS and duration to six decimals. Subtracting
+            # nonzero start times as floats can turn a 1 ms offset into >1 ms.
+            return round(last - first, 6)
     return None
 
 

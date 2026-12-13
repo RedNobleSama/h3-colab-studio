@@ -1,0 +1,44 @@
+#creativeBar, .flow-title, #flowStep, #recoveryList > div {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px;
+}
+#creativeBar { font-size: 12px; margin-block: -9px 0; }
+#creativeBar:not(:has(button:not([hidden]):not(:empty))) { display: none; }
+#creativeBar button, #flow .btn-link { font-size: 12px; padding-block: 4px; }
+#creativeBar #creativeStatus { color: var(--muted); }
+#creativeStatus:empty { display: none; }
+#flow { padding: 12px 14px; background: linear-gradient(110deg, #18322f, #14232c); border-radius: 10px; }
+.flow-title { justify-content: space-between; }
+.flow-title strong { font-size: 14px; color: #b4f5e0; }
+#flowHide, #flowHome { color: var(--muted); }
+#flowChoices { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin-top: 8px; }
+#flowChoices button {
+  background: #17282c; border: 1px solid #35534f; border-radius: 7px; padding: 10px 4px;
+  font-size: 13px; color: var(--text); cursor: pointer;
+}
+#flowChoices button:hover { color: var(--primary); border-color: var(--primary); }
+#flowTip { color: #ccdbd9; flex: 1 1 210px; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+#flowStep { margin-top: 5px; }
+#recoveryList { display: grid; grid-template-columns: minmax(0, 1fr); max-height: 260px; overflow: auto; }
+#recoveryList > div { border-top: 1px solid var(--border); padding: 6px 0; }
+#recoveryList button:first-child { flex: 1; text-align: left; overflow-wrap: anywhere; }
+#recoveryGroup summary { cursor: pointer; }
+#planDialog { max-width: min(620px, 96vw); }
+#planDialog .modal-body { display: grid; gap: 14px; overflow-wrap: anywhere; line-height: 1.65; }
+#planDialog p, #planDialog h4 { margin: 0; }
+#planDialog h4 { font-size: 14px; margin-bottom: 6px; }
+#planDialog .modal-footer { flex-wrap: wrap; }
+#planBack { margin-right: auto; }
+#planBudget { font-size: 14px; color: var(--primary); background: var(--tint); padding: 10px 12px; border-radius: 8px; }
+#planShots > div, #planMaterials > div { border-bottom: 1px solid var(--border); font-size: 13px; padding: 6px 0; white-space: pre-wrap; }
+#planShots strong { display: block; color: var(--primary); }
+#planWarning:empty, #planPreviewHint:empty, #creativeBar [hidden], #flow[hidden], #flow [hidden],
+#planDialog [hidden], #recoveryGroup[hidden] { display: none; }
+@media (max-width: 1130px) {
+  #flowChoices { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 540px) {
+  #planDialog .modal-footer { gap: 6px; padding: 10px; }
+  #planDialog .btn { font-size: 13px; padding: 10px 7px; }
+  #flow { padding: 9px 11px; }
+  #flowChoices button { min-height: 40px; }
+}

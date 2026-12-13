@@ -1,4 +1,4 @@
-/* Store creative inputs only. A tab draft survives reloads; named files require Save. */
+/* Store creative inputs only. Recovery copies never replace named projects. */
 globalThis.studioProjects = (() => {
   const cacheKey = "h3.workspace.v1";
   const fields = [
@@ -39,9 +39,10 @@ globalThis.studioProjects = (() => {
     if (data === lastCache) return;
     lastCache = data;
     if (!busy && dirty) note("有未保存的修改");
-    else if (!busy) note(state.projectId ? "已保存 · v" + revision : "草稿仅在当前标签页保留");
+    else if (!busy) note(state.projectId ? "已保存 · v" + revision : "保存项目后可管理任务和备份");
     try { sessionStorage.setItem(cacheKey, data); }
     catch { note("浏览器无法保留草稿，请保存项目"); }
+    globalThis.studioRecovery?.update({id: state.projectId, revision, dirty, serialized});
   }
 
   function bind(id, rev) {
@@ -53,7 +54,7 @@ globalThis.studioProjects = (() => {
     renderJobs();
   }
 
-  function restore({id, name, revision: rev, draft}, dirty = false) {
+  function restore({id, name, revision: rev, draft}, dirty = false, recovery = null) {
     if (draft?.version !== 1 || !["ref", "text", "frames", "image"].includes(draft.mode)) {
       throw new Error("无法识别该草稿版本。");
     }
@@ -69,6 +70,8 @@ globalThis.studioProjects = (() => {
     }
     const lost = new Set(missing.filter(id => id && !exists(id)));
     if (lost.size && !confirm(`有 ${lost.size} 个关联素材已移除。是否忽略它们并继续打开？请核对分镜和素材编号。`)) return false;
+    if (recovery !== "tab") globalThis.studioRecovery?.reset(recovery);
+    globalThis.studioFlow?.reset();
     for (const key of fields) $(key).value = values[key];
     // Clear both menus before applying a saved model, even when the family hasn't changed.
     $("sdCheckpointInput").dataset.engine = "";
@@ -161,6 +164,7 @@ globalThis.studioProjects = (() => {
     if (copy) $("projectName").value = project.name;
     bind(project.id, project.revision);
     baseline = JSON.stringify(record);
+    globalThis.studioRecovery?.reset(null, true);
     remember();
     note(current() === baseline ? "已保存 · v" + revision : "有未保存的修改");
     await refreshList();
@@ -184,7 +188,7 @@ globalThis.studioProjects = (() => {
     }
   }
 
-  const allowSwitch = () => current() === baseline || confirm("当前修改还未保存，切换项目将放弃这些修改。确定继续吗？");
+  const allowSwitch = () => current() === baseline || confirm("当前修改还未保存为项目，确定切换创作内容吗？");
   async function open() {
     const id = $("projectSelect").value;
     $("projectSelect").value = "";
@@ -253,13 +257,24 @@ globalThis.studioProjects = (() => {
   async function init() {
     blank = JSON.parse(JSON.stringify(snapshot()));
     baseline = current();
+    let cached;
+    try { cached = JSON.parse(sessionStorage.getItem(cacheKey)); } catch {}
+    globalThis.studioRecovery?.init(record => {
+      if (busy || !allowSwitch()) return false;
+      const linked = record.project_id && Array.from($("projectSelect").options).some(o => o.value === record.project_id);
+      return restore({id: linked ? record.project_id : null, revision: linked ? record.project_revision : null,
+        name: record.name, draft: record.draft}, true, record);
+    }, cached);
     try {
-      const cached = JSON.parse(sessionStorage.getItem(cacheKey));
       if (cached) {
-        restore({...JSON.parse(cached.serialized), id: cached.id, revision: cached.revision}, cached.dirty);
+        const opened = restore({...JSON.parse(cached.serialized), id: cached.id, revision: cached.revision}, cached.dirty, "tab");
+        if (!opened) globalThis.studioRecovery?.reset(null);
         if (current() !== baseline) note("已恢复本页草稿 · 有未保存的修改");
       }
-    } catch { note("未能恢复上次草稿，请从项目列表打开。"); }
+    } catch {
+      globalThis.studioRecovery?.reset(null);
+      note("未能恢复上次草稿，请从项目列表打开。");
+    }
     $("projectSelect").onchange = () => operate(open);
     $("saveProject").onclick = () => operate(() => save(false));
     $("copyProject").onclick = () => operate(() => save(true));
@@ -277,7 +292,13 @@ globalThis.studioProjects = (() => {
         return true;
       },
     });
-    window.addEventListener("pagehide", remember);
+    window.addEventListener("pagehide", () => { remember(); globalThis.studioRecovery?.leave(); });
+    document.addEventListener?.("visibilitychange", () => {
+      if (document.hidden) { remember(); globalThis.studioRecovery?.leave(); }
+    });
+    document.addEventListener?.("input", event => {
+      if (event.target.closest("#editorBody, #projectName")) remember();
+    });
     setInterval(remember, 1500);
     remember();
     await refreshList();

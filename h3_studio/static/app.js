@@ -93,6 +93,7 @@ function onColabUrlChanged() {
 
 function renderColabStatus(info, errMsg = "") {
   globalThis.studioUI?.connection(info, errMsg);
+  globalThis.studioFlow?.refresh();
   updateCheckpoints(info?.capabilities);
   globalThis.studioEnhance?.updateWorker(errMsg);
   $("workerAdvice").classList.toggle("hidden", !info?.advice?.length);
@@ -421,6 +422,7 @@ function selectCharacter(asset, others = null) {
     return toast("配角档案已移除，请重新选择人物。", "err");
   }
   setMode("ref", asset.id, others ?? undefined);
+  globalThis.studioFlow?.refresh();
   $("characterReference").scrollIntoView?.({ block: "nearest" });
   $("promptInput").focus();
   toast("已设为人物参考。填写动作、场景和对白即可生成视频。", "ok");
@@ -861,6 +863,7 @@ function updateSegmentUI(seconds = clampSeconds($("secondsNumberInput").value ||
   globalThis.studioUI?.refresh(seconds);
   globalThis.studioWriter?.refresh();
   updateStoryboardWarning();
+  globalThis.studioFlow?.refresh();
   if (!$("btnGenerate").disabled && state.mode !== "image") {
     $("btnGenerate").textContent = !enabled ? "生成视频" : $("reviewInput").checked
       ? `生成第 1 段，共 ${count} 段` : `生成 ${count} 段并自动拼接`;
@@ -1186,19 +1189,11 @@ async function doGenerate() {
     $("colabUrlInput").focus();
     return;
   }
-  const payload = collectRequestPayload();
+  let payload = collectRequestPayload();
   const invalid = continuityError() || sdInputError(payload);
   if (invalid) {
     toast(invalid, "err");
     return;
-  }
-  if (payload.segmented && state.colabInfo?.capabilities?.motion_context === false) {
-    const missing = state.colabInfo.capabilities.missing?.motion_context || [];
-    toast("当前算力端缺少分段生成所需的节点或模型，请安装后重新检测。" + missing.slice(0, 3).join("、"), "err");
-    return;
-  }
-  if (payload.segmented && payload.last_id && state.colabInfo?.capabilities?.end_guide === false) {
-    return toast("当前算力端缺少尾帧引导节点 MiniMaxH3AddGuide，请更新 ComfyUI 或移除尾帧。", "err");
   }
   if (payload.segmented && state.storyboard) {
     if (state.storyboard.source !== rewriteSource(payload)) {
@@ -1236,25 +1231,34 @@ async function doGenerate() {
   }
   // 每次生成都绑定点击时的地址，避免检测、其他标签页或 CLI 改变上传目标。
   if ($("workerToken").value) return globalThis.studioUI?.connect("请先点击连接检测，验证刚输入的口令。");
-  try {
-    if (!confirmDirector(payload)) return;
-  } catch (error) {
-    return toast(error.message, "err");
-  }
   if (state.projectId) payload.project_id = state.projectId;
   payload.colab_url = topUrl;
   const btn = $("btnGenerate");
   btn.disabled = true;
   btn.textContent = payload.count ? `正在提交 ${payload.count} 张候选图...` : "上传素材并提交中...";
   try {
-    const endpoint = payload.mode === "image" ? "/api/generate/image" : "/api/generate/video";
-    const body = JSON.stringify(payload);
-    if (globalThis.studioReferences?.needed(payload)) {
+    if (globalThis.studioFlow) {
+      btn.textContent = "核对拍摄计划中…";
+      payload = await studioFlow.choose(payload);
+      if (!payload) return;
+    }
+    if (payload.segmented && state.colabInfo?.capabilities?.motion_context === false) {
+      const missing = state.colabInfo.capabilities.missing?.motion_context || [];
+      toast("当前算力端缺少分段生成所需的节点或模型，请安装后重新检测。" + missing.slice(0, 3).join("、"), "err");
+      return;
+    }
+    if (payload.segmented && payload.last_id && state.colabInfo?.capabilities?.end_guide === false) {
+      return toast("当前算力端缺少尾帧引导节点 MiniMaxH3AddGuide，请更新 ComfyUI 或移除尾帧。", "err");
+    }
+    if (!globalThis.studioFlow && globalThis.studioReferences?.needed(payload)) {
       btn.textContent = "在本机核对素材…";
       if (!await studioReferences.allow(payload)) return;
-      btn.textContent = "上传素材并提交中...";
     }
-    const res = await api(endpoint, { method: "POST", body });
+    if (!confirmDirector(payload)) return;
+    btn.textContent = "上传素材并提交中...";
+    const endpoint = payload.mode === "image" ? "/api/generate/image" : "/api/generate/video";
+    const res = await api(endpoint, { method: "POST", body: JSON.stringify(payload) });
+    globalThis.studioFlow?.submitted(res.job);
     if (state.config) state.config.colab_url = res.job.colab_url || topUrl;
     if (payload.count) {
       $("sdBatchNotice").textContent = res.batch_error || "";
@@ -1267,7 +1271,7 @@ async function doGenerate() {
     await loadJobs();
   } catch (e) {
     toast(e.message, "err");
-    if (payload.count) {
+    if (payload?.count) {
       $("sdBatchNotice").textContent = `未能确认本组提交情况，请先核对任务和远端队列再重试。${e.message}`;
       await loadJobs();
     }
@@ -1552,6 +1556,7 @@ function showJobPrompts(job, sd, imageModel) {
 }
 
 function renderJobs() {
+  globalThis.studioFlow?.refresh();
   globalThis.studioEditQueue?.render();
   renderBatch();
   const list = $("jobList");
@@ -1618,6 +1623,7 @@ function renderJobs() {
     const warnings = segments.map((s, i) => s.continuity?.warning
       ? `<div class="param-warn">第 ${i + 1} 段 · ${escapeHtml(s.continuity.warning)}</div>` : "").join("");
     const metaBadges = [
+      job.trial_for ? '<span class="badge ok">4 秒试拍</span>' : "",
       `<span class="badge ${stCls}">${escapeHtml(stLabel)}</span>`,
       `<span class="badge">${escapeHtml(taskLabel || job.task || job.mode)}</span>`,
       job.character_id ? `<span class="badge ok">${escapeHtml(job.character_name || "人物参考")}</span>` : "",
@@ -1681,6 +1687,17 @@ function renderJobs() {
     `;
 
     const actions = card.querySelector(".job-actions");
+    if (job.trial_for && job.status === "done") {
+      const back = document.createElement("button");
+      back.className = "btn btn-sm btn-secondary";
+      back.textContent = "返回创作台";
+      back.onclick = () => {
+        studioUI.pane("composer");
+        $("btnGenerate").focus();
+        toast("试拍已结束。请核对当前分镜，正式拍摄需要单独提交。");
+      };
+      actions.appendChild(back);
+    }
     if (remoteActive || ["preparing", "review", "directing"].includes(job.status)) {
       const btnCancel = document.createElement("button");
       btnCancel.className = "btn btn-sm btn-ghost";
@@ -1924,6 +1941,7 @@ async function testLlm(provider) {
 
 function init() {
   globalThis.studioUI?.init();
+  globalThis.studioFlow?.init();
   globalThis.studioWriter?.init();
   globalThis.studioReview?.init();
   globalThis.studioPost?.init();

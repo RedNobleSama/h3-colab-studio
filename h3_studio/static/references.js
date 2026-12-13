@@ -87,7 +87,7 @@ globalThis.studioReferences = (() => {
     });
   }
 
-  async function check(payload, submitting) {
+  async function check(payload, submitting, inspect) {
     if (pending || $("trimDialog").open) throw new Error("请先完成当前素材检查或截取。");
     pending = true;
     try {
@@ -102,6 +102,8 @@ globalThis.studioReferences = (() => {
           throw new Error("创作内容或算力设置已改变，请重新核对。本次未提交。");
         }
       }
+      ensureCurrent();
+      if (inspect && !await inspect(report)) return false;
       ensureCurrent();
       if (!submitting || report.takes.some(take => take.warnings.length)) {
         if (!await display(report, submitting)) return false;
@@ -268,5 +270,5 @@ globalThis.studioReferences = (() => {
     $("checkBatchRefs").onclick = () => preview(true);
   }
 
-  return {init, needed, allow: payload => check(payload, true), trimButton};
+  return {init, needed, allow: (payload, inspect) => check(payload, true, inspect), trimButton};
 })();

@@ -616,6 +616,10 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
     if not segmented and "segment_prompts" in req:
         raise ValueError("提供分镜时请启用分段生成。")
     seconds = sequence.duration(req) if segmented else clamp_video_seconds(req.get("seconds", 10))
+    trial_for = req.get("trial_for")
+    if trial_for is not None and (type(trial_for) not in (int, float) or not 15 < trial_for <= 150
+                                  or seconds != 4 or segmented or batch or mode not in {"text", "ref"}):
+        raise ValueError("试拍只支持长视频的 4 秒独立小样。")
     engine = req.get("engine", "enhanced")  # "enhanced" | "lite"
     if mode == "ref" and "segment_prompts" not in req and MENTION_RE.search(str(req.get("final_prompt") or "")):
         raise ValueError("请在主描述中用 @ 选择素材，最终提示词请使用 <Picture 1>、<Video 1>、<Audio 1> 等模型编号。")
@@ -732,6 +736,8 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
     }
     job.update(cast.job_metadata(chosen))
     job.update(project)
+    if trial_for is not None:
+        job["trial_for"] = trial_for
     if batch:
         job["video_batch_id"], job["video_index"], job["video_count"] = batch
     if extend_src:
@@ -1161,7 +1167,7 @@ def _after_clip(job: dict, parts: list[dict]) -> dict:
     if job.get("retake_only"):
         updates.update(status="review", review_reason="retake",
                        review_message=f"第 {idx + 1} 段已重拍。请选择要保留的版本，通过后在本机拼接，其他段保持不变。")
-    elif job.get("pause_after_retake"):
+    elif job.get("pause_after_retake") or (job.get("review") and parts[idx].get("versions")):
         updates.update(status="review", review_reason="retake", review_message="重拍已完成，请选定要保留的版本。")
     elif job.get("review_on_warning") and warning:
         updates.update(status="review", review_reason="warning", review_message="画面检查发现异常，请核对后再继续。")

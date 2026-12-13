@@ -96,6 +96,7 @@ class TestSegmentReview(StudioTestCase):
         first = self.poll(self.submit(seed=41))
         original = first["segments"][0]["file"]
         revised = self.poll(self.decide(first, "retake", prompt="slow turn", seed=0))
+        self.assertEqual(revised["review_reason"], "retake")
         graph = self.remote.queue_prompt.call_args.args[1]
         self.assertEqual(graph[workflows.N_SAMPLER]["inputs"]["seed"], 0)
         self.assertEqual(graph[workflows.N_COND]["inputs"]["prompt"], "slow turn")

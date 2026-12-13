@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from . import (clips, cut_preview, drafts, edit_drafts, edit_queue, edit_timeline, edit_usage, editing, enhance,
-               lora_jobs, package_transfers, postprocess, project_package, projects, reference_check)
+               lora_jobs, package_transfers, postprocess, project_package, projects, recovery, reference_check)
 from .batch import submit_images, submit_videos, submit_views
 from .comfy_client import COMFY, MONITOR, ComfyError
 from .config import (
@@ -286,6 +286,17 @@ class StudioHandler(BaseHTTPRequestHandler):
                 except ValueError as exc:
                     self._request_failed(exc, status=400)
                 return
+            if path == "/api/creative-drafts":
+                self._send_json({"ok": True, "drafts": recovery.summaries()})
+                return
+            if path.startswith("/api/creative-drafts/"):
+                try:
+                    record = recovery.read(path.removeprefix("/api/creative-drafts/"))
+                except ValueError as exc:
+                    self._request_failed(exc, status=400)
+                    return
+                self._send_json({"ok": True, "record": record})
+                return
             if path == "/api/projects":
                 self._send_json({"ok": True, "projects": projects.summaries()})
                 return
@@ -367,6 +378,9 @@ class StudioHandler(BaseHTTPRequestHandler):
                 body = self._read_json()
             except _CLIENT_DISCONNECT:
                 self.close_connection = True
+                return
+            if path == "/api/creative-drafts":
+                self._send_json({"ok": True, "record": recovery.save(body)})
                 return
             if path == "/api/project-packages/plan":
                 self._send_json({"ok": True, **project_package.plan(body)})
@@ -592,6 +606,11 @@ class StudioHandler(BaseHTTPRequestHandler):
             match = re.fullmatch(r"/api/project-packages/([0-9a-f]{48})", path)
             if match:
                 package_transfers.discard(match.group(1))
+                self._send_json({"ok": True})
+                return
+            if path.startswith("/api/creative-drafts/"):
+                revision = urllib.parse.parse_qs(parsed.query).get("revision", ["0"])[0]
+                recovery.discard(path.removeprefix("/api/creative-drafts/"), int(revision))
                 self._send_json({"ok": True})
                 return
             if path.startswith("/api/projects/"):
