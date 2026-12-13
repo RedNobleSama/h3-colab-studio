@@ -55,6 +55,7 @@ from .jobs import (
 from .rewriter import guides_status, sync_official_guides, test_provider
 
 RANGE_RE = re.compile(r"bytes=(\d+)-(\d*)")
+_CLIENT_DISCONNECT = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 LOG = logging.getLogger(__name__)
 _last_url_update = 0
 _idle_jobs_tag: tuple[tuple, str] | None = None
@@ -86,6 +87,31 @@ def _request_url(body: dict[str, Any]) -> str:
 
 class StudioHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    def handle_one_request(self) -> None:
+        # One handler may serve several requests on a keep-alive connection.
+        self._response_started = False
+        try:
+            super().handle_one_request()
+        except _CLIENT_DISCONNECT:
+            # The browser can go away while reading the next request, sending
+            # an error response, or flushing the last bytes of a response.
+            self.close_connection = True
+
+    def send_response(self, code: int, message: str | None = None) -> None:
+        if code >= 200:
+            self._response_started = True
+        super().send_response(code, message)
+
+    def _request_failed(self, exc: Exception, status: int = 500) -> None:
+        if self._response_started:
+            # Never append a second HTTP response to a partial media or JSON body.
+            self.close_connection = True
+            if not isinstance(exc, _CLIENT_DISCONNECT):
+                LOG.exception("发送本机响应失败")
+            return
+        # A reset from an upstream service still needs to reach the browser.
+        self._send_error(str(exc), status=status)
 
     def log_message(self, fmt: str, *args: Any) -> None:
         # Keep terminal clean unless debugging
@@ -257,9 +283,7 @@ class StudioHandler(BaseHTTPRequestHandler):
                         self.end_headers()
                         shutil.copyfileobj(stream, self.wfile, project_package.BLOCK)
                 except ValueError as exc:
-                    self._send_error(str(exc))
-                except ConnectionError:
-                    self.close_connection = True
+                    self._request_failed(exc, status=400)
                 return
             if path == "/api/projects":
                 self._send_json({"ok": True, "projects": projects.summaries()})
@@ -303,7 +327,7 @@ class StudioHandler(BaseHTTPRequestHandler):
 
             self._send_error("未知接口", status=404)
         except Exception as exc:
-            self._send_error(str(exc), status=500)
+            self._request_failed(exc)
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -322,6 +346,9 @@ class StudioHandler(BaseHTTPRequestHandler):
                         return
                     raw_name = urllib.parse.unquote(self.headers.get("X-Filename") or "upload.png")
                     item = add_asset_stream(raw_name, self.rfile, int(lengths[0]))
+                except _CLIENT_DISCONNECT:
+                    self.close_connection = True
+                    return
                 except Exception:
                     # A rejected or interrupted body must never be parsed as the next request.
                     self.close_connection = True
@@ -329,7 +356,11 @@ class StudioHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "asset": item})
                 return
 
-            body = self._read_json()
+            try:
+                body = self._read_json()
+            except _CLIENT_DISCONNECT:
+                self.close_connection = True
+                return
             if path == "/api/project-packages/plan":
                 self._send_json({"ok": True, **project_package.plan(body)})
                 return
@@ -501,11 +532,11 @@ class StudioHandler(BaseHTTPRequestHandler):
 
             self._send_error("未知接口", status=404)
         except ValueError as exc:
-            self._send_error(str(exc), status=400)
+            self._request_failed(exc, status=400)
         except ComfyError as exc:
-            self._send_error(str(exc), status=502)
+            self._request_failed(exc, status=502)
         except Exception as exc:
-            self._send_error(str(exc), status=500)
+            self._request_failed(exc)
 
     def do_DELETE(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -539,9 +570,9 @@ class StudioHandler(BaseHTTPRequestHandler):
                 return
             self._send_error("未知接口", status=404)
         except ValueError as exc:
-            self._send_error(str(exc), status=400)
+            self._request_failed(exc, status=400)
         except Exception as exc:
-            self._send_error(str(exc), status=500)
+            self._request_failed(exc)
 
 
 def _background_poller(stop_event: threading.Event) -> None:
