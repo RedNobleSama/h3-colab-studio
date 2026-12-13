@@ -223,6 +223,34 @@ async function uploadFiles(files) {
   }
 }
 
+async function confirmVideoRemoval(button, source, id, message) {
+  if (button.disabled) return false;
+  button.disabled = true;
+  const lines = [message];
+  try {
+    const usage = await api("/api/editing/usage", {method: "POST", body: JSON.stringify({source, id})});
+    if (usage.active_exports) lines.push(`有 ${usage.active_exports} 个本地导出任务正在使用此视频，建议等导出完成。`);
+    if (usage.total) {
+      lines.push(`有 ${usage.total} 份剪辑草稿引用此视频（含历史版本）`);
+      for (const row of usage.drafts) {
+        const name = row.name.length > 28 ? row.name.slice(0, 27) + "…" : row.name;
+        const details = [row.current && `当前 ${row.current} 段`, row.history && `历史 ${row.history} 版`,
+          row.named && `已命名 ${row.named} 版`].filter(Boolean);
+        lines.push(`「${name}」${details.join(" · ")}`);
+      }
+      if (usage.total > usage.drafts.length) lines.push(`还有 ${usage.total - usage.drafts.length} 份草稿。`);
+    }
+    if (usage.incomplete !== false) lines.push("部分本机剪辑或导出任务未能核对。");
+  } catch {
+    lines.push("无法核对本机剪辑和导出任务，请确认原视频已备份。");
+  } finally {
+    button.disabled = false;
+  }
+  if (button.isConnected === false) return false;
+  lines.push("删除后，引用它的剪辑需重新关联，正在导出的剪辑可能失败。");
+  return confirm(lines.join("\n"));
+}
+
 function renderAssets() {
   const list = $("assetList");
   const characters = state.assetFilter === "character";
@@ -276,9 +304,12 @@ function renderAssets() {
     if (a.kind === "image") globalThis.studioCast?.sceneButton(card, a);
     if (a.kind === "audio" || a.kind === "video") globalThis.studioReferences?.trimButton(card, a);
     if (a.kind === "video") globalThis.studioEnhance?.assetButton(card, a);
-    card.querySelector(".asset-del").addEventListener("click", async (ev) => {
+    const remove = card.querySelector(".asset-del");
+    remove.addEventListener("click", async (ev) => {
       ev.stopPropagation();
-      if (!confirm(`永久删除本地素材库中的「${profile?.name || a.name}」及其${profile ? "人物档案和" : ""}缩略图？此操作无法撤销。`)) return;
+      const message = `永久删除本地素材库中的「${profile?.name || a.name}」及其${profile ? "人物档案和" : ""}缩略图？此操作无法撤销。`;
+      const confirmed = a.kind === "video" ? await confirmVideoRemoval(remove, "asset", a.id, message) : confirm(message);
+      if (!confirmed) return;
       try {
         await api(`/api/assets/${encodeURIComponent(a.id)}`, { method: "DELETE" });
         state.tray = state.tray.filter((t) => t.id !== a.id);
@@ -1279,7 +1310,7 @@ function directorName(target) {
 }
 
 function automaticRemaining(job) {
-  if (!job.segments?.length || job.review || job.stop_after_segment || job.pause_after_retake) return 0;
+  if (!job.segments?.length || job.review || job.retake_only || job.stop_after_segment || job.pause_after_retake) return 0;
   return job.segments.length - job.segment_index - 1;
 }
 
@@ -1358,7 +1389,9 @@ function appendRetry(actions, job, disconnected) {
       : regenerate ? "切换地址会重新生成当前段。如果原地址仍可用，可先重试下载。\n"
       : disconnected ? "原任务可能仍在运行。切换地址会重新生成当前段。\n"
       : job.submission_uncertain ? "无法确认上次是否已提交，重试可能导致重复生成。\n" : "";
-    if (!confirm(`${warning}从第 ${job.segment_index + 1} 段继续将消耗 GPU 算力。${directorReminder(job)}\n确定使用以下地址吗？\n${url || job.colab_url}`)) return;
+    const operation = job.retake_only ? `只重拍第 ${job.segment_index + 1} 段` : `从第 ${job.segment_index + 1} 段继续`;
+    const guide = job.match_next ? "将上传下一段的首帧作为结尾参考。" : "";
+    if (!confirm(`${warning}${operation}将消耗 GPU 算力。${guide}${directorReminder(job)}\n确定使用以下地址吗？\n${url || job.colab_url}`)) return;
     return changeJob(job, button, "retry", url || sameWorker ? { colab_url: url || job.colab_url } : {});
   };
   actions.appendChild(button);
@@ -1519,6 +1552,7 @@ function showJobPrompts(job, sd, imageModel) {
 }
 
 function renderJobs() {
+  globalThis.studioEditQueue?.render();
   renderBatch();
   const list = $("jobList");
   const visibleJobs = globalThis.studioProjects?.visibleJobs() || state.jobs;
@@ -1566,7 +1600,7 @@ function renderJobs() {
     const imageModel = isImg ? IMAGE_ENGINES[job.engine || "ph3"] : null;
     const sd = !!imageModel?.checkpoint;
     const statusMap = {
-      preparing: ["准备下一段", "warn"],
+      preparing: [job.retake_only ? "准备重拍" : "准备下一段", "warn"],
       directing: ["AI 导演衔接中", "warn"],
       submitting: ["提交中", "warn"],
       unconfirmed: ["待确认", "warn"],
@@ -1734,18 +1768,19 @@ function renderJobs() {
       const btnDel = document.createElement("button");
       btnDel.className = "btn btn-sm btn-ghost";
       btnDel.textContent = disconnected ? "仅移除本地记录" : "删除";
-      btnDel.onclick = () => {
+      btnDel.onclick = async () => {
         const files = [job.local_file, job.clip_file].filter(Boolean);
         const message = disconnected
           ? "仅移除此任务的本地记录？远端任务可能仍在运行，移除后将停止跟踪和自动下载。"
           : segments.length
-            ? "永久删除任务记录、本地成片和所有已下载的分段？此操作无法撤销。"
+            ? "永久删除任务记录、本地成片和未被其他版本使用的分段？其他版本仍使用的分段会保留。此操作无法撤销。"
           : files.length
             ? `永久删除任务记录及以下本地成品？此操作无法撤销。\n${files.join("\n")}`
             : "删除这条任务记录？此操作无法撤销。";
-        const draft = !disconnected && job.local_file && !["image", "training"].includes(job.mode)
-          ? "\n这条任务的后期草稿也会被删除。" : "";
-        if (confirm(message + draft)) return changeJob(job, btnDel, disconnected ? "forget" : "delete");
+        const confirmed = !disconnected && job.local_file && !["image", "training"].includes(job.mode)
+          ? await confirmVideoRemoval(btnDel, "job", job.id, message + "\n这条任务的后期草稿也会被删除。")
+          : confirm(message);
+        if (confirmed) return changeJob(job, btnDel, disconnected ? "forget" : "delete");
       };
       actions.appendChild(btnDel);
     }
@@ -1776,6 +1811,7 @@ async function loadJobs(poll = false) {
     globalThis.studioTraining?.syncCompleted(state.jobs, data.jobs || []);
     state.jobs = data.jobs || [];
     renderJobs();
+    globalThis.studioEditing?.refreshRetakes?.();
     jobsEtag = response.headers?.get("ETag") || null;
   } catch (e) {
     jobsEtag = null; // Force a full response to clear the error state on the next successful poll.
@@ -1892,6 +1928,7 @@ function init() {
   globalThis.studioReview?.init();
   globalThis.studioPost?.init();
   globalThis.studioEditing?.init();
+  globalThis.studioEditQueue?.init();
   globalThis.studioEnhance?.init();
   globalThis.studioReferences?.init();
   globalThis.studioCast?.init();

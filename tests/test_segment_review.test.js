@@ -41,7 +41,7 @@ function setup(changes = {}) {
   };
   review.addActions(job, actions);
   const dialog = body.children[0];
-  return { button: actions.children[0], actions, calls, dialog, ctx, field: key => dialog.querySelector("[data-review=" + key + "]") };
+  return { job, review, button: actions.children[0], actions, calls, dialog, ctx, field: key => dialog.querySelector("[data-review=" + key + "]") };
 }
 
 test("审核后可改用旧版，按服务器的审核版本和文件确认", async () => {
@@ -93,6 +93,157 @@ test("最后一段本地拼接和恢复审核均不发送算力地址", async ()
   const paused = setup({ status: "cancelled", retry_stage: "review" });
   paused.button.onclick();
   assert.deepEqual(paused.calls, [{ id: "sample", action: "retry" }]);
+});
+
+const singleTake = {
+  parent_id: "parent", retake_from: 1, retake_only: true, match_next: true, original_take_file: "old.mp4",
+  segment_index: 1, segments: [
+    { seconds: 8, file: "entry.mp4", prompt: "entry", seed: 11 },
+    { seconds: 6.25, file: "main.mp4", prompt: "pick up", seed: 12,
+      versions: [{ file: "old.mp4", prompt: "pick up a cup", seed: 9 }] },
+    { seconds: 8, file: "end.mp4", prompt: "exit", seed: 3 },
+  ],
+};
+
+test("单段 AI 重拍词仅附相邻分镜文字，说明发送范围并留在可编辑草稿", async () => {
+  const {actions, field, ctx, calls} = setup(singleTake);
+  ctx.studioWriter = { request({read, disclosure, apply}) {
+    assert.match(disclosure, /相邻.*仅文字/);
+    assert.deepEqual({...read()}, {kind: "retake", original: "pick up", text: "pick up",
+      seconds: 6.25, previous: "entry", following: "exit"});
+    apply({prompt: "lift the cup"});
+  }};
+  actions.children[1].onclick();
+  await field("writeRetake").onclick();
+  assert.equal(field("prompt").value, "lift the cup");
+  assert.equal(calls.length, 0);
+});
+
+test("成片重拍默认从所选段起，切为单段可单独授权下一段首帧，确认前显示用量与发送地址", async () => {
+  const {actions, field, ctx, calls} = setup({...singleTake, status: "done"});
+  assert.equal(actions.children[0].textContent, "仅重拍第 2 段");
+  actions.children[1].onclick();
+  assert.equal(field("scope").hidden, false);
+  assert.equal(field("onward").checked, true);
+  assert.equal(field("matchBox").hidden, true);
+  field("segment").value = "1";
+  field("segment").onchange();
+  assert.match(field("note").textContent, /2 段（14.25 秒）.*GPU/);
+  field("only").checked = true;
+  field("only").onchange();
+  assert.match(field("note").textContent, /GPU 只重拍第 2 段（6.25 秒）.*其余原分镜/);
+  assert.equal(field("matchBox").hidden, false);
+  assert.equal(field("match").checked, false);
+  field("url").value = "https://new.invalid";
+  field("match").checked = true;
+  ctx.confirm = text => {
+    assert.match(text, /GPU 只重拍第 2 段（6.25 秒）/);
+    assert.match(text, /上传第 3 段的首帧（1 张图）/);
+    assert.ok(text.includes("https://new.invalid"));
+    return false;
+  };
+  await field("retake").onclick();
+  assert.equal(calls.length, 0);
+  ctx.confirm = () => true;
+  const pending = field("retake").onclick();
+  for (const key of ["onward", "only", "match", "segment"]) assert.equal(field(key).disabled, true);
+  await pending;
+  assert.deepEqual(calls, [{url: "/api/jobs/sample/review", action: "retake", revision: 7, segment_index: 1,
+    prompt: "pick up", seed: -1, colab_url: "https://new.invalid", retake_only: true, match_next: true}]);
+});
+
+test("切换分段清除首帧授权，末段和从此处重拍均不上传下段首帧", async () => {
+  for (const single of [true, false]) {
+    const {actions, field, ctx, calls} = setup({...singleTake, status: "done"});
+    actions.children[1].onclick();
+    field("only").checked = true;
+    field("only").onchange();
+    field("match").checked = true;
+    field("segment").value = "1";
+    field("segment").onchange();
+    assert.equal(field("match").checked, false);
+    field("match").checked = true;
+    if (single) {
+      field("segment").value = "2";
+      field("segment").onchange();
+    } else {
+      field("only").checked = false;
+      field("onward").onchange();
+    }
+    assert.equal(field("matchBox").hidden, true);
+    ctx.confirm = text => { assert.doesNotMatch(text, /上传|首帧/); return true; };
+    await field("retake").onclick();
+    assert.equal(calls[0].retake_only, single ? true : undefined);
+    assert.equal(calls[0].match_next, single ? false : undefined);
+  }
+});
+
+test("剪辑器入口锁定原片分镜与单段模式，只在明确确认后提交，失效入口返回 false", async () => {
+  const {review, job, field, calls, dialog, ctx} = setup({...singleTake, status: "done"});
+  assert.equal(review.openSingle({...job, status: "review"}, 1), false);
+  assert.equal(review.openSingle(job, 3), false);
+  assert.equal(review.openSingle({...job, segments: [{}]}, 0), false);
+  assert.equal(review.openSingle(job, 1), true);
+  assert.equal(review.openSingle(job, 0), false);
+  assert.equal(dialog.open, true);
+  assert.equal(field("segment").value, "1");
+  assert.equal(field("segment").disabled, true);
+  assert.equal(field("scope").hidden, true);
+  assert.equal(field("matchBox").hidden, false);
+  assert.match(field("note").textContent, /整条新版.*换用新版/);
+  assert.equal(calls.length, 0);
+  ctx.studioWriter = {request({busy}) { busy(true); busy(false); }};
+  await field("writeRetake").onclick();
+  assert.equal(field("segment").disabled, true);
+  await field("retake").onclick();
+  assert.equal(calls[0].segment_index, 1);
+  assert.equal(calls[0].retake_only, true);
+  assert.equal(calls[0].match_next, false);
+});
+
+test("单段审核可核对前后接缝、选择原成片版本，通过只做本地拼接", async () => {
+  const {actions, field, calls, ctx} = setup(singleTake);
+  actions.children[1].onclick();
+  assert.equal(field("nextBox").hidden, true);
+  assert.equal(field("matchBox").hidden, true);
+  assert.equal(field("scope").hidden, true);
+  assert.match(field("approve").textContent, /本地拼接/);
+  assert.equal(field("version").children[1].textContent, "原成片版本");
+  field("version").value = "1";
+  field("version").onchange();
+  assert.deepEqual(field("cuts").children.map(c => c.children[0].src), ["previous", "start", "end", "next"]
+    .map(slot => "/api/jobs/sample/cut-preview?index=1&file=old.mp4&slot=" + slot));
+  field("url").value = "";
+  ctx.confirm = () => assert.fail("Only local assembly is needed");
+  await field("suggest").onclick();
+  await field("approve").onclick();
+  assert.deepEqual(calls, [{url: "/api/jobs/sample/review", action: "approve", revision: 7, segment_index: 1,
+    file: "old.mp4"}]);
+});
+
+test("单段审核再次重拍沿用后段参考授权，逐次确认且不重发新建分支参数", async () => {
+  const {actions, field, calls, ctx} = setup(singleTake);
+  actions.children[1].onclick();
+  ctx.confirm = text => { assert.match(text, /上传第 3 段的首帧/); return true; };
+  await field("retake").onclick();
+  assert.deepEqual(calls, [{url: "/api/jobs/sample/review", action: "retake", revision: 7, segment_index: 1,
+    prompt: "pick up", seed: -1, colab_url: "https://worker.invalid"}]);
+});
+
+test("单段重拍失败可直接找回原成片版本，仍需审核，不触发首帧上传", async () => {
+  const segments = singleTake.segments.map((part, i) => i === 1 ? {...part, file: undefined} : part);
+  const {actions, field, calls, ctx} = setup({...singleTake, status: "error", retry_stage: "generate", segments});
+  assert.equal(actions.children[1].textContent, "找回旧版");
+  actions.children[1].onclick();
+  assert.equal(field("version").children[0].textContent, "原成片版本");
+  assert.equal(field("urlBox").hidden, true);
+  assert.equal(field("retake").hidden, true);
+  assert.equal(field("matchBox").hidden, true);
+  assert.equal(field("approve").textContent, "恢复此版到待审核");
+  ctx.confirm = () => assert.fail("Restore must stay local");
+  await field("approve").onclick();
+  assert.deepEqual(calls, [{url: "/api/jobs/sample/review", action: "restore", revision: 7, segment_index: 1,
+    file: "old.mp4"}]);
 });
 
 function configure(ctx, rw = {

@@ -34,6 +34,13 @@ class TestEditCLI(unittest.TestCase):
             return err.getvalue()
         return json.loads(out.getvalue())
 
+    def test_version_does_not_require_a_command_or_remote_worker(self):
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(SystemExit) as exit_status:
+            cli.main(["--version"])
+        self.assertEqual(exit_status.exception.code, 0)
+        self.assertEqual(out.getvalue().strip(), "h3-studio " + h3_studio.__version__)
+
     def test_list_exposes_copyable_refs_without_probing(self):
         items = [{"source": "asset", "id": "one", "title": "山"},
                  {"source": "job", "id": "two", "title": "海"}]
@@ -66,6 +73,7 @@ class TestEditCLI(unittest.TestCase):
         })
 
     def test_invalid_clips_rejected_before_probing(self):
+        self.assertEqual(cli._edit_clip("asset:quarter:0.1875:1")[2:], (5, 24))
         for clip in ("job", "job:", "file:x", "asset:../x", "job:x:1", "job:x:-0.01:1", "job:x:1:0",
                      "job:x:0:0.01", "job:x:NaN:1", "job:x:0:inf", "asset:x:0:1e308"):
             with self.subTest(clip=clip):

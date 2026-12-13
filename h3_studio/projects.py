@@ -89,6 +89,14 @@ def create_locked(name: str, draft: dict):
 def save(body: dict) -> dict:
     name, draft = validate(body)
     with config.storage_transaction():
+        if "edit" in body:
+            from . import edit_drafts
+
+            if body.get("id") is not None:
+                raise ValueError("请将剪辑另存到新项目。")
+            with create_locked(name, draft) as project:
+                edit_drafts.create_locked(project["id"], body["edit"])
+                return project
         previous = read(body["id"]) if body.get("id") is not None else None
         if previous and (type(body.get("revision")) is not int or previous["revision"] != body["revision"]):
             raise ValueError("项目已在其他窗口更新。请另存为副本或重新打开。")
@@ -96,10 +104,18 @@ def save(body: dict) -> dict:
 
 
 def remove(project_id: str, revision: int) -> None:
+    from . import edit_drafts
+
     with config.storage_transaction():
-        if type(revision) is not int or read(project_id)["revision"] != revision:
+        project = read(project_id)
+        if type(revision) is not int or project["revision"] != revision:
             raise ValueError("项目已在其他窗口更新，请刷新后确认。")
         _path(project_id).unlink()
+        try:
+            edit_drafts.remove(project_id)
+        except (OSError, ValueError):
+            config.save_json(_path(project_id), project)
+            raise
 
 
 def job_fields(req: dict) -> dict:

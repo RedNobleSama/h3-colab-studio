@@ -41,7 +41,7 @@
     </section>
     <section class="project-pack" aria-label="项目备份与迁移">
       <h4>备份与迁移</h4>
-      <p>打包当前草稿、分镜和关联素材，还可以带上本项目的成片和后期草稿。</p>
+      <p>打包当前草稿、分镜和关联素材，还可以带上剪辑草稿、原视频、成片和后期草稿。</p>
       <div>
         <button class="btn btn-sm btn-secondary" id="packageExport">导出当前项目</button>
         <button class="btn btn-sm btn-secondary" id="packageImport">导入项目包</button>
@@ -64,6 +64,17 @@
       <label class="package-name" id="packageNameRow">新项目名称
         <input id="packageName" type="text" maxlength="80" />
       </label>
+      <section id="packageEdit" class="package-edit hidden" aria-label="剪辑草稿">
+        <label id="packageEditRow" class="package-recipe">
+          <input type="checkbox" id="packageIncludeEdit" aria-describedby="packageEditSummary packageEditNote packageEditExternal" />
+          带上剪辑草稿和原视频
+        </label>
+        <strong id="packageEditHeading" class="hidden"></strong>
+        <div id="packageEditSummary" aria-live="polite"></div>
+        <div id="packageEditNote" class="muted"></div>
+        <div id="packageEditExternal" class="refs-warn"></div>
+        <div id="packageEditVideos" class="package-list"></div>
+      </section>
       <section id="packageVideos" class="package-videos hidden" aria-labelledby="packageVideoCount">
         <strong id="packageVideoCount" aria-live="polite"></strong>
         <div id="packageVideoHint" class="muted"></div>
@@ -89,6 +100,7 @@
       <span class="muted" id="packageTotal"></span>
       <button class="btn btn-secondary" id="packageCancel">返回</button>
       <button class="btn btn-primary" id="packageAction">继续</button>
+      <button class="btn btn-primary hidden" id="packageOpenEdit">打开并继续剪辑</button>
     </div>
   </dialog>
   <dialog class="studio-dialog help-dialog" id="workerDialog" aria-labelledby="workerTitle">
@@ -119,7 +131,7 @@
       <button data-route="frames"><strong>指定开头或结尾的画面</strong><span>点击首帧或尾帧位置，再去素材库选图。只选一张也可以生成。</span></button>
       <button data-route="image"><strong>先用 SD 画人物</strong><span>描述人物长相和服装，提交生图。在满意的成品上点「用作人物参考」，再写动作。</span></button>
       <button data-route="long"><strong>试试 30 秒连续故事</strong><span>加载一份可编辑的三段示例。先写开头，再推进动作，最后收尾。无需调用外部 AI。</span></button>
-      <button id="guideEdit"><strong>把几个视频剪成一条</strong><span>打开「任务与成品」里的本地剪辑，导入视频或选择已有成片。选段、排序后导出，再用「后期成片」加字幕和音乐。</span></button>
+      <button id="guideEdit"><strong>把几个视频剪成一条</strong><span>导入视频或选已有成片。长视频卡片上点「按分镜剪辑」，可检查接缝、试听并裁掉重复部分。导出后再加字幕和音乐。</span></button>
       <p>换电脑时，到「我的项目」导出包含原文件的项目包。勾选要带走的成片和后期草稿，导入后在「任务与成品」中点「后期成片」继续编辑字幕和混音。</p>
       <p>不知怎么写？在设置里选好 AI 服务，点「AI 写描述」或「AI 写故事」。可留空让 AI 构思，也能输入关键词或选素材。确认发送后会得到可编辑的草稿，点生成才用 Colab。</p>
     </div>
@@ -513,20 +525,76 @@
         <label class="param">每小时参考单价（元，选填）<input id="hourRate" type="number" min="0" step="0.01" placeholder="按自己的算力单价填写" /></label>
         <div class="muted" id="usageNotes"></div>
       </details>
+      <details id="editQueue" hidden>
+        <summary id="editQueueLabel">本地导出</summary>
+        <div id="editQueueList"></div>
+      </details>
       <div class="job-list" id="jobList"></div>
     </section>
   </main>
+
+  <dialog id="editHistoryDialog" class="studio-dialog" aria-labelledby="editHistoryTitle">
+    <div class="modal-header">
+      <h3 id="editHistoryTitle">剪辑版本历史</h3>
+      <button id="editHistoryClose" class="btn-icon" aria-label="关闭版本历史">×</button>
+    </div>
+    <div class="modal-body">
+      <p class="muted">自动保留最近 30 个旧版。给重要版本命名可长期保留，最多 10 个。历史只记录切点和设置，不复制原片。</p>
+      <fieldset id="editHistoryPanel" hidden>
+        <div id="editHistoryList" role="group" aria-label="已保存的剪辑版本"></div>
+        <section id="editHistoryDetail" aria-labelledby="editHistoryHeading">
+          <h4 id="editHistoryHeading"></h4>
+          <div id="editHistorySettings" class="muted"></div>
+          <div id="editHistoryCompare"></div>
+          <div id="editHistoryClips" aria-label="所选版本的片段"></div>
+          <div id="editHistoryWarning" class="refs-warn"></div>
+          <form id="editHistoryForm">
+            <label for="editHistoryName">版本名称</label>
+            <input type="text" id="editHistoryName" maxlength="40" placeholder="例如，裁掉重复画面前" required />
+            <button class="btn btn-sm btn-secondary" type="submit" id="editHistoryLabel">命名保留</button>
+            <button class="btn-link" type="button" id="editHistoryUnpin" hidden>取消保留</button>
+          </form>
+        </section>
+      </fieldset>
+      <div role="status" id="editHistoryStatus"></div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-ghost" id="editHistoryBack">返回剪辑</button>
+      <button class="btn btn-primary" id="editHistoryRestore" disabled>恢复此版本</button>
+    </div>
+  </dialog>
+
+  <dialog id="editCopyDialog" class="studio-dialog" aria-labelledby="editCopyTitle">
+    <form id="editCopyForm">
+      <h3 id="editCopyTitle">把剪辑另存为新项目</h3>
+      <p class="muted">同时保存当前创作台内容和剪辑切点。新项目共用本机原视频，原草稿保留。保存后可导出项目包。</p>
+      <label for="editCopyName">新项目名称</label>
+      <input id="editCopyName" type="text" maxlength="80" required autofocus />
+      <div id="editCopyError" role="alert"></div>
+      <div class="edit-line">
+        <button type="button" id="editCopyCancel" class="btn btn-ghost">取消</button>
+        <button type="submit" id="editCopySubmit" class="btn btn-primary">保存并打开项目</button>
+      </div>
+    </form>
+  </dialog>
 
   <dialog id="editDialog" class="studio-dialog" aria-labelledby="editHeading">
     <div class="modal-header">
       <h3 id="editHeading">本地剪辑</h3>
       <span id="editProject" class="muted"></span>
+      <span id="editDraftStatus" role="status"></span>
+      <button id="editDraftSave" class="btn-link">保存草稿</button>
+      <button id="editHistory" class="btn-link" aria-haspopup="dialog" disabled>版本历史</button>
+      <button id="editCopy" class="btn-link" aria-haspopup="dialog" disabled>另存项目</button>
+      <button id="editDraftReload" class="btn-link" hidden>读取最新</button>
+      <button id="editDraftOverwrite" class="btn-link" hidden>覆盖保存</button>
       <button class="btn-icon" data-dismiss aria-label="关闭本地剪辑">×</button>
     </div>
-    <fieldset id="editControls">
+    <div class="edit-scroll"><fieldset id="editControls">
       <div class="edit-picker">
         <select id="editSource" aria-label="视频来源"></select>
         <button class="btn btn-secondary" id="editAdd">＋ 添加片段</button>
+        <button class="btn btn-ghost" id="editReplace" title="用上方选中的视频替换当前段，保留位置和静音设置">替换当前段</button>
         <button class="btn btn-ghost" id="editImport" title="导入本机视频到素材库，并追加到本次剪辑">导入视频</button>
         <input type="file" id="editFile" accept=".mp4,.mov,.webm,.mkv,.avi" hidden />
       </div>
@@ -535,6 +603,10 @@
           <div class="edit-stage">
             <div id="editPlaceholder">选择已有视频或导入本机视频</div>
             <div id="editFrame" hidden><video id="editVideo" playsinline preload="metadata"></video></div>
+          </div>
+          <div class="edit-line edit-recovery" id="editRecovery" hidden>
+            <span id="editReason"></span>
+            <button id="editRetry" class="btn-link">原位重试</button>
           </div>
           <fieldset id="editTrim">
             <div class="edit-line edit-scrub">
@@ -550,19 +622,37 @@
               <button class="btn btn-sm btn-secondary" id="editOut">设为终点</button>
               <button class="btn btn-sm btn-secondary" id="editSplit">在此分割</button>
             </div>
-            <div class="edit-line edit-tips"><span class="muted">拖动进度条定位，或直接输入秒数。</span>
+            <div class="edit-line edit-tips"><span class="muted" id="editHint">拖动进度条定位，或直接输入秒数。</span>
+              <button class="btn-link" id="editRevert" hidden>撤销输入</button>
               <button class="btn-link" id="editReset">恢复整段</button>
             </div>
           </fieldset>
+          <section id="editShot" aria-label="分镜重拍" hidden>
+            <span id="editShotInfo"></span>
+            <div class="edit-line" id="editVersions" hidden>
+              <select id="editVersion" aria-label="已审核的重拍版本"></select>
+              <button class="btn-link" id="editUseVersion">换用新版</button>
+            </div>
+            <button class="btn-link" id="editRetake">单段重拍</button>
+          </section>
         </div>
         <div class="edit-sequence">
           <div class="edit-line">
             <strong id="editCount">片段顺序</strong>
             <button class="btn-link" id="editSequence">从头连播</button>
+            <button class="btn-link" id="editScan">检查重复</button>
+            <button class="btn-link" id="editUndo" title="撤销片段操作（Ctrl / ⌘ + Z）" aria-keyshortcuts="Control+Z Meta+Z">撤销</button>
+            <button class="btn-link" id="editRedo" title="重做片段操作（Ctrl + Y 或 Ctrl / ⌘ + Shift + Z）" aria-keyshortcuts="Control+Y Control+Shift+Z Meta+Shift+Z">重做</button>
             <button class="btn-link" id="editClear">清空</button>
           </div>
           <div id="editList" aria-label="剪辑片段"></div>
           <div id="editTrack" aria-label="片段时长分布"></div>
+          <div id="editSeams" hidden>
+            <div class="edit-line"><strong id="editScanNote" role="status"></strong>
+              <button id="editDismissScan" class="btn-link">收起</button>
+            </div>
+            <div id="editMatches"></div>
+          </div>
           <div class="edit-output">
             <label>成片名称<input type="text" id="editTitle" maxlength="80" placeholder="本地剪辑" /></label>
             <label>输出画幅<select id="editCanvas">
@@ -582,10 +672,10 @@
           <p class="muted" id="editHelp"></p>
         </div>
       </div>
-    </fieldset>
+    </fieldset></div>
     <div class="modal-footer">
       <div><strong id="editTotal"></strong><div id="editStatus" role="status" aria-live="polite"></div></div>
-      <button class="btn btn-primary" id="editExport">导出新视频</button>
+      <button class="btn btn-primary" id="editExport">后台导出</button>
     </div>
     <div class="dialog-toasts" role="status"></div>
   </dialog>
@@ -960,6 +1050,9 @@
   <script src="/static/portraits.js"></script>
   <script src="/static/review.js"></script>
   <script src="/static/post.js"></script>
+  <script src="/static/edit_drafts.js"></script>
+  <script src="/static/edit_history.js"></script>
+  <script src="/static/edit_queue.js"></script>
   <script src="/static/editing.js"></script>
   <script src="/static/enhance.js"></script>
   <script src="/static/studio.js"></script>

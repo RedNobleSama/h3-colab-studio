@@ -4,10 +4,19 @@
 #editDialog { width: min(985px, 95vw); max-height: 94dvh; font-size: 13px; }
 #editDialog[open] { display: flex; flex-direction: column; }
 #editDialog .modal-header { padding-block: 10px; }
+#editCopyDialog { width: min(420px, 94vw); }
+#editCopyForm { display: grid; gap: 12px; padding: 20px; font-size: 14px; }
+#editCopyForm h3, #editCopyForm p { margin: 0; }
+#editCopyForm p { line-height: 1.6; }
+#editCopyForm input { width: 100%; min-width: 0; }
+#editCopyForm .edit-line { justify-content: flex-end; }
+#editCopyError { color: #ffb99e; overflow-wrap: anywhere; }
+#editCopyError:empty { display: none; }
 #editDialog h3 { flex-shrink: 0; }
 #editProject { margin-right: auto; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 #editDialog fieldset { border: none; min-width: 0; margin: 0; padding: 0; }
-#editDialog #editControls { overflow-y: auto; padding: 16px 18px; }
+#editDialog .edit-scroll { overflow-y: auto; min-height: 0; }
+#editDialog #editControls { padding: 16px 18px; }
 .edit-picker, .edit-line { display: flex; gap: 9px; align-items: center; }
 .edit-picker { margin-bottom: 15px; }
 #editDialog input, #editDialog select { min-width: 0; font-size: 13px; padding: 8px; }
@@ -30,6 +39,14 @@
 #editSound { align-self: end; justify-self: center; padding-bottom: 9px; white-space: nowrap; }
 .edit-work label :is(select,input:not([type=checkbox])) { display: block; width: 100%; margin-top: 5px; }
 .edit-tips { justify-content: space-between; margin-top: 10px; font-size: 12px; flex-wrap: wrap; }
+#editShot {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  border-top: 1px solid var(--border); margin-top: 8px; padding-top: 6px; font-size: 12px;
+}
+#editShotInfo { color: var(--muted); overflow-wrap: anywhere; }
+#editVersions { flex: 1; min-width: 0; }
+#editDialog #editVersion { flex: 1; width: 0; padding-block: 5px; }
+#editUseVersion { font-weight: 600; }
 #editDialog :disabled { opacity: .55; cursor: not-allowed; }
 #editCount { margin-right: auto; font-size: 14px; }
 .edit-sequence { display: flex; flex-direction: column; gap: 10px; }
@@ -39,6 +56,7 @@
 }
 #editList:empty { border: 1px dashed var(--border); border-radius: 10px; justify-content: center; }
 #editList:empty::before { content: "按添加顺序拼接，可重复选用同一视频"; color: var(--muted); text-align: center; }
+.edit-sequence:has(#editSeams:not([hidden])) #editList { min-height: 106px; height: clamp(106px, 14dvh, 155px); }
 .edit-row {
   flex: none; border: 1px solid transparent; border-radius: 9px; display: flex; align-items: center;
   padding: 4px 6px; gap: 4px; background: var(--inset);
@@ -77,4 +95,91 @@
   .edit-bounds button { padding-inline: 2px; }
   #editDialog .modal-footer { padding: 10px 12px; }
   .edit-output select { padding-inline: 4px !important; }
+}
+
+#editDialog [hidden], #editQueue[hidden] { display: none !important; }
+#editDialog .modal-header, .edit-sequence .edit-line { flex-wrap: wrap; }
+#editProject { flex: 1 1 70px; min-width: 0; }
+#editDraftStatus { max-width: min(42vw, 360px); font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+#editDraftStatus.error, .edit-task small, #editReason { color: #ffb99e; }
+#editDialog .btn-link:disabled { text-decoration: none; }
+#editDialog .btn-link { white-space: nowrap; }
+.edit-recovery { margin-top: 10px; justify-content: space-between; }
+#editSeams {
+  border: 1px solid #3b655e; border-radius: 9px; background: #112a28;
+  padding: 8px 11px; font-size: 12px;
+}
+#editScanNote, #editMatches span:first-child { margin-right: auto; font-variant-numeric: tabular-nums; }
+#editMatches { max-height: 120px; overflow: auto; }
+#editMatches .edit-line { gap: 6px; margin-top: 6px; }
+#editMatches button {
+  border: 1px solid #345b56; padding: 4px 6px; border-radius: 6px; cursor: pointer;
+  background: #193936; color: var(--text); font-size: 12px;
+}
+#editMatches button:hover { border-color: var(--primary); }
+#editMatches button:last-child { color: var(--primary); }
+#editQueue { background: var(--inset); padding: 8px 11px; border-radius: 10px; min-width: 0; }
+#editQueue summary { color: var(--primary); cursor: pointer; font-size: 13px; }
+#editQueueList { max-height: min(24vh, 200px); overflow: auto; }
+.edit-task {
+  display: flex; gap: 6px 10px; margin-top: 8px; padding-top: 8px; align-items: center;
+  flex-wrap: wrap; border-top: 1px solid var(--border); font-size: 12px;
+}
+.edit-task > span:first-child { flex: 1; min-width: 0; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
+.edit-task > span:nth-child(2) { color: var(--muted); }
+.edit-task progress { width: 100%; height: 6px; }
+.edit-task small { width: 100%; font-size: 12px; overflow-wrap: anywhere; }
+@media (max-width: 760px) {
+  #editDialog .modal-header { padding: 8px 12px; gap: 6px; }
+  #editHeading { margin-right: auto; }
+  #editProject { display: none; }
+  #editDraftStatus { order: 1; flex: 1 0 100%; max-width: none; }
+  #editDraftStatus:empty { display: none; }
+  #editDraftReload, #editDraftOverwrite { order: 2; }
+  .edit-picker .btn { padding-inline: 3px; font-size: 12px; }
+  #editCount { flex-basis: 100%; }
+  .edit-sequence .edit-line { justify-content: space-between; }
+  .edit-sequence .edit-line button { padding-block: 5px; }
+}
+
+/* Inline version list and selected cut details. */
+#editHistoryDialog { width: min(750px, 94vw); max-height: 92dvh; font-size: 13px; }
+#editHistoryDialog[open] { display: flex; flex-direction: column; }
+#editHistoryDialog .modal-body { min-height: 0; gap: 12px; }
+#editHistoryDialog p, #editHistoryHeading { margin: 0; line-height: 1.6; }
+#editHistoryDialog [hidden], #editHistoryStatus:empty, #editHistoryWarning:empty { display: none; }
+#editHistoryPanel {
+  border: 0; margin: 0; padding: 0; min-width: 0; display: grid;
+  grid-template-columns: minmax(190px, 32%) minmax(0, 1fr); gap: 16px;
+}
+#editHistoryList {
+  display: flex; flex-direction: column; gap: 5px; overflow: auto; max-height: min(418px, 53dvh);
+}
+#editHistoryList button {
+  flex: none; display: grid; gap: 3px; color: var(--text); background: var(--inset);
+  border-radius: 9px; border: 1px solid transparent; padding: 9px 11px; font: inherit;
+  text-align: left; cursor: pointer; overflow-wrap: anywhere;
+}
+#editHistoryList button:hover { border-color: var(--muted); }
+#editHistoryList button[aria-pressed=true] { border-color: var(--primary); background: var(--tint); }
+#editHistoryList small, #editHistoryClips small { color: var(--muted); font-size: 12px; }
+#editHistoryDetail { min-width: 0; display: flex; flex-direction: column; gap: 8px; overflow-wrap: anywhere; }
+#editHistoryHeading { font-size: 16px; }
+#editHistoryCompare { color: var(--primary); }
+#editHistoryClips { max-height: min(180px, 22dvh); overflow-y: auto; }
+#editHistoryClips > div { display: grid; gap: 4px; padding-block: 7px; border-top: 1px solid var(--border); }
+#editHistoryClips .refs-warn small { color: inherit; }
+#editHistoryForm { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 7px; margin-top: auto; }
+#editHistoryForm label { align-self: center; }
+#editHistoryName { min-width: 0; grid-row: 2; width: 100%; }
+#editHistoryLabel { grid-row: 2; }
+#editHistoryUnpin { grid-area: 1 / 2; }
+#editHistoryStatus { overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  #editHistoryPanel { grid-template-columns: minmax(0,1fr); gap: 10px; }
+  #editHistoryList { flex-direction: row; padding-bottom: 5px; }
+  #editHistoryList button { width: 155px; padding: 7px; }
+  #editHistoryList strong { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+  #editHistoryDialog .modal-body { padding: 12px; }
+  #editHistoryDialog .modal-footer { padding: 10px 12px; }
 }

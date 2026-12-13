@@ -117,6 +117,29 @@ def _take(part: dict[str, Any]) -> dict[str, Any]:
     return {k: part[k] for k in keys if k in part}
 
 
+def cut_checks(incoming: dict | None, following: dict) -> dict:
+    """Keep the two comparisons separable when another shot is replaced later."""
+    incoming = incoming or {}
+    warning = " ".join(c["warning"] for c in (incoming, following) if c.get("warning"))
+    return dict(incoming, available=True, incoming=incoming, following=following, warning=warning,
+                kind=incoming.get("kind") or following.get("kind", ""))
+
+
+def clear_replaced_checks(parts: list[dict], index: int) -> None:
+    """A retained shot's previous comparison may refer to footage no longer in this cut."""
+    for i, part in enumerate(parts):
+        if i == index:
+            continue
+        check = part.get("continuity") or {}
+        if i == index - 1 and "following" in check:
+            parts[i] = dict(part, continuity=check["incoming"])
+        elif check.get("previous_segment") == index + 1:
+            if "following" in check:
+                parts[i] = dict(part, continuity=cut_checks(None, check["following"]))
+            else:
+                parts[i] = {k: v for k, v in part.items() if k != "continuity"}
+
+
 def select_take(part: dict[str, Any], filename: str | None) -> dict[str, Any]:
     """Only select stored versions. Never open a path supplied by the client."""
     versions = list(part.get("versions", []))
@@ -125,9 +148,7 @@ def select_take(part: dict[str, Any], filename: str | None) -> dict[str, Any]:
     chosen = next((v for v in versions if v["file"] == filename), None)
     if not chosen:
         raise ValueError("未找到指定版本，请刷新后重试。")
-    path = config.OUTPUTS_DIR / chosen["file"]
-    if not path.is_file() or not path.stat().st_size:
-        raise ValueError("选中的分段文件缺失，请恢复文件或重拍。")
+    _saved_video(config.OUTPUTS_DIR, chosen["file"], "选中的分段文件缺失，请恢复文件或重拍。")
     versions.remove(chosen)
     return {"frames": part["frames"], "seconds": part["seconds"], **chosen, "versions": versions}
 
@@ -161,11 +182,10 @@ def retake(job: dict[str, Any], index: int, req: dict[str, Any],
     if type(seed) is not int or not -1 <= seed < 2**64:
         raise ValueError("重拍种子须为 -1 或无符号 64 位整数。")
     seed = workflows.resolve_seed(seed)
-    validate_inputs(dict(job, segment_index=index), assets)
-
     parts = list(job["segments"])
-    if job["status"] == "done":
-        # The immutable prefix files are shared. Only copy plan fields to avoid
+    fork = job["status"] == "done"
+    if fork:
+        # Unchanged files are shared. Only copy plan fields to avoid
         # carrying over outputs, statistics, transfer state or the old revision.
         keys = ("colab_url", "mode", "task", "engine", "prompt", "final_prompt", "aspect", "resolution",
                 "width", "height", "seconds", "seed", "fast", "intensity", "tray", "references", "settings",
@@ -174,6 +194,14 @@ def retake(job: dict[str, Any], index: int, req: dict[str, Any],
         updated = {k: job[k] for k in keys if k in job}
         updated.update(id=f"series_{uuid.uuid4().hex}", created=time.time(), parent_id=job["id"],
                        retake_from=index, review_revision=0)
+        if req.get("retake_only") is True:
+            _segment_path(original, index)
+            updated.update(retake_only=True, match_next=req.get("match_next") is True,
+                           original_take_file=original["file"])
+    else:
+        updated = dict(job)
+    if fork and not updated.get("retake_only"):
+        clear_replaced_checks(parts, index)
         for i in range(index, len(parts)):
             old = parts[i]
             parts[i] = {k: old[k] for k in ("frames", "seconds", "prompt", "seed")}
@@ -182,7 +210,8 @@ def retake(job: dict[str, Any], index: int, req: dict[str, Any],
             if i > index and old.get("director_applied") and old.get("original_prompt"):
                 parts[i]["prompt"] = old["original_prompt"]
     else:
-        updated = dict(job)
+        # Single-shot forks keep the previously approved take for comparison
+        # and recovery. Further attempts append to the same version history.
         parts[index] = {"frames": original["frames"], "seconds": original["seconds"],
                         "versions": [*original.get("versions", []), _take(original)],
                         "take_id": uuid.uuid4().hex[:12]}
@@ -190,16 +219,32 @@ def retake(job: dict[str, Any], index: int, req: dict[str, Any],
     if index == 0:
         updated["seed"] = seed
     updated.update(segments=parts, segment_index=index, review=True, status="preparing", force_reupload=True)
-    if job["status"] != "done" and (job.get("review_on_warning") or job.get("auto_direct")):
+    validate_inputs(updated, assets)
+    if not fork and (job.get("review_on_warning") or job.get("auto_direct")):
         updated.update(review=job.get("review", False), pause_after_retake=True)
     return updated
 
 
+def _saved_video(root: Path, name: str | None, error: str) -> Path:
+    try:
+        path = media.managed_file(root, name, config.VIDEO_EXT)
+        if path.stat().st_size:
+            return path
+    except (ValueError, OSError):
+        pass
+    raise ValueError(error)
+
+
+def _segment_path(part: dict, index: int) -> Path:
+    if type(part.get("frames")) is not int or part["frames"] < 1:
+        raise ValueError(f"第 {index + 1} 段帧数无效，请核对分镜。")
+    return _saved_video(config.OUTPUTS_DIR, part.get("file"),
+                        f"已保存的第 {index + 1} 段缺失或无效，请先恢复原分段文件。")
+
+
 def _source_path(job: dict[str, Any], assets: dict[str, dict[str, Any]]) -> Path:
-    item = assets.get(job["extend"]["source_id"])
-    if not item or not (config.LIBRARY_DIR / item["file"]).is_file():
-        raise ValueError("延伸原片已不在素材库中。")
-    return config.LIBRARY_DIR / item["file"]
+    item = assets.get(job["extend"]["source_id"], {})
+    return _saved_video(config.LIBRARY_DIR, item.get("file"), "延伸原片已不在素材库中。")
 
 
 def _validate_keyframes(job: dict[str, Any], assets: dict[str, dict[str, Any]]) -> None:
@@ -218,21 +263,32 @@ def _validate_keyframes(job: dict[str, Any], assets: dict[str, dict[str, Any]]) 
             raise ValueError(f"首尾帧图片缺失，请恢复素材：{key}")
 
 
-def validate_inputs(job: dict[str, Any], assets: dict[str, dict[str, Any]]) -> None:
+def validate_inputs(job: dict[str, Any], assets: dict[str, dict[str, Any]], *, decode_retained: bool = False) -> None:
     """Check the whole timeline before spending GPU time on a later clip."""
+    index = job["segment_index"]
+    single = job.get("retake_only")
+    if job.get("match_next") and (not single or index + 1 >= len(job["segments"])):
+        raise ValueError("只能在单段重拍且保留下一段时使用下一段首帧。")
+    retained = []
     if job.get("extend"):
-        _source_path(job, assets)
-    for i, part in enumerate(job["segments"][:job["segment_index"]], 1):
-        path = config.OUTPUTS_DIR / part["file"]
-        if not path.is_file() or not path.stat().st_size:
-            raise ValueError(f"已保存的第 {i} 段缺失，请先恢复文件 {path.name}。")
+        retained.append(("延伸原片", _source_path(job, assets), job["extend"]["frames"]))
+    for i, part in enumerate(job["segments"]):
+        if i < index or (single and i > index):
+            retained.append((f"第 {i + 1} 段", _segment_path(part, i), part["frames"]))
     if job.get("mode") == "frames":
         _validate_keyframes(job, assets)
-        return
-    for ref in job["references"]:
-        item = assets.get(ref["id"])
-        if not item or not (config.LIBRARY_DIR / item["file"]).is_file():
-            raise ValueError(f"参考素材已不在素材库中：{ref['id']}")
+    else:
+        for ref in job["references"]:
+            name = assets.get(ref["id"], {}).get("file") or ""
+            path = config.LIBRARY_DIR / name
+            if path.name != name or path.is_symlink() or not path.is_file() or not path.stat().st_size:
+                raise ValueError(f"参考素材已不在素材库中：{ref['id']}")
+    if decode_retained and single:
+        for label, path, frames in retained:
+            try:
+                media.validate_video_output(path, frames)
+            except media.InvalidVideoOutput as exc:
+                raise ValueError(f"无法保留{label}，请先恢复原文件。{exc}") from exc
 
 
 def _render_prompt(job: dict, index: int) -> str:
@@ -258,6 +314,9 @@ def _render_prompt(job: dict, index: int) -> str:
     notes = " ".join(options.get("continuity_notes", "").split())
     if notes and notes not in " ".join(prompt.split()):
         cues.append(f"Keep these scene details consistent throughout the take. {notes}")
+    if job.get("match_next"):
+        cues.append("Approach the supplied ending image smoothly. Match the next shot's opening pose, "
+                    "composition and lighting at the final visible frame, without pausing or fading.")
     if not cues:
         return prompt
     # A cue belongs to the visual description, never the final music section.
@@ -268,7 +327,9 @@ def _render_prompt(job: dict, index: int) -> str:
 
 
 def build_workflow(job: dict[str, Any], assets: dict[str, dict[str, Any]], client: Any) -> tuple[dict, int, int, int]:
-    validate_inputs(job, assets)
+    # Full checks on a reused timeline run outside the storage transaction,
+    # before uploading any references or submitting the replacement.
+    validate_inputs(job, assets, decode_retained=True)
     index = job["segment_index"]
     part = job["segments"][index]
     prompt = _render_prompt(job, index)
@@ -292,6 +353,12 @@ def build_workflow(job: dict[str, Any], assets: dict[str, dict[str, Any]], clien
 
     task = storyboard.clip_task(job["task"], index)
     last_remote = None
+    if job.get("match_next"):
+        following = _segment_path(job["segments"][index + 1], index + 1)
+        with tempfile.TemporaryDirectory(dir=config.TMP_DIR, prefix="h3-guide-") as folder:
+            guide = Path(folder) / "next.png"
+            media.extract_segment_start(following, guide, *size)
+            last_remote = client.upload_file(url, guide, remote_name=f"h3s_{job['id']}_{index}_next.png", force=True)
     if keyed:
         if task == "I2VA":
             prompt = alignment_line(task, part["seconds"]) + "\n\n" + prompt
@@ -341,7 +408,7 @@ def assemble(job: dict[str, Any], assets: dict[str, dict[str, Any]]) -> Path:
             pass  # A corrupt or incomplete published file can be rebuilt locally.
         else:
             return output
-    paths = [config.OUTPUTS_DIR / s["file"] for s in job["segments"]]
+    paths = [_segment_path(s, i) for i, s in enumerate(job["segments"])]
     frames = [s["frames"] for s in job["segments"]]
     if job.get("extend"):
         paths.insert(0, _source_path(job, assets))

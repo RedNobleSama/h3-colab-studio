@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import math
 import re
 import shutil
 import sys
@@ -13,7 +14,7 @@ from typing import Any
 
 from PIL import Image
 
-from . import (direction, drafts, enhance, jobs, lora_jobs, portable_videos, postprocess, project_package, projects,
+from . import (__version__, direction, drafts, enhance, jobs, lora_jobs, portable_videos, postprocess, project_package, projects,
                reference_check, rewriter, sd, storyboard)
 from .comfy_client import COMFY, MONITOR
 from .config import FPS, OUTPUTS_DIR, PROJECT_ROOT, load_config, save_config
@@ -554,7 +555,8 @@ def _edit_clip(value: str) -> tuple[str, str, int, int | None]:
         return parts[0], parts[1], 0, None
     try:
         first, last = map(float, parts[2:])
-        start, end = round(first * FPS), round(last * FPS)
+        # Match Math.round on non-negative browser selections, including half frames.
+        start, end = math.floor(first * FPS + 0.5), math.floor(last * FPS + 0.5)
     except (ValueError, OverflowError):
         raise argparse.ArgumentTypeError("起始秒和结束秒必须是有限数字。") from None
     if first < 0 or end <= start:
@@ -610,6 +612,11 @@ def _cmd_projects(args: argparse.Namespace) -> int:
             video_ids = [item["id"] for item in portable_videos.choices(args.project_id)]
         record.update(project_id=args.project_id, video_ids=video_ids, include_drafts=args.include_drafts,
                       omit_sd_recipes=args.omit_sd_recipes)
+        if args.with_edit:
+            # The saved timeline may add source videos beyond the explicit selection.
+            record["include_edit"] = True
+            plan = project_package.plan(record)
+            record = dict(record, stamp=plan["stamp"])
         if args.manifest_only:
             record["include"] = []
         try:
@@ -623,7 +630,9 @@ def _cmd_projects(args: argparse.Namespace) -> int:
             args.path.unlink(missing_ok=True)
             raise
         result = {"path": str(args.path), "size": args.path.stat().st_size}
-        if args.all_videos or video_ids:
+        if args.with_edit:
+            result.update(video_count=len(plan["videos"]), edit=plan["edit"])
+        elif args.all_videos or video_ids:
             result["video_count"] = len(video_ids)
     else:
         with args.path.open("rb") as source:
@@ -647,6 +656,7 @@ def _cmd_build_notebook(_args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="h3-studio", description="H3 Colab Studio — 本地控制台与 CLI（Colab GPU 算力）")
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}", help="查看当前工作台版本")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     edit = sub.add_parser("edit", help="在本地裁剪、拼接素材视频和已完成的成片")
@@ -681,6 +691,9 @@ def build_parser() -> argparse.ArgumentParser:
     contents.add_argument("--video", dest="video_ids", action="append", metavar="JOB_ID",
                           help="按任务 ID 选入成片，可重复指定。用 projects videos 查看可选成片")
     contents.add_argument("--all-videos", action="store_true", help="选入本项目全部可导出的本地成片")
+    pack.add_argument("--with-edit", action="store_true",
+                      help="带上已保存的剪辑草稿和所用的完整原视频，可能包含未使用的画面及其他项目的成片。"
+                           "可与 --video 或 --all-videos 合用，与 --manifest-only 互斥")
     pack.add_argument("--without-post-drafts", dest="include_drafts", action="store_false",
                       help="省略所选成片的后期草稿及其专用音频，保留随成片保存的字幕")
     pack.add_argument("--omit-sd-recipes", action="store_true", help="省略素材的 SD 配方和仅被配方使用的底图")
@@ -859,6 +872,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.func is _cmd_projects and args.action == "export" and args.with_edit and args.manifest_only:
+        parser.error("--with-edit 和 --manifest-only 不能同时使用。")
     try:
         return int(args.func(args))
     except KeyboardInterrupt:

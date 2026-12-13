@@ -7,6 +7,7 @@ import re
 import subprocess
 import time
 import uuid
+from collections.abc import Callable
 from urllib.parse import quote
 
 from . import config, edit_captions, edit_render, jobs, media, portable_videos, postprocess, projects
@@ -78,7 +79,11 @@ def _resolve(source: str, item_id: str) -> dict:
 
 
 def _probe(source: str, item_id: str) -> dict:
-    clip = _resolve(source, item_id)
+    return _probe_clip(_resolve(source, item_id))
+
+
+def _probe_clip(clip: dict) -> dict:
+    """Use the same timeline for published sources and staged project restores."""
     try:
         info = media.probe_media(clip["path"], "video", timing=True, local_only=True)
     except (subprocess.SubprocessError, OSError, ValueError) as exc:
@@ -100,7 +105,7 @@ def prepare(req: dict) -> dict:
     return _public(_probe(*key))
 
 
-def _timeline(items: list) -> tuple[list[dict], int]:
+def _timeline(items: list, *, probe: bool = True, progress: Callable[[int], None] | None = None) -> tuple[list[dict], int]:
     if not isinstance(items, list) or not 1 <= len(items) <= 16:
         raise ValueError("请添加 1–16 段视频。")
     cache, clips, frames = {}, [], 0
@@ -111,11 +116,13 @@ def _timeline(items: list) -> tuple[list[dict], int]:
                     or any(type(item[k]) is not int for k in ("start", "end"))):
                 raise ValueError("请检查选段起止帧和静音设置。")
             if key not in cache:
-                cache[key] = _probe(*key)
+                if progress:
+                    progress(1)
+                cache[key] = _probe(*key) if probe else _resolve(*key)
             clip = cache[key]
             if clip["stamp"] != item["stamp"]:
-                raise ValueError("源视频已变化，请移除后重新添加。")
-            if not 0 <= item["start"] < item["end"] <= clip["frames"]:
+                raise ValueError("源视频已变化，请在剪辑窗口核对并重新关联。")
+            if not 0 <= item["start"] < item["end"] < 2**53 or (probe and item["end"] > clip["frames"]):
                 raise ValueError("选段超出原片或不足一帧。")
             frames += item["end"] - item["start"]
             clips.append(dict(clip, **item))
@@ -126,7 +133,7 @@ def _timeline(items: list) -> tuple[list[dict], int]:
     return clips, frames
 
 
-def export_video(req: dict) -> dict:
+def _settings(req: dict) -> dict:
     if not isinstance(req, dict) or set(req) - _OPTIONS:
         raise ValueError("剪辑参数无效。")
     title = req.get("title", "")
@@ -141,24 +148,43 @@ def export_video(req: dict) -> dict:
     if "project_id" in req and not isinstance(req["project_id"], str):
         raise ValueError("项目 ID 无效。")
     projects.job_fields(req)
-    clips, frames = _timeline(req.get("clips"))
-    width, height = postprocess.CANVASES[canvas] or tuple(clips[0][k] + clips[0][k] % 2 for k in ("width", "height"))
+    return dict(title=title, canvas=canvas, fit=fit, subtitles=subtitles, clips=req.get("clips"))
+
+
+def validate_request(req: dict) -> dict:
+    """Check a queued request without waiting for any decoders."""
+    recipe = _settings(req)
+    _timeline(recipe["clips"], probe=False)
+    if req.get("project_id"):
+        recipe["project_id"] = req["project_id"]
+    return recipe
+
+
+def export_video(req: dict, *, output_id: str | None = None, progress: Callable[[int], None] | None = None) -> dict:
+    recipe = _settings(req)
+    clips, frames = _timeline(recipe["clips"], progress=progress)
+    width, height = postprocess.CANVASES[recipe["canvas"]] or tuple(
+        clips[0][k] + clips[0][k] % 2 for k in ("width", "height"))
     if width * height > 4096 * 2160 or max(width, height) > 4096:
         raise ValueError("首段尺寸过大，请选择固定输出画幅。")
-    srt = edit_captions.splice(clips) if subtitles else ""
-    recipe = dict(title=title, canvas=canvas, fit=fit, subtitles=subtitles, clips=req["clips"])
-    output_id = f"edit_{uuid.uuid4().hex}"
+    srt = edit_captions.splice(clips) if recipe["subtitles"] else ""
+    output_id = output_id or f"edit_{uuid.uuid4().hex}"
+    if not re.fullmatch(r"edit_[0-9a-f]{32}", output_id):
+        raise ValueError("剪辑成片编号无效。")
     dest = config.OUTPUTS_DIR / f"{output_id}.mp4"
     started = time.time()
     # render publishes a verified, exclusive file. No storage lock during encoding.
-    edit_render.render(clips, dest, width, height, fit)
+    kwargs = {"progress": progress} if progress else {}
+    edit_render.render(clips, dest, width, height, recipe["fit"], **kwargs)
     try:
         for key, stamp in {_reference(c): c["stamp"] for c in clips}.items():
             if _resolve(*key)["stamp"] != stamp:
-                raise ValueError("导出期间源视频已变化，请重新添加。")
+                raise ValueError("导出期间源视频已变化，请在剪辑窗口核对并重新关联。")
+        if progress:
+            progress(99)  # Commit point: cancellation can no longer be accepted after this callback.
         job = dict(id=output_id, task="本地剪辑", engine="ffmpeg", mode="edit", status="done",
                    created=started, finished=time.time(), local_file=dest.name, width=width, height=height,
-                   seconds=round(frames / config.FPS, 3), edit_title=title, edit_recipe=recipe,
+                   seconds=round(frames / config.FPS, 3), edit_title=recipe["title"], edit_recipe=recipe,
                    postprocess=dict(srt=srt, burn=any(c["burn"] for c in clips)), **projects.job_fields(req))
         jobs._record_job(job)
     except Exception:

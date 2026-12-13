@@ -31,11 +31,11 @@ def _jpeg(path: Path, frame: int, width: int, height: int, identity: tuple[int, 
 
 
 def render(job: dict, index: int, filename: str, slot: str) -> bytes:
-    """A previous cut must belong to this timeline, a current take to the pending review."""
+    """Read only the selected take or its retained neighbors in this review."""
     parts = job.get("segments")
     if (not job.get("segmented") or job.get("status") != "review" or not isinstance(parts, list)
             or type(index) is not int or index != job.get("segment_index") or not 0 <= index < len(parts)
-            or slot not in ("previous", "start", "end")):
+            or slot not in ("previous", "start", "end", "next")):
         raise ValueError("只能查看当前待审核分段的衔接画面。")
     part = parts[index]
     if (not isinstance(filename, str) or not filename
@@ -54,11 +54,17 @@ def render(job: dict, index: int, filename: str, slot: str) -> bytes:
             source = next((a for a in config.load_json(config.ASSETS_PATH, [])
                            if a.get("id") == source_id and a.get("kind") == "video"), {})
             path = media.managed_file(config.LIBRARY_DIR, source.get("file"), config.VIDEO_EXT)
+    elif slot == "next":
+        if (job.get("retake_only") is not True or index + 1 >= len(parts)
+                or not isinstance(parts[index + 1], dict)):
+            raise ValueError("当前审核没有保留的下一段画面。")
+        part = parts[index + 1]
+        path = media.managed_file(config.OUTPUTS_DIR, part.get("file"), config.VIDEO_EXT)
     count, width, height = part.get("frames"), job.get("width"), job.get("height")
     if (type(count) is not int or count < 1
             or any(type(n) is not int or n < 2 or n % 2 for n in (width, height))):
         raise ValueError("分段尺寸或帧数无效。")
-    return _still(path, 0 if slot == "start" else count - 1, width, height)
+    return _still(path, 0 if slot in ("start", "next") else count - 1, width, height)
 
 
 def _still(path: Path, frame: int, width: int, height: int) -> bytes:

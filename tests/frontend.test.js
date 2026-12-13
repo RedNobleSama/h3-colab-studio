@@ -197,9 +197,16 @@ test("轮询不重叠，更新其他任务时保留已有视频，删除需确�
   const actions = video.querySelector(".job-actions").children;
   let message;
   ctx.confirm = (text) => { message = text; return false; };
+  responses["/api/editing/usage"] = {total: 1, drafts: [{name: "开场", current: 2, history: 3, named: 1}],
+    active_exports: 1, incomplete: false};
   await actions.find((a) => a.textContent === "删除").onclick();
   assert.match(message, /out\.mp4\nclip\.mp4/);
-  assert.ok(calls.every((c) => c.method === "GET"));
+  assert.match(message, /后期草稿也会被删除/);
+  assert.match(message, /「开场」当前 2 段 · 历史 3 版 · 已命名 1 版/);
+  assert.match(message, /1 个本地导出任务/);
+  assert.deepEqual(calls.filter(c => c.method !== "GET"), [
+    {method: "POST", url: "/api/editing/usage", body: {source: "job", id: "done"}},
+  ]);
 });
 
 test("失联和取消失败有明确提示，移除记录与重试不会重新生成", async () => {
@@ -265,14 +272,46 @@ test("删除素材时确认，后端拒绝删除时保留引用", async () => {
   state.tray = [{ id: "v", extend: true }];
   ctx.renderAssets();
   const button = $("assetList").children[0].querySelector(".asset-del");
+  responses["/api/editing/usage"] = {ok: false, error: "unknown endpoint"};
+  const messages = [];
+  ctx.confirm = message => { messages.push(message); return messages.length === 2; };
   await button.onclick({ stopPropagation() {} });
-  assert.equal(calls.length, 0);
-  ctx.confirm = () => true;
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /无法核对本机剪辑/);
+  assert.deepEqual(calls, [{method: "POST", url: "/api/editing/usage", body: {source: "asset", id: "v"}}]);
   responses["/api/assets/v"] = { ok: false, error: "素材正在使用" };
   await button.onclick({ stopPropagation() {} });
-  assert.equal(calls[0].method, "DELETE");
+  assert.deepEqual(calls.map(c => c.method), ["POST", "POST", "DELETE"]);
   assert.equal(state.tray[0].id, "v");
   assert.equal($("toasts").children.at(-1).textContent, "素材正在使用");
+});
+
+test("删除视频的剪辑核对只触发一次，列出旧版本和核对不全，不影响图片删除", async () => {
+  const {ctx, $, state, responses, calls} = await studio();
+  state.assets = [{id: "v", name: "剧场.mp4", kind: "video"}, {id: "p", name: "剧照.png", kind: "image"}];
+  ctx.renderAssets();
+  const [film, photo] = $("assetList").children.map(card => card.querySelector(".asset-del"));
+  let reply;
+  responses["/api/editing/usage"] = new Promise(resolve => { reply = resolve; });
+  const messages = [];
+  ctx.confirm = message => { messages.push(message); return false; };
+  const ev = {stopPropagation() {}};
+  const first = film.onclick(ev);
+  assert.equal(film.disabled, true);
+  await film.onclick(ev);
+  assert.equal(calls.length, 1);
+  reply({total: 5, drafts: [{name: "未关联项目的剪辑", current: 0, history: 2, named: 1}],
+    active_exports: 0, incomplete: true});
+  await first;
+  assert.equal(film.disabled, false);
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /未关联项目的剪辑」历史 2 版 · 已命名 1 版/);
+  assert.match(messages[0], /还有 4 份草稿/);
+  assert.match(messages[0], /未能核对/);
+  await photo.onclick(ev);
+  assert.match(messages[1], /剧照.png/);
+  assert.doesNotMatch(messages[1], /剪辑/);
+  assert.equal(calls.length, 1);
 });
 
 test("拼接失败后可以直接下载独立续片，拼接成功后两份文件均可下载", async () => {
@@ -422,7 +461,7 @@ test("分段任务按阶段启用中止、续跑和本地重试，并显示已�
   let message;
   ctx.confirm = (msg) => { message = msg; return false; };
   await action("删除").onclick();
-  assert.match(message, /所有已下载的分段/);
+  assert.match(message, /未被其他版本使用的分段.*其他版本仍使用的分段会保留/);
   await action("继续生成").onclick();
   assert.match(message, /重复生成/);
   assert.equal(retries().length, 0);
@@ -500,6 +539,22 @@ test("手动分镜按原描述的首次引用顺序编号，并保留原始素�
   await ctx.doGenerate();
   assert.equal(calls[0].body.prompt, original);
   assert.deepEqual(calls[0].body.segment_prompts, ["Make <Picture 2> wave", "Follow <Picture 1>"]);
+});
+
+test("重试单段重拍提示保留范围、首帧上传和目标地址，取消不请求 GPU", async () => {
+  const {ctx, $, calls, responses} = await studio();
+  const job = {id: "one", status: "error", segment_index: 1, colab_url: "https://worker.invalid",
+    retry_stage: "generate", retake_only: true, match_next: true, segments: [{}, {}, {}]};
+  responses["/api/jobs"] = {jobs: [job]};
+  await ctx.loadJobs();
+  const actions = $("jobList").children[0].querySelector(".job-actions").children;
+  let message;
+  ctx.confirm = value => { message = value; return false; };
+  await actions.find(a => a.textContent === "继续生成").onclick();
+  assert.match(message, /只重拍第 2 段.*上传下一段的首帧/);
+  assert.match(message, /worker.invalid/);
+  assert.equal(ctx.automaticRemaining(job), 0);
+  assert.equal(calls.some(c => c.url.includes("/retry")), false);
 });
 
 test("短片可在原地址明确重拍，普通重试下载不提交地址", async () => {
@@ -1258,6 +1313,7 @@ test("未命名纯文字草稿可预览导出，导入预览缺原件时隐藏�
   assert.equal(calls[0].body.name, "未命名项目");
   assert.equal("project_id" in calls[0].body, false);
   assert.match($("packageVideoHint").textContent, /保存项目后/);
+  assert.match($("packageVideoHint").textContent, /另存项目/);
   assert.equal($("packageVideoItems").children.length, 0);
   assert.equal($("projectName").value, "");
   assert.equal($("packageSelectRow").classList.contains("hidden"), true);
@@ -1297,6 +1353,177 @@ function importedProject(tray = []) {
   return {id: "travel", name: "旅行副本", revision: 1, draft: {mode: "ref", version: 1,
     media: {video: {prompt: "来自项目包", tray}}}};
 }
+
+const packageEdit = {title: "<b>夜色</b>", clips: 4, frames: 300, sources: 3};
+const timelineAsset = {id: "scene", kind: "video", name: "街道.mp4", size: 2048, edit_source: true};
+function planEdit(call) {
+  const report = planVideos(call);
+  report.available_edit = {...packageEdit, external: 1};
+  if (!call.body.include_edit) return report;
+  report.edit = packageEdit;
+  report.assets = [...report.assets, timelineAsset];
+  const index = call.body.video_ids.indexOf("post");
+  if (index < 0) report.videos.push({...packageVideos[1], edit_source: true});
+  else report.videos[index].edit_source = true;
+  report.videos.push({title: "外部成片", size: 1024, edit_source: true, external: true});
+  return report;
+}
+
+async function editPackagePage() {
+  const page = await studio({workspace: true});
+  const {ctx, $, calls, responses} = page;
+  localProjects(responses);
+  $("projectName").value = "新剪辑";
+  await $("saveProject").onclick();
+  ctx.document.body = new Element();
+  responses[packageApi + "plan"] = planEdit;
+  responses[packageApi + "export"] = {ticket: "download", size: 5120};
+  calls.length = 0;
+  return page;
+}
+
+test("剪辑草稿默认不导出，选择时提示完整原片、外部引用和字幕，重复勾选同一成片只计算一次大小", async () => {
+  const {ctx, $, calls} = await editPackagePage();
+  const saves = [];
+  ctx.studioEditDrafts = {async flushFor(id) {saves.push(id); return true;}};
+  await $("packageExport").onclick();
+  const option = $("packageIncludeEdit");
+  assert.deepEqual(saves, ["abc"]);
+  assert.equal(option.checked, false);
+  assert.equal(!!calls[0].body.include_edit, false);
+  assert.equal($("packageEdit").classList.contains("hidden"), false);
+  assert.match($("packageEditSummary").textContent, /<b>夜色<\/b>.*4 段.*12.5 秒.*3 份原视频/);
+  assert.match($("packageEditExternal").textContent, /1 条成片.*其他项目/);
+  assert.match($("packageEditNote").textContent, /完整原视频.*成片字幕.*剪掉.*静音/);
+  assert.equal($("packageEditVideos").children.length, 0);
+  option.checked = true;
+  const planning = option.onchange();
+  assert.equal(option.disabled, true);
+  await planning;
+  assert.equal(option.disabled, false);
+  assert.equal(calls.at(-1).body.include_edit, true);
+  assert.deepEqual(calls.at(-1).body.video_ids, []);
+  assert.equal($("packageEditVideos").children.length, 2);
+  const automatic = i => $("packageEditVideos").children[i].children[0].children[1].textContent;
+  assert.match(automatic(0), /自动加入.*成片字幕/);
+  assert.match(automatic(1), /非本项目/);
+  assert.match($("packageItems").children[1].children[1].children[1].textContent, /剪辑原视频/);
+  assert.match($("packageTotal").textContent, /7.0 KiB/);
+  const original = $("packageItems").children[1].children[0];
+  original.checked = false;
+  original.onchange();
+  assert.match($("packageNote").textContent, /须有内容相同/);
+  const post = $("packageVideoItems").children[1].children[0];
+  post.checked = true;
+  await post.onchange();
+  assert.deepEqual(calls.at(-1).body.video_ids, ["post"]);
+  assert.equal($("packageEditVideos").children.length, 1);
+  assert.match(automatic(0), /非本项目/);
+  assert.equal($("packageVideoItems").children[1].children[1].children[2].textContent, "剪辑原视频");
+  assert.match($("packageTotal").textContent, /5.0 KiB/);
+  await $("packageAction").onclick();
+  assert.deepEqual(calls.at(-1).body, {...calls.at(-2).body, include: ["lead"], stamp: "without-audio"});
+  assert.deepEqual(saves, ["abc", "abc", "abc", "abc"]);
+  option.checked = false;
+  await option.onchange();
+  assert.equal(!!calls.at(-1).body.include_edit, false);
+  assert.deepEqual(calls.at(-1).body.video_ids, ["post"]);
+  assert.equal($("packageEditVideos").children.length, 0);
+  assert.match($("packageTotal").textContent, /4.0 KiB/);
+});
+
+test("无项目时不打包未关联剪辑，保存失败或草稿损坏时仍能导出普通项目", async () => {
+  const page = await studio({workspace: true});
+  const {ctx, $, responses, calls} = page;
+  localProjects(responses);
+  responses[packageApi + "plan"] = planEdit;
+  ctx.studioEditDrafts = {flushFor() {assert.fail("Unassigned edits must stay local");}};
+  await $("packageExport").onclick();
+  assert.equal($("packageEdit").classList.contains("hidden"), true);
+  $("packageCancel").onclick();
+  $("projectName").value = "我的项目";
+  await $("saveProject").onclick();
+  ctx.studioEditDrafts.flushFor = async () => false;
+  await $("packageExport").onclick();
+  assert.match($("packageEditSummary").textContent, /未保存/);
+  assert.equal($("packageEditRow").classList.contains("hidden"), true);
+  assert.equal($("packageAction").classList.contains("hidden"), false);
+  $("packageCancel").onclick();
+  ctx.studioEditDrafts.flushFor = async () => true;
+  responses[packageApi + "plan"] = call => ({...planVideos(call), available_edit: {error: "原视频丢失"}});
+  await $("packageExport").onclick();
+  assert.match($("packageEditSummary").textContent, /原视频丢失/);
+  assert.equal($("packageAction").classList.contains("hidden"), false);
+  assert.equal(!!calls.at(-1).body.include_edit, false);
+});
+
+test("剪辑原片过期或未确认保存时禁止使用旧清单，取消剪辑选项后恢复", async () => {
+  const {ctx, $, calls, responses} = await editPackagePage();
+  await $("packageExport").onclick();
+  const option = $("packageIncludeEdit");
+  responses[packageApi + "plan"] = call => call.body.include_edit ? {ok: false, error: "视频已变化"} : planEdit(call);
+  option.checked = true;
+  await option.onchange();
+  assert.match($("packageStatus").textContent, /视频已变化/);
+  assert.equal($("packageAction").classList.contains("hidden"), true);
+  assert.equal(option.disabled, false);
+  await $("packageAction").onclick();
+  responses[packageApi + "plan"] = planEdit;
+  option.checked = false;
+  await option.onchange();
+  assert.equal($("packageAction").classList.contains("hidden"), false);
+  option.checked = true;
+  await option.onchange();
+  assert.equal($("packageAction").classList.contains("hidden"), false);
+  ctx.studioEditDrafts = {flushFor: async () => false};
+  await $("packageAction").onclick();
+  assert.match($("packageStatus").textContent, /未保存/);
+  assert.equal($("packageAction").classList.contains("hidden"), true);
+  assert.ok(calls.every(c => c.url === packageApi + "plan"));
+  option.checked = false;
+  await option.onchange();
+  assert.equal($("packageAction").classList.contains("hidden"), false);
+});
+
+test("导入含剪辑的项目包后可直接续剪，仍先确认切换当前项目，不重复导入", async () => {
+  const page = await studio({workspace: true});
+  const {ctx, $, state, responses, calls} = page;
+  const opened = [];
+  ctx.studioEditing = {openDraft() {opened.push(state.projectId);}};
+  $("promptInput").value = "保留编辑";
+  $("projectDialog").showModal();
+  const report = planEdit({body: {name: "原项目", video_ids: [], include_edit: true}});
+  await choosePackage(page, {edit: report.edit, videos: report.videos, assets: [{...timelineAsset, status: "new"}]});
+  assert.match($("packageEditSummary").textContent, /12.5 秒/);
+  assert.match($("packageEditNote").textContent, /片段顺序.*切点.*静音/);
+  assert.equal($("packageEditRow").classList.contains("hidden"), true);
+  assert.equal($("packageOpenEdit").classList.contains("hidden"), true);
+  const project = importedProject();
+  responses[packageApi + "import"] = {project};
+  responses["/api/projects"] = {projects: [project]};
+  await $("packageAction").onclick();
+  assert.match($("packageNote").textContent, /本地剪辑/);
+  assert.equal($("packageOpenEdit").classList.contains("hidden"), false);
+  assert.equal($("packageAction").classList.contains("btn-primary"), false);
+  assert.equal($("packageTitle").textContent, "项目已导入");
+  assert.equal($("packageEdit").classList.contains("hidden"), true);
+  assert.equal($("packageAction").textContent, "打开导入的项目");
+  ctx.confirm = () => false;
+  await $("packageOpenEdit").onclick();
+  assert.deepEqual(opened, []);
+  assert.equal($("packageDialog").open, true);
+  ctx.confirm = () => true;
+  await $("packageOpenEdit").onclick();
+  assert.deepEqual(opened, ["travel"]);
+  assert.equal($("packageDialog").open, false);
+  assert.equal($("projectDialog").open, false);
+  assert.equal($("studioGrid").dataset.pane, "jobs");
+  assert.equal(calls.filter(c => c.url === packageApi + "import").length, 1);
+  await choosePackage(page);
+  assert.equal($("packageOpenEdit").classList.contains("hidden"), true);
+  assert.equal($("packageAction").classList.contains("btn-primary"), true);
+  assert.equal($("packageEdit").classList.contains("hidden"), true);
+});
 
 test("预览导入成片和后期草稿，确认后独立刷新任务，保留未保存的编辑", async () => {
   const page = await studio({workspace: true});
@@ -2647,4 +2874,29 @@ test("单段最终提示词包含未转换的 @ 标签时不上传其他素材",
   assert.equal(calls.length, 0);
   assert.equal($("finalPromptDetails").open, true);
   assert.equal($("finalPromptInput").focused, true);
+});
+
+test("剪辑另存时创建独立项目，切换到新项目并保留当前创作内容，列表刷新失败不重复提交", async () => {
+  const {ctx, $, state, calls, responses, cache} = await studio({workspace: true});
+  state.projectId = "old";
+  $("projectName").value = "旧项目";
+  $("promptInput").value = "镜头跟随主角";
+  const edit = {title: "开场", clips: [{id: "first"}]};
+  responses["/api/projects"] = ({method}) => {
+    if (method === "GET") throw new Error("刷新失败");
+    return {project: {id: "new", revision: 1, name: "新剪辑"}};
+  };
+  await ctx.studioProjects.createWithEdit("新剪辑", edit);
+  const posts = calls.filter(c => c.url === "/api/projects" && c.method === "POST");
+  assert.equal(posts.length, 1);
+  assert.deepEqual(posts[0].body.edit, edit);
+  assert.equal(posts[0].body.id, undefined);
+  assert.equal(posts[0].body.draft.media.video.prompt, "镜头跟随主角");
+  assert.equal(state.projectId, "new");
+  assert.equal($("projectName").value, "新剪辑");
+  assert.match($("projectStatus").textContent, /已另存/);
+  const stored = JSON.parse(cache.get("h3.workspace.v1"));
+  assert.equal(stored.id, "new");
+  assert.equal(stored.dirty, false);
+  assert.equal(JSON.parse(stored.serialized).edit, undefined);
 });

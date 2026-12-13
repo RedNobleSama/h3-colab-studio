@@ -79,18 +79,23 @@ def snapshot(project_id: str | None, ids: list[str], *, include_drafts: bool = T
         if jid not in available:
             raise ValueError("所选视频不属于当前项目、尚未完成或本机文件已移除，请重新选择。")
         job, path = available[jid]
-        post = job.get("postprocess") or {}
-        if not isinstance(post, dict):
-            raise ValueError("视频的后期记录无效，请检查源文件。")
-        try:
-            draft = post_drafts.read(jid)["draft"] if include_drafts else None
-        except (OSError, ValueError) as exc:
-            raise ValueError("无法读取后期草稿，请检查备份或取消包含后期草稿。") from exc
-        items.append(dict(title=_title(job), ext=path.suffix.lower(), srt=post.get("srt", ""),
-                          burn=post.get("burn", False), draft=draft))
+        items.append(describe(job, path, include_drafts=include_drafts))
         paths.append(path)
     validate(items)
     return items, paths
+
+
+def describe(job: dict, path: Path, *, include_drafts: bool = False) -> dict:
+    """An implicit edit source carries the visible video and its exported subtitles only."""
+    post = job.get("postprocess") or {}
+    if not isinstance(post, dict):
+        raise ValueError("视频的后期记录无效，请检查源文件。")
+    try:
+        draft = post_drafts.read(job["id"])["draft"] if include_drafts else None
+    except (OSError, ValueError) as exc:
+        raise ValueError("无法读取后期草稿，请检查备份或取消包含后期草稿。") from exc
+    return dict(title=_title(job), ext=path.suffix.lower(), srt=post.get("srt", ""),
+                burn=post.get("burn", False), draft=draft)
 
 
 def validate(items: list[dict]) -> list[str]:

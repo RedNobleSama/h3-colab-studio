@@ -15,7 +15,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import clips, cut_preview, drafts, editing, enhance, lora_jobs, package_transfers, postprocess, project_package, projects, reference_check
+from . import (clips, cut_preview, drafts, edit_drafts, edit_queue, edit_timeline, edit_usage, editing, enhance,
+               lora_jobs, package_transfers, postprocess, project_package, projects, reference_check)
 from .batch import submit_images, submit_videos, submit_views
 from .comfy_client import COMFY, MONITOR, ComfyError
 from .config import (
@@ -299,6 +300,9 @@ class StudioHandler(BaseHTTPRequestHandler):
             if path == "/api/editing/sources":
                 self._send_json({"ok": True, "sources": editing.sources()})
                 return
+            if path == "/api/editing/tasks":
+                self._send_json({"ok": True, "tasks": edit_queue.list_tasks()})
+                return
             if path == "/api/assets":
                 self._send_json({"ok": True, "assets": list_assets()})
                 return
@@ -375,6 +379,40 @@ class StudioHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/editing/prepare":
                 self._send_json({"ok": True, "clip": editing.prepare(body)})
+                return
+            if path == "/api/editing/storyboard":
+                self._send_json({"ok": True, **edit_timeline.storyboard(body)})
+                return
+            if path == "/api/editing/scan":
+                self._send_json({"ok": True, "seams": edit_timeline.scan(body)})
+                return
+            if path == "/api/editing/usage":
+                self._send_json({"ok": True, **edit_usage.inspect(body)})
+                return
+            if path == "/api/editing/draft/history":
+                self._send_json({"ok": True, **edit_drafts.history(body)})
+                return
+            if path == "/api/editing/draft/label":
+                self._send_json({"ok": True, **edit_drafts.label(body)})
+                return
+            if path == "/api/editing/draft/restore":
+                self._send_json({"ok": True, **edit_drafts.restore(body)})
+                return
+            if path == "/api/editing/draft/read":
+                if set(body) != {"project_id"}:
+                    raise ValueError("请选择草稿所属的项目。")
+                self._send_json({"ok": True, **edit_drafts.read(body["project_id"])})
+                return
+            if path == "/api/editing/draft/save":
+                self._send_json({"ok": True, **edit_drafts.save(body)})
+                return
+            if path == "/api/editing/tasks":
+                self._send_json({"ok": True, "task": edit_queue.submit(body)})
+                return
+            m = re.fullmatch(r"/api/editing/tasks/([A-Za-z0-9_-]+)/(cancel|retry)", path)
+            if m:
+                action = edit_queue.cancel if m[2] == "cancel" else edit_queue.retry
+                self._send_json({"ok": True, "task": action(m[1])})
                 return
             if path == "/api/editing/export":
                 self._send_json({"ok": True, "job": editing.export_video(body)})
@@ -597,6 +635,7 @@ def run_server(host: str = "127.0.0.1", port: int = 8190) -> None:
     ensure_dirs()
     with ThreadingHTTPServer((host, port), StudioHandler) as httpd:
         recover_jobs()
+        edit_queue.start()
         if not MONITOR.is_alive():
             MONITOR.start()
         stop_event = threading.Event()
@@ -609,4 +648,5 @@ def run_server(host: str = "127.0.0.1", port: int = 8190) -> None:
             print("\nShutting down H3 Colab Studio...")
         finally:
             stop_event.set()
+            edit_queue.shutdown()
             poller.join(timeout=2)

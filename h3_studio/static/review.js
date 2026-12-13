@@ -26,14 +26,20 @@
             <span data-review="duration"></span>
             <a data-review="download">下载原段</a>
           </div>
-          <p class="review-warning" data-review="warning" role="status" hidden></p>
           <p class="review-raw-note">这里预览完整原段。拼接时会按计划时长裁切或补帧。</p>
-          <label data-review="urlBox">生成使用的 Colab 地址
-            <input type="text" data-review="url" spellcheck="false" autocomplete="off">
-          </label>
         </div>
         <div class="review-fields">
-          <p data-review="note"></p>
+          <fieldset class="review-policy" data-review="scope" aria-describedby="reviewPlan" hidden>
+            <legend>重拍范围</legend>
+            <label><input type="radio" name="retakeScope" data-review="onward">从这段起重拍</label>
+            <label><input type="radio" name="retakeScope" data-review="only">只重拍这一段</label>
+          </fieldset>
+          <p id="reviewPlan" data-review="note" role="status"></p>
+          <p class="review-warning" data-review="warning" role="status" hidden></p>
+          <label class="review-match" data-review="matchBox" hidden>
+            <input type="checkbox" data-review="match">
+            <span>用下一段首帧引导本段结尾<small>会额外上传 1 张图到 Colab，有助于衔接动作。</small></span>
+          </label>
           <div class="review-prompt-head">
             <label for="reviewPrompt">本段提示词</label>
             <div class="review-assist">
@@ -45,6 +51,9 @@
           <p id="reviewRetakeStatus" data-review="retakeStatus" role="status"></p>
           <label data-review="seedBox">重拍种子（-1 随机）
             <input type="number" min="-1" max="9007199254740991" step="1" data-review="seed">
+          </label>
+          <label data-review="urlBox">生成使用的 Colab 地址
+            <input type="text" data-review="url" spellcheck="false" autocomplete="off">
           </label>
           <section class="review-next" data-review="nextBox" hidden>
             <div class="review-meta">
@@ -92,6 +101,9 @@
     const frames = [["start", "本段开头"], ["end", "本段结尾"]];
     if (job.segment_index || job.extend) {
       frames.unshift(["previous", job.segment_index ? "上段结尾" : "原片结尾"]);
+    }
+    if (job.retake_only && job.segment_index + 1 < job.segments.length) {
+      frames.push(["next", "下段开头"]);
     }
     let enlarged = null;
     for (const [slot, label] of frames) {
@@ -166,18 +178,29 @@
     throw new Error("请在设置中配置支持图片的改写服务，也可直接手动修改。");
   }
 
-  function open(job) {
+  function openSingle(job, index) {
+    if (busy || dialog?.open || !job?.segmented || job.status !== "done" ||
+        !Number.isInteger(index) || !job.segments?.[index]?.file) return false;
+    open(job, index);
+    return true;
+  }
+
+  function open(job, fixedIndex) {
     init();
     const fork = job.status === "done";
+    const fromEditor = fixedIndex !== undefined;
+    const singleReview = !fork && job.retake_only === true;
     const restore = !fork && job.status !== "review";
     const segment = field("segment"), version = field("version"), video = field("video");
+    const onward = field("onward"), only = field("only"), match = field("match");
     const approve = field("approve"), retake = field("retake"), error = field("error");
     const prompt = field("prompt"), seed = field("seed"), url = field("url");
     const writeRetake = field("writeRetake"), undoRetake = field("undoRetake");
     const next = field("next"), suggest = field("suggest"), reset = field("reset"), undo = field("undo");
     const edits = new Map();
     let takes, take, beforeAI = null, beforeRetake = null;
-    field("title").textContent = fork ? "从指定段重拍" : restore ? "找回旧版" : "审核分段";
+    field("title").textContent = fromEditor ? `只重拍原片第 ${fixedIndex + 1} 段`
+      : fork ? "分段重拍" : restore ? "找回旧版" : singleReview ? "审核单段重拍" : "审核分段";
     const reason = field("reason");
     reason.textContent = job.status === "review" ? job.review_message || ({
       warning: "画面检查发现异常，已暂停。请核对衔接画面，选择通过或重拍。",
@@ -186,20 +209,26 @@
     }[job.review_reason] || "") : "";
     reason.hidden = !reason.textContent;
     choices(segment, job.segments.map((s, i) => `第 ${i + 1} / ${job.segments.length} 段`));
-    segment.value = String(fork ? 0 : job.segment_index);
-    segment.disabled = !fork;
+    segment.value = String(fork ? fixedIndex ?? 0 : job.segment_index);
+    const lockScope = !fork || fromEditor;
+    segment.disabled = field("scope").hidden = lockScope;
+    only.checked = fromEditor;
+    onward.checked = !fromEditor;
+    match.checked = false;
+    const single = () => fork ? fromEditor || only.checked : singleReview;
+    const hasNext = () => Number(segment.value) + 1 < job.segments.length;
+    const matchNext = () => single() && hasNext() && (fork ? match.checked : !!job.match_next);
     prompt.readOnly = restore;
     writeRetake.hidden = restore;
     field("seedBox").hidden = field("urlBox").hidden = retake.hidden = restore;
     approve.hidden = fork;
     url.value = job.colab_url;
-    retake.textContent = fork ? "重拍并创建新版" : "重拍本段";
-    const last = job.segment_index === job.segments.length - 1;
+    const joins = singleReview || job.segment_index === job.segments.length - 1;
     const autoContinue = job.review === false;
-    approve.textContent = restore ? "恢复此版到待审核" : last ? "通过并拼接成片"
+    approve.textContent = restore ? "恢复此版到待审核" : singleReview ? "通过并本地拼接" : joins ? "通过并拼接成片"
       : autoContinue ? "通过并恢复自动生成" : "通过并生成下一段";
 
-    const canEditNext = !restore && !fork && !last;
+    const canEditNext = !restore && !fork && !joins;
     const continuity = [job.long_take && "连续镜头设置", job.continuity_notes && "连续性要点"].filter(Boolean);
     const extra = continuity.length ? "、" + continuity.join("、") : "";
     const direct = canEditNext && job.auto_direct;
@@ -243,11 +272,12 @@
     }
     function setBusy(value) {
       busy = value;
-      for (const input of [field("close"), retake, approve, writeRetake, undoRetake, suggest, undo, next, prompt, seed, url]) {
+      for (const input of [field("close"), retake, approve, writeRetake, undoRetake, suggest, undo, next, prompt, seed,
+                           url, onward, only, match]) {
         input.disabled = busy;
       }
       reset.disabled = busy || !changed();
-      segment.disabled = busy || !fork;
+      segment.disabled = busy || lockScope;
       version.disabled = busy || takes.length === 1;
       directorStatus();
     }
@@ -286,15 +316,22 @@
         error.textContent = "AI 改写功能未加载，请刷新页面或手动编辑。";
         return;
       }
+      const index = Number(segment.value);
+      const neighbors = {};
+      if (single()) {
+        if (index) neighbors.previous = job.segments[index - 1].prompt;
+        if (hasNext()) neighbors.following = job.segments[index + 1].prompt;
+      }
       return globalThis.studioWriter.request({
         button: writeRetake,
         read: () => ({
           kind: "retake", original: take.prompt, text: prompt.value,
-          seconds: job.segments[Number(segment.value)].seconds,
+          seconds: job.segments[Number(segment.value)].seconds, ...neighbors,
           ...(job.long_take ? { long_take: true } : {}),
           ...(job.continuity_notes ? { continuity_notes: job.continuity_notes } : {}),
         }),
-        disclosure: "所选版本的原提示词、本段当前草稿及本段时长" + extra,
+        disclosure: "所选版本的原提示词、本段当前草稿及本段时长" + extra +
+          (Object.keys(neighbors).length ? "、相邻已保留分镜的提示词（仅文字）" : ""),
         apply: result => {
           beforeRetake = prompt.value;
           prompt.value = result.prompt;
@@ -327,18 +364,44 @@
       error.textContent = "";
     }
 
+    function retakePlan() {
+      const index = Number(segment.value);
+      const shots = job.segments.slice(index, single() ? index + 1 : undefined);
+      const seconds = Number(shots.reduce((sum, shot) => sum + shot.seconds, 0).toFixed(2));
+      return single()
+        ? `GPU 只重拍第 ${index + 1} 段（${seconds} 秒）。审核后沿用其余原分镜，在本机拼接整条新版。`
+        : `从第 ${index + 1} 段起逐段生成、逐段审核。共 ${shots.length} 段（${seconds} 秒），每段都会消耗 GPU 算力。`;
+    }
+
+    function updateScope() {
+      field("matchBox").hidden = !fork || !single() || !hasNext();
+      match.checked = false;
+      const note = field("note");
+      retake.textContent = "重拍本段";
+      if (fork) {
+        retake.textContent = single() ? `仅重拍第 ${Number(segment.value) + 1} 段` : "重拍并创建新版";
+        note.textContent = retakePlan() + (fromEditor
+          ? "原片和剪辑草稿保留。审核完成后重新打开本地剪辑，选中该段点「换用新版」。" : "原成片保留。");
+      } else if (restore) {
+        note.textContent = "恢复后仍需审核，不会自动提交生成任务。";
+      } else if (singleReview) {
+        note.textContent = "切换版本核对衔接。通过会采用当前预览版本，其余分镜保留，无需连接 Colab。" +
+          (matchNext() ? "再次重拍仍会上传下一段首帧。" : "");
+      } else {
+        note.textContent = "通过会采用当前预览版本。本段提示词和种子的修改仅用于重拍。各版本均可切换查看。";
+      }
+    }
+    only.onchange = onward.onchange = updateScope;
+
     function pickSegment() {
       const index = Number(segment.value);
       const part = job.segments[index];
       takes = [...(part.versions || [])].reverse();
       if (part.file) takes.unshift(part);
-      choices(version, takes.map((v, i) => part.file && i === 0 ? "当前版本" : `旧版 ${takes.length - i}`));
+      choices(version, takes.map((v, i) => singleReview && v.file === job.original_take_file
+        ? "原成片版本" : part.file && i === 0 ? "当前版本" : `旧版 ${takes.length - i}`));
       version.disabled = takes.length === 1;
-      field("note").textContent = fork
-        ? `原成片会保留。新版从第 ${index + 1} 段开始，余下 ${job.segments.length - index} 段将逐段生成、逐段审核。`
-        : restore
-          ? "恢复后仍需审核，不会自动提交生成任务。"
-          : "通过会采用当前预览版本。本段提示词和种子的修改仅用于重拍。各版本均可切换查看。";
+      updateScope();
       preview();
     }
     segment.onchange = pickSegment;
@@ -383,6 +446,10 @@
       error.textContent = "";
       const payload = { action, revision: job.review_revision || 0, segment_index: Number(segment.value) };
       if (action === "retake") {
+        if (fork && single()) {
+          payload.retake_only = true;
+          payload.match_next = matchNext();
+        }
         payload.prompt = prompt.value.trim();
         payload.seed = Number(seed.value);
         if (!payload.prompt) {
@@ -410,7 +477,7 @@
         if (!restore && (prompt.value !== take.prompt || seed.value !== "-1") &&
             !confirm("已改动的提示词或种子仅用于重拍。放弃编辑并通过当前预览版本吗？")) return;
       }
-      if (action === "retake" || (action === "approve" && !last)) {
+      if (action === "retake" || (action === "approve" && canEditNext)) {
         payload.colab_url = url.value.trim();
         if (!payload.colab_url) {
           error.textContent = "请填写生成所用的 Colab 地址。";
@@ -423,6 +490,10 @@
         let notice = resume
           ? `将从第 ${number} 段起自动生成剩余 ${count} 段，继续消耗 GPU 算力。`
           : `将使用 GPU ${action === "retake" ? "重拍" : "生成"}第 ${number} 段，完成后暂停等待审核。`;
+        if (action === "retake" && (fork || singleReview)) {
+          notice = retakePlan() + "原成片保留。";
+          if (matchNext()) notice += `\n会向下方 Colab 额外上传第 ${number + 1} 段的首帧（1 张图），用于引导本段结尾。`;
+        }
         if (action === "approve" && direct) {
           const calls = count - Number(!!payload.keep_next_prompt);
           if (payload.disable_director) notice += "\n通过后关闭本任务的 AI 导演。";
@@ -491,7 +562,7 @@
     if (job.parent_id) {
       const badge = document.createElement("span");
       badge.className = "badge";
-      badge.textContent = `重拍版 · 第 ${job.retake_from + 1} 段起`;
+      badge.textContent = job.retake_only ? `仅重拍第 ${job.retake_from + 1} 段` : `重拍版 · 第 ${job.retake_from + 1} 段起`;
       actions.appendChild(badge);
     }
     const part = job.segments[job.segment_index];
@@ -520,5 +591,5 @@
     }
   }
 
-  window.studioReview = { init, addActions };
+  window.studioReview = { init, addActions, openSingle };
 })();

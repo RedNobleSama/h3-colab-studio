@@ -166,6 +166,24 @@ globalThis.studioProjects = (() => {
     await refreshList();
   }
 
+  async function createWithEdit(name, edit) {
+    if (busy) throw new Error("正在处理另一个项目，请稍后再试。");
+    busy = true;
+    try {
+      const record = {name, draft: snapshot()};
+      const {project} = await api("/api/projects", {method: "POST", body: JSON.stringify({...record, edit})});
+      $("projectName").value = project.name;
+      bind(project.id, project.revision);
+      baseline = JSON.stringify(record);
+      remember();
+      note("已另存项目和剪辑。换电脑时点「导出当前项目」，勾选「带上剪辑草稿和原视频」。");
+      try { await refreshList(); }
+      catch { note("剪辑已另存，项目列表刷新失败。可直接导出当前项目。"); }
+    } finally {
+      busy = false;
+    }
+  }
+
   const allowSwitch = () => current() === baseline || confirm("当前修改还未保存，切换项目将放弃这些修改。确定继续吗？");
   async function open() {
     const id = $("projectSelect").value;
@@ -178,7 +196,7 @@ globalThis.studioProjects = (() => {
   }
 
   async function remove() {
-    if (!state.projectId || !confirm("删除当前项目文件并清空编辑区？已生成的任务和库中素材会保留。")) return;
+    if (!state.projectId || !confirm("删除当前项目、本地剪辑草稿及全部历史版本，并清空编辑区？已生成的任务和库中素材会保留。")) return;
     await api("/api/projects/" + encodeURIComponent(state.projectId) + "?revision=" + revision, {method: "DELETE"});
     restore({draft: blank});
     note("已删除项目文件");
@@ -265,5 +283,5 @@ globalThis.studioProjects = (() => {
     await refreshList();
   }
 
-  return {init, visibleJobs};
+  return {init, visibleJobs, createWithEdit};
 })();

@@ -5,6 +5,8 @@ import json
 import os
 import subprocess
 import tempfile
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 from .config import FPS
@@ -12,6 +14,7 @@ from .media import LOCAL_MEDIA_OPTIONS, ffmpeg_exe, ffprobe_exe
 
 _RATE = 48_000
 _SAMPLES = _RATE // FPS
+Progress = Callable[[int], None]
 
 
 def _fit(width: int, height: int, fit: str) -> str:
@@ -32,13 +35,50 @@ def _fit(width: int, height: int, fit: str) -> str:
     raise ValueError("请选择完整显示或居中裁满。")
 
 
-def _verify(path: Path, frames: int, audio: bool) -> None:
+def _run(cmd: list[str], timeout: int, progress: Progress | None, frames: int = 0) -> subprocess.CompletedProcess:
+    """Poll even when decoding is stalled. A cancellation must reap the child before cleanup."""
+    if progress is None:
+        return subprocess.run(cmd, check=True, capture_output=True, timeout=timeout)
+    progress(1 if frames else 96)
+    if frames:
+        stats = Path(cmd[-1]).with_name("progress.txt")
+        cmd = [cmd[0], "-progress", str(stats), *cmd[1:]]
+    with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        deadline = time.monotonic() + timeout
+        percent = 1 if frames else 96
+        try:
+            while True:
+                try:
+                    stdout, stderr = proc.communicate(timeout=0.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise
+                    if frames and stats.is_file():
+                        # FFmpeg writes key/value blocks. Ignore a partially written final line.
+                        with stats.open("rb") as stream:
+                            stream.seek(max(0, stats.stat().st_size - 2048))
+                            for line in stream:
+                                if line.startswith(b"frame=") and line.endswith(b"\n") and line[6:].strip().isdigit():
+                                    percent = max(percent, min(95, int(line[6:]) * 95 // frames))
+                    progress(percent)
+        except BaseException:
+            proc.kill()
+            proc.communicate()
+            raise
+    result = subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    result.check_returncode()
+    progress(95 if frames else 98)
+    return result
+
+
+def _verify(path: Path, frames: int, audio: bool, progress: Progress | None = None) -> None:
     # Count decoded frames. A container's duration can include an audio tail.
-    result = subprocess.run([
+    result = _run([
         ffprobe_exe(), "-v", "error", *LOCAL_MEDIA_OPTIONS, "-threads", "2", "-count_frames",
         "-show_entries", "stream=codec_type,nb_read_frames,time_base,duration_ts,sample_rate",
         "-of", "json", str(path),
-    ], check=True, capture_output=True, encoding="utf-8", errors="replace", timeout=600)
+    ], 600, progress)
     streams = {s["codec_type"]: s for s in json.loads(result.stdout)["streams"]}
     actual = streams.get("video", {}).get("nb_read_frames")
     if result.stderr.strip() or actual != str(frames):
@@ -51,7 +91,7 @@ def _verify(path: Path, frames: int, audio: bool) -> None:
         raise ValueError("剪辑成片音轨缺失或时长不符，请检查素材音频。")
 
 
-def render(clips: list[dict], dest: Path, width: int, height: int, fit: str) -> None:
+def render(clips: list[dict], dest: Path, width: int, height: int, fit: str, *, progress: Progress | None = None) -> None:
     """Encode a validated timeline and publish only a verified, new MP4."""
     if not 1 <= len(clips) <= 16:
         raise ValueError("请选取 1 到 16 段视频。")
@@ -112,8 +152,8 @@ def render(clips: list[dict], dest: Path, width: int, height: int, fit: str) -> 
     with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".h3-edit-") as td:
         output = Path(td) / "edit.mp4"
         try:
-            subprocess.run([*cmd, str(output)], check=True, capture_output=True, timeout=1800)
-            _verify(output, frames, audio)
+            _run([*cmd, str(output)], 1800, progress, frames)
+            _verify(output, frames, audio, progress)
         except subprocess.CalledProcessError as exc:
             # The server returns the exception text to the client. Keep local
             # paths and untrusted file metadata from FFmpeg out of that text.

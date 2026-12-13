@@ -287,10 +287,17 @@ button[aria-busy="true"]::before {
 .project-pack > div { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .package-name { display: grid; gap: 6px; }
 .package-recipe { display: flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
-.package-videos {
+.package-videos, .package-edit {
   padding: 12px; background: var(--inset); border: 1px solid var(--border);
   border-radius: 10px; font-size: 13px; min-width: 0;
 }
+.package-edit { overflow-wrap: anywhere; line-height: 1.6; }
+.package-edit .package-recipe { font-weight: 600; }
+.package-edit:has(input:checked), .package-edit:has(strong:not(.hidden)) { border-color: #418271; }
+#packageEditSummary { margin-block: 4px; font-variant-numeric: tabular-nums; }
+#packageEditVideos .package-item { margin-top: 4px; padding-block: 6px 2px; }
+#packageEditExternal { font-size: 12px; }
+#packageDialog input[type="checkbox"] { flex: none; accent-color: var(--primary); }
 .package-videos .package-recipe { margin-top: 8px; }
 .package-video-row { display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--border); }
 .package-video-row label.package-item { flex: 1; min-width: 0; margin-top: 0; border: 0; }
@@ -301,6 +308,12 @@ button[aria-busy="true"]::before {
 #packageTotal { margin-right: auto; font-variant-numeric: tabular-nums; }
 #packageTotal:empty { display: none; }
 #packageDialog .modal-footer { flex-wrap: wrap; }
+@media (max-width: 460px) {
+  #packageDialog .modal-footer:has(#packageOpenEdit:not(.hidden)) {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  #packageOpenEdit { grid-column: 1 / -1; }
+}
 .package-overview, .package-item {
   display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px;
 }

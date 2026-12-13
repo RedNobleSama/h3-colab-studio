@@ -359,6 +359,24 @@ def segment_video_filter(start: int, end: int, width: int, height: int) -> str:
     )
 
 
+def extract_segment_start(src_path: Path, dest_path: Path, width: int, height: int) -> Path:
+    """Render the first visible frame of the next shot using the exact assembly crop."""
+    cmd = [
+        ffmpeg_exe(), "-nostdin", "-v", "error", "-xerror", *LOCAL_MEDIA_OPTIONS,
+        "-threads", "2", "-filter_threads", "1", "-i", str(src_path), "-map", "0:V:0",
+        "-vf", segment_video_filter(0, 1, width, height), "-frames:v", "1",
+        "-threads:v", "1", "-c:v", "png", "-f", "image2pipe", "pipe:1",
+    ]
+    try:
+        result = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
+    except subprocess.SubprocessError:
+        raise ValueError("无法提取下一段首帧，请检查分段视频和本机 FFmpeg。") from None
+    if not result.stdout.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("下一段没有可用的首帧，请检查分段视频。")
+    dest_path.write_bytes(result.stdout)
+    return dest_path
+
+
 def _encode_segments(
     paths: list[Path], frames: list[int], dest_path: Path, width: int, height: int, *, tail_frames: int | None = None
 ) -> Path:

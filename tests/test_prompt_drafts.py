@@ -199,6 +199,24 @@ class TestDrafts(StudioTestCase):
         with self.assertRaisesRegex(ValueError, "编号"):
             self.write("retake", original="Follow <Picture 1>.", text="", seconds=8)
 
+    def test_retake_text_context_excludes_files_and_does_not_expand_allowed_labels(self):
+        self.answer("Follow <Picture 1> and stop by the gate.")
+        extras = dict(original="Follow <Picture 1>.", seconds=5, previous="Arrive.",
+                      following="Meet <Picture 2>.", segments=["private"], file="private.mp4")
+        self.write("retake", **extras)
+        parts = self.http.call_args.args[1]["contents"][0]["parts"]
+        self.assertEqual(len(parts), 1)
+        self.assertEqual(set(parts[0]), {"text"})
+        data = json.loads(parts[0]["text"])
+        self.assertEqual((data["previous"], data["following"]), ("Arrive.", "Meet <Picture 2>."))
+        self.assertNotIn("private", str(data))
+        self.answer("Follow <Picture 1> to meet <Picture 2>.")
+        with self.assertRaisesRegex(ValueError, "编号"):
+            self.write("retake", **extras)
+        with self.assertRaises(ValueError):
+            self.write("retake", **dict(extras, previous={"file": "private.mp4"}))
+        self.assertEqual(self.http.call_count, 2)
+
     def test_empty_final_rewrite_requires_opt_in_and_no_second_call(self):
         self.answer("soft portrait in daylight")
         with self.assertRaises(ValueError):

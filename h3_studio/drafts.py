@@ -107,8 +107,16 @@ def _retake(rw: dict, req: dict) -> dict:
     if not current or type(seconds) not in (float, int) or not 0 < seconds <= 150:
         raise ValueError("没有可用的重拍提示词或时长。")
     options = storyboard.continuity_options(req)
-    raw = _call(rw, _REVISE + storyboard.continuity_instructions(options),
-                {"original": original, "draft": current, "seconds": seconds, **options})
+    context = {key: _text(req[key]) for key in ("previous", "following") if key in req}
+    instructions = _REVISE + storyboard.continuity_instructions(options)
+    if context:
+        instructions += (
+            "\nThe adjacent shots are already filmed and will stay unchanged. Start from the previous "
+            "ending and move toward the following opening when provided. Keep lighting, screen direction "
+            "and prop placement coherent. Do not repeat adjacent actions, dialogue, or media labels. "
+            "Preserve every label and line of dialogue in the current draft."
+        )
+    raw = _call(rw, instructions, {"original": original, "draft": current, "seconds": seconds, **options, **context})
     return {"prompt": direction._validate(raw, current)}
 
 

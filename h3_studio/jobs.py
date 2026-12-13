@@ -975,11 +975,12 @@ def _progress(job: dict[str, Any], stats: dict[str, Any]) -> dict[str, Any]:
     if not job.get("segmented"):
         return _estimate_job(job, snapshot, stats)
     idx, parts = job["segment_index"], job["segments"]
+    single = job.get("retake_only")
     if status == "joining":
         return {"stage": status, "label": "本地拼接全部片段", "percent": 98, "eta": None, "live": False}
     if status == "review":
         return {"stage": status, "label": f"第 {idx+1}/{len(parts)} 段 · 等待审核",
-                "percent": round(97 * (idx + 1) / len(parts)), "eta": None, "live": False}
+                "percent": 97 if single else round(97 * (idx + 1) / len(parts)), "eta": None, "live": False}
     if status == "directing":
         return {"stage": status, "label": f"AI 导演正在衔接第 {idx+1} 段与第 {idx+2} 段",
                 "percent": round(97 * (idx + 1) / len(parts)), "eta": None, "live": False}
@@ -988,6 +989,10 @@ def _progress(job: dict[str, Any], stats: dict[str, Any]) -> dict[str, Any]:
         progress = {"stage": status, "label": label, "percent": 0, "eta": None, "live": False}
     else:
         progress = _estimate_job(dict(job, seconds=parts[idx]["seconds"]), snapshot, stats)
+    if single:
+        progress["label"] = f"只重拍第 {idx+1} 段 · {progress['label']}"
+        progress["percent"] = round(97 * progress["percent"] / 100)
+        return progress
     progress["label"] = f"第 {idx+1}/{len(parts)} 段 · {progress['label']}"
     progress["percent"] = round(97 * (idx + progress["percent"] / 100) / len(parts))
     if idx + 1 < len(parts):
@@ -1140,8 +1145,10 @@ def _finish_transfer(job: dict[str, Any]) -> None:
 
 def _check_series_worker(job: dict, audio: bool) -> None:
     first_task = storyboard.clip_task(job["task"], job["segment_index"])
+    reaches_end = not job.get("retake_only") or job["segment_index"] + 1 == len(job["segments"])
     COMFY.ensure_video_support(job["colab_url"], job["settings"], initial_task=first_task,
-                               end_guide=bool(job.get("last_id")), audio=audio, intensity=job["intensity"])
+                               end_guide=bool((reaches_end and job.get("last_id")) or job.get("match_next")),
+                               audio=audio, intensity=job["intensity"])
 
 
 def _after_clip(job: dict, parts: list[dict]) -> dict:
@@ -1151,7 +1158,10 @@ def _after_clip(job: dict, parts: list[dict]) -> dict:
     warning = (parts[idx].get("continuity") or {}).get("warning")
     updates = dict(segments=parts, remote_output=None, stop_after_segment=None, pause_after_retake=None,
                    review_reason=None, review_message=None)
-    if job.get("pause_after_retake"):
+    if job.get("retake_only"):
+        updates.update(status="review", review_reason="retake",
+                       review_message=f"第 {idx + 1} 段已重拍。请选择要保留的版本，通过后在本机拼接，其他段保持不变。")
+    elif job.get("pause_after_retake"):
         updates.update(status="review", review_reason="retake", review_message="重拍已完成，请选定要保留的版本。")
     elif job.get("review_on_warning") and warning:
         updates.update(status="review", review_reason="warning", review_message="画面检查发现异常，请核对后再继续。")
@@ -1226,6 +1236,40 @@ def _direct_next(job: dict, assets: dict, *, checked: bool) -> dict | None:
     return _transition(started, status="preparing", segments=parts, segment_index=idx + 1, director_started=None)
 
 
+def _inspect_cut(job: dict, parts: list[dict], output: Path) -> dict:
+    idx = job["segment_index"]
+    previous = [(OUTPUTS_DIR / part["file"], part["frames"]) for part in parts[:idx]]
+    count = parts[idx]["frames"]
+    check = continuity.inspect_segment(output, count, previous, long_take=bool(job.get("long_take")))
+    # The original footage isn't a numbered shot. Check just its tail so a
+    # long extension neither shifts shot numbers nor compares the wrong end.
+    if idx == 0 and job.get("extend") and check.get("available") and not check.get("warning"):
+        original = job["extend"]
+        asset = get_asset(original["source_id"])
+        source = media.managed_file(LIBRARY_DIR, asset["file"], media.VIDEO_EXT)
+        end = original["frames"]
+        frames = continuity.boundary_overlap(source, end, output, 0, min(count, end))
+        if frames:
+            seconds = round(frames / FPS, 2)
+            return dict(available=True, kind="overlap", overlap_frames=frames, seconds=seconds,
+                        warning=f"与延伸原片的末尾疑似重复 {seconds:g} 秒，请核对首段开头。")
+    return check
+
+
+def _inspect_following_cut(job: dict, parts: list[dict], output: Path) -> None:
+    """Check the other end of a replacement without discarding the incoming check."""
+    idx = job["segment_index"]
+    if not job.get("retake_only") or idx + 1 >= len(parts):
+        return
+    current, following = parts[idx:idx+2]
+    path = media.managed_file(OUTPUTS_DIR, following["file"], media.VIDEO_EXT)
+    result = continuity.inspect_following(output, current["frames"], path, following["frames"],
+                                          long_take=bool(job.get("long_take")))
+    if not result.get("available"):
+        return
+    current["continuity"] = sequence.cut_checks(current.get("continuity"), result)
+
+
 def _run_sequence(job: dict[str, Any], *, checked: bool = False) -> None:
     """Advance one locked series to its next remote wait, or to completion."""
     idx = job["segment_index"]
@@ -1247,13 +1291,15 @@ def _run_sequence(job: dict[str, Any], *, checked: bool = False) -> None:
             # A diagnostic must never interrupt a paid render, replay the job,
             # or make an otherwise valid clip unavailable to the user.
             try:
-                previous = [(OUTPUTS_DIR / part["file"], part["frames"]) for part in parts[:idx]]
-                check = continuity.inspect_segment(output, parts[idx]["frames"], previous,
-                                                   long_take=bool(job.get("long_take")))
+                check = _inspect_cut(job, parts, output)
                 if check.get("available"):
                     parts[idx]["continuity"] = check
             except Exception:
                 logger.warning("第 %d 段未能完成画面检查，本次生成继续。", idx + 1)
+            try:
+                _inspect_following_cut(job, parts, output)
+            except Exception:
+                logger.warning("第 %d 段与下一段的衔接检查未完成，请手动核对。", idx + 1)
             advanced = _transition(job, **_after_clip(job, parts))
             if not advanced or advanced["status"] in ("cancelled", "review"):
                 return
@@ -1362,7 +1408,7 @@ def suggest_segment(job_id: str, req: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("请先确认发送本段末尾画面和分镜文字。")
     job = _get_job(job_id)
     index, revision = req.get("segment_index"), req.get("revision")
-    if (not job.get("segmented") or job.get("status") != "review"
+    if (not job.get("segmented") or job.get("retake_only") or job.get("status") != "review"
             or type(index) is not int or index != job["segment_index"]
             or type(revision) is not int or revision != job.get("review_revision", 0)
             or not 0 <= index < len(job["segments"]) - 1):
@@ -1397,12 +1443,17 @@ def review_segment(job_id: str, req: dict[str, Any]) -> dict[str, Any]:
         if type(revision) is not int or revision != job.get("review_revision", 0):
             raise ValueError("任务已更新，请刷新后重新审核。")
         fork = action == "retake" and job["status"] == "done"
+        if "retake_only" in req or "match_next" in req:
+            if not fork or any(type(req[k]) is not bool for k in ("retake_only", "match_next") if k in req):
+                raise ValueError("只能为已完成的成片选择重拍范围，请使用布尔值。")
+            if req.get("match_next") and (not req.get("retake_only") or index + 1 >= len(job["segments"])):
+                raise ValueError("只重拍一段且保留了下一段时，才可用下一段首帧引导。")
         restore = action == "restore" and job["status"] in ("error", "cancelled")
         if not fork and (index != job["segment_index"] or (job["status"] != "review" and not restore)):
             raise ValueError("只能审核当前等待确认的分段，或从已完成的任务重拍。")
         assets = {a["id"]: a for a in load_json(ASSETS_PATH, [])}
         current = job["segments"][index]
-        final = index == len(job["segments"]) - 1
+        final = index == len(job["segments"]) - 1 or bool(job.get("retake_only"))
         for decision in ("keep_next_prompt", "disable_director"):
             if decision in req and (type(req[decision]) is not bool or not job.get("auto_direct")
                                     or action != "approve" or final):
@@ -1437,6 +1488,10 @@ def review_segment(job_id: str, req: dict[str, Any]) -> dict[str, Any]:
                     job.pop(key, None)
                 job["status"] = "review"
             elif final:
+                if job.get("retake_only"):
+                    sequence.validate_inputs(job, assets)
+                    if selected["file"] != job["original_take_file"]:
+                        sequence.clear_replaced_checks(job["segments"], index)
                 job["status"] = "joining"
             else:
                 sequence.validate_inputs(dict(job, segment_index=index + 1), assets)
@@ -1764,7 +1819,7 @@ def delete_job(job_id: str, *, forget: bool = False) -> None:
         if target.get("local_file") and target.get("mode") not in ("image", "training"):
             enhance.check_delete(jobs, "source_job_id", job_id)
         remaining = [j for j in jobs if j["id"] != job_id]
-        # A later cut can still use the original's approved prefix.
+        # Another cut may still use any of these segments or alternate takes.
         files = sequence.segment_files(target)
         for other in remaining:
             files.difference_update(sequence.segment_files(other))

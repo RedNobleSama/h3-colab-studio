@@ -136,6 +136,130 @@ class TestSegmentReview(StudioTestCase):
         jobs.delete_job(done["id"])
         self.assertEqual(list(config.OUTPUTS_DIR.iterdir()), [])
 
+    def completed_story(self):
+        job = self.submit(seconds=30, seed=80, review=False, segment_prompts=["arrive", "wave", "leave"])
+        for _ in range(3):
+            job = self.poll(job)
+        self.assertEqual(job["status"], "done")
+        return job
+
+    def test_single_retake_keeps_both_sides_and_joins_after_one_review(self):
+        old = self.completed_story()
+        old = jobs._transition(old, auto_direct=True, director_target={"provider": "example"}, worker_seconds=90)
+        old_parts = old["segments"]
+        with patch.object(media, "extract_segment_start") as guide:
+            child = self.decide(old, "retake", segment_index=1, retake_only=True, match_next=True,
+                                prompt="raise the cup", seed=312)
+        self.assertEqual(child["status"], "queued")
+        self.assertTrue(self.remote.ensure_video_support.call_args.kwargs["end_guide"])
+        self.assertEqual(guide.call_args.args[0].name, old_parts[2]["file"])
+        self.assertEqual(self.tail.call_args.args[0].name, old_parts[0]["file"])
+        self.assertEqual(child["original_take_file"], old_parts[1]["file"])
+        self.assertEqual(child["segments"][1]["versions"][-1]["file"], old_parts[1]["file"])
+        for key in ("auto_direct", "director_target", "worker_seconds", "local_file"):
+            self.assertNotIn(key, child)
+        self.assertEqual(jobs._progress(dict(child, status="preparing"), {})["percent"], 0)
+        with self.assertRaisesRegex(ValueError, "任务已更新"):
+            self.decide(old, "retake", segment_index=1, retake_only=True)
+        with patch.object(jobs.continuity, "inspect_segment", return_value=dict(
+                available=True, kind="repeat", warning="前段重复")), patch.object(
+                jobs.continuity, "inspect_following", return_value=dict(
+                    available=True, kind="cut", warning="下一段跳切")):
+            waiting = self.poll(child)
+        self.assertEqual((waiting["status"], waiting["review_reason"]), ("review", "retake"))
+        self.assertEqual(jobs._progress(waiting, {})["percent"], 97)
+        self.assertEqual(waiting["segments"][1]["continuity"]["warning"], "前段重复 下一段跳切")
+        self.assertEqual(waiting["segments"][::2], old_parts[::2])
+        self.assertEqual(self.remote.queue_prompt.call_count, 4)
+        jobs.recover_jobs()
+        self.assertEqual(self.poll(waiting), waiting)
+        with patch.object(jobs.direction, "suggest_next") as suggest:
+            with self.assertRaises(ValueError):
+                jobs.suggest_segment(waiting["id"], dict(self.suggestion_request(waiting), consent=True))
+            suggest.assert_not_called()
+        for extra in (dict(next_prompt="changed"), dict(keep_next_prompt=True), dict(disable_director=True),
+                      dict(action="retake", retake_only=False), dict(match_next=True)):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                self.decide(waiting, **extra)
+        with patch.object(jobs, "COMFY") as offline:
+            done = self.decide(waiting)
+            self.assertEqual(offline.mock_calls, [])
+        self.assertEqual(done["status"], "done")
+        self.assertEqual(done["segments"][::2], old_parts[::2])
+        self.assertEqual(jobs._get_job(old["id"])["segments"], old_parts)
+        self.assertEqual([p.name for p in self.join.call_args.args[0]], [s["file"] for s in done["segments"]])
+        self.assertEqual(self.remote.queue_prompt.call_count, 4)
+        self.assertNotEqual(old["local_file"], done["local_file"])
+        jobs.delete_job(old["id"])
+        for file in (old_parts[0]["file"], old_parts[1]["file"], old_parts[2]["file"]):
+            self.assertTrue((config.OUTPUTS_DIR / file).is_file())
+        jobs.delete_job(done["id"])
+        self.assertFalse(list(config.OUTPUTS_DIR.iterdir()))
+
+    def test_single_retake_failure_can_restore_original_and_refork_normally(self):
+        old = self.completed_story()
+        child = self.decide(old, "retake", segment_index=0, retake_only=True, seed=91)
+        self.assertFalse(self.remote.ensure_video_support.call_args.kwargs["end_guide"])
+        self.remote.get_history.return_value = {"status": {"status_str": "error"}}
+        failed = self.poll(child)
+        self.assertEqual(failed["status"], "error")
+        restored = self.decide(failed, "restore", file=old["segments"][0]["file"])
+        self.assertEqual(restored["status"], "review")
+        self.assertEqual(restored["seed"], 80)
+        done = self.decide(restored)
+        self.assertEqual(done["status"], "done")
+        self.assertEqual((config.OUTPUTS_DIR / done["local_file"]).read_bytes(),
+                         (config.OUTPUTS_DIR / old["local_file"]).read_bytes())
+        self.assertEqual(self.remote.queue_prompt.call_count, 4)
+        normal = self.decide(done, "retake", segment_index=1)
+        for key in ("retake_only", "match_next", "original_take_file"):
+            self.assertNotIn(key, normal)
+        self.assertNotIn("file", normal["segments"][2])
+
+    def test_single_retake_approval_can_use_original_after_more_attempts_or_failed_check(self):
+        old = self.completed_story()
+        queued = self.decide(old, "retake", segment_index=1, retake_only=True)
+        with patch.object(jobs.continuity, "inspect_following", side_effect=RuntimeError):
+            first = self.poll(queued)
+        self.assertEqual(first["status"], "review")
+        again = self.poll(self.decide(first, "retake", prompt="another try"))
+        self.assertEqual(again["status"], "review")
+        self.assertTrue(again["retake_only"])
+        self.assertEqual(len(again["segments"][1]["versions"]), 2)
+        original = old["segments"][1]["file"]
+        done = self.decide(again, file=original)
+        self.assertEqual(done["status"], "done")
+        self.assertEqual(done["segments"][1]["file"], original)
+        self.assertEqual(self.remote.queue_prompt.call_count, 5)
+
+    def test_single_retake_rejects_invalid_scope_and_missing_suffix_before_submission(self):
+        old = self.completed_story()
+        for bad in (dict(retake_only=1), dict(retake_only="false"), dict(match_next=True),
+                    dict(retake_only=True, match_next="yes"), dict(retake_only=True, match_next=True, segment_index=2),
+                    dict(retake_only=False, match_next=True)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.decide(old, "retake", **dict({"segment_index": 1}, **bad))
+        (config.OUTPUTS_DIR / old["segments"][2]["file"]).unlink()
+        with self.assertRaisesRegex(ValueError, "第 3 段"):
+            self.decide(old, "retake", segment_index=0, retake_only=True)
+        self.assertEqual(self.remote.queue_prompt.call_count, 3)
+        self.assertEqual(jobs._read_jobs(), [old])
+
+    def test_replacing_neighbor_clears_only_checks_that_used_its_old_footage(self):
+        old = self.completed_story()
+        parts = [dict(s) for s in old["segments"]]
+        unrelated = dict(available=True, kind="loop", warning="片内循环")
+        incoming = dict(available=True, kind="cut", previous_segment=2, warning="原第 2 段接缝")
+        outgoing = dict(available=True, kind="overlap", warning="与原第 2 段重叠")
+        parts[0]["continuity"] = jobs.sequence.cut_checks(unrelated, outgoing)
+        parts[2]["continuity"] = incoming
+        old = jobs._transition(old, segments=parts)
+        pending = self.poll(self.decide(old, "retake", segment_index=1, retake_only=True))
+        new = self.decide(pending)
+        self.assertEqual(new["segments"][0]["continuity"], unrelated)
+        self.assertNotIn("continuity", new["segments"][2])
+        self.assertEqual(jobs._get_job(old["id"])["segments"], parts)
+
     def test_invalid_decisions_cannot_spend_gpu_or_change_the_cut(self):
         for bad in [dict(review=1), dict(review="false"), dict(segmented=False)]:
             with self.assertRaises(ValueError):
