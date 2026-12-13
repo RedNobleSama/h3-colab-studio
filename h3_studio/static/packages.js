@@ -1,0 +1,359 @@
+/* Project packages only touch the local Studio. Opening a restored project is a separate action. */
+globalThis.studioPackages = (() => {
+  const base = "/api/project-packages/";
+  const post = (route, body) => api(base + route, {method: "POST", body: JSON.stringify(body)});
+  const kinds = {image: "图片", video: "视频", audio: "声音"};
+  const labels = {new: "新增", reuse: "复用本机", copy: "另建副本", missing: "缺原文件"};
+  let current, projects;
+
+  function format(size) {
+    if (size < 1024) return size + " B";
+    const power = Math.min(3, Math.floor(Math.log(size) / Math.log(1024)));
+    return (size / 1024 ** power).toFixed(1) + " " + ["B", "KiB", "MiB", "GiB"][power];
+  }
+
+  function status(text, error = false) {
+    $("packageStatus").textContent = text;
+    $("packageStatus").classList.toggle("refs-warn", error);
+  }
+
+  function lock(busy) {
+    current.busy = busy;
+    for (const key of ["packageName", "packageAction", "packageClose", "packageCancel", "packageAll",
+                       "packageOmitRecipes", "packageIncludeDrafts"]) {
+      $(key).disabled = busy;
+    }
+    for (const option of current.options) option.input.disabled = busy;
+    for (const option of current.videoOptions) option.input.disabled = busy;
+  }
+
+  function discard(ticket) {
+    if (ticket) api(base + ticket, {method: "DELETE"}).catch(() => {});
+  }
+
+  function show(importing) {
+    current = {importing, options: [], videoOptions: [], videos: [], excluded: new Set(), busy: true};
+    $("packageTitle").textContent = importing ? "核对项目包" : "导出当前项目";
+    $("packageInfo").textContent = $("packageNote").textContent = $("packageTotal").textContent = "";
+    $("packageItems").replaceChildren();
+    $("packageVideoItems").replaceChildren();
+    $("packageOmitRecipes").checked = false;
+    $("packageIncludeDrafts").checked = true;
+    for (const key of ["packageDetails", "packageNameRow", "packageAction", "packageRecipeRow",
+                       "packageVideos", "packageDraftsRow"]) $(key).classList.add("hidden");
+    $("packageCancel").textContent = "返回";
+    status(importing ? "正在本机校验文件并匹配素材…" : "");
+    lock(true);
+    $("packageDialog").showModal();
+  }
+
+  const bytes = rows => rows.reduce((n, item) => n + item.size, 0);
+
+  function description(title, details) {
+    const text = document.createElement("span");
+    const name = document.createElement("strong");
+    name.textContent = title;
+    const info = document.createElement("span");
+    info.className = "muted";
+    info.textContent = details.filter(Boolean).join(" · ");
+    text.append(name, info);
+    return text;
+  }
+
+  function describeSelection() {
+    const chosen = current.videoOptions.filter(o => o.input.checked).map(o => o.video);
+    const count = current.videoOptions.length;
+    $("packageVideoCount").textContent = count ? "本项目成片 " + chosen.length + " / " + count +
+      (chosen.length ? " · " + format(bytes(chosen)) : "") : "本项目成片";
+    $("packageDraftsRow").classList.toggle("hidden", !chosen.some(video => video.has_draft));
+    $("packageVideoHint").textContent = !current.draft.project_id
+      ? "当前草稿还未保存。保存项目后，新生成的成片可在这里勾选。"
+      : count ? "成片字幕随视频保留。要继续混音，请勾选带后期草稿的原视频。"
+        : "本项目暂无已完成并下载到本机的视频。";
+    return chosen.map(video => video.id);
+  }
+
+  function stopPreview() {
+    if (!current?.preview) return;
+    current.preview.textContent = "预览";
+    current.preview = null;
+    const player = $("packagePlayer");
+    player.onerror = null;
+    player.pause();
+    player.removeAttribute("src");
+    player.load();
+    player.classList.add("hidden");
+    $("packagePlayerError").textContent = "";
+  }
+
+  function withPreview(label, video) {
+    const job = state.jobs.find(j => j.id === video.id && j.project_id === current.draft.project_id);
+    const file = job?.local_file;
+    if (job?.status !== "done" || typeof file !== "string" || !/^[^/\\]+\.(mp4|mov|webm|avi|mkv)$/i.test(file)) return label;
+    // The button must sit outside the checkbox label. Previewing never selects a video.
+    const row = document.createElement("div");
+    row.className = "package-video-row";
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "预览";
+    button.title = "预览 " + video.title;
+    button.className = "btn-link";
+    button.onclick = () => {
+      if (current.preview === button) return stopPreview();
+      stopPreview();
+      current.preview = button;
+      button.textContent = "收起";
+      const player = $("packagePlayer");
+      player.onerror = () => { $("packagePlayerError").textContent = "无法预览，请检查本机成片或浏览器格式支持。"; };
+      player.src = "/media/outputs/" + encodeURIComponent(file);
+      player.classList.remove("hidden");
+    };
+    row.append(label, button);
+    return row;
+  }
+
+  function renderVideos(report) {
+    current.videos = report.videos || [];
+    const {importing, videos} = current;
+    const list = $("packageVideoItems");
+    const available = importing ? videos : current.draft.project_id ? report.available_videos || current.available || [] : [];
+    $("packageVideos").classList.toggle("hidden", importing && !videos.length);
+    // Keep focus and scroll position when the user changes a selection in a long list.
+    if (JSON.stringify(available) !== JSON.stringify(current.available)) {
+      stopPreview();
+      current.available = available;
+      list.replaceChildren();
+      current.videoOptions = [];
+      for (const video of available) {
+        const row = document.createElement(importing ? "div" : "label");
+        row.className = "package-item";
+        if (!importing) {
+          const input = document.createElement("input");
+          input.type = "checkbox";
+          input.checked = current.draft.video_ids.includes(video.id);
+          input.onchange = replan;
+          current.videoOptions.push({video, input});
+          row.appendChild(input);
+        }
+        row.appendChild(description(video.title, [format(video.size), video.has_subtitles && "成片字幕",
+          video.has_draft && (importing ? "后期草稿" : "有后期草稿")]));
+        list.appendChild(importing ? row : withPreview(row, video));
+      }
+    }
+    if (importing) {
+      $("packageVideoCount").textContent = "导入成片 " + videos.length + " 条 · " + format(bytes(videos));
+      $("packageVideoHint").textContent = "成片将加入「任务与成品」，可打开「后期成片」继续编辑。";
+    } else {
+      const checked = describeSelection();
+      if (checked.length !== current.draft.video_ids.length || videos.length !== checked.length) {
+        throw new Error("成片清单已变化，请返回后重新选择成片。");
+      }
+    }
+  }
+
+  function selected() {
+    const chosen = current.options.filter(o => o.input.checked).map(o => o.asset);
+    const count = current.options.length;
+    $("packageAll").checked = chosen.length === count;
+    $("packageAll").indeterminate = chosen.length > 0 && chosen.length < count;
+    $("packageCount").textContent = count ? "素材原文件 " + chosen.length + " / " + count +
+      " · " + format(bytes(chosen)) : current.videos.length ? "无关联素材" : "纯文字草稿";
+    $("packageTotal").textContent = current.videos.length ? "文件合计 " + format(bytes(current.videos) + bytes(chosen)) : "";
+    $("packageNote").textContent = chosen.length === count
+      ? "分享前请检查图片、声音、字幕及提示词。原文件可能包含拍摄位置或生成参数。"
+      : "未勾选的素材仍保留文件名、档案和校验信息。导入前，目标素材库中须有内容相同的原文件。";
+  }
+
+  function render(report) {
+    const {importing} = current;
+    const assets = report.assets;
+    renderVideos(report);
+    $("packageDetails").classList.remove("hidden");
+    $("packageSelectRow").classList.toggle("hidden", importing || !assets.length);
+    $("packageNameRow").classList.toggle("hidden", !importing);
+    $("packageName").value = report.name;
+    for (const asset of assets) {
+      const row = document.createElement(importing ? "div" : "label");
+      row.className = "package-item";
+      if (!importing) {
+        const input = document.createElement("input");
+        input.type = "checkbox";
+        input.checked = !current.excluded.has(asset.id);
+        input.onchange = selected;
+        current.options.push({asset, input});
+        row.appendChild(input);
+      }
+      row.appendChild(description(asset.name, [kinds[asset.kind], format(asset.size), asset.character && "人物 " + asset.character,
+        asset.scene && "场景 " + asset.scene, asset.recipe && "SD 配方"]));
+      if (importing) {
+        const tag = document.createElement("span");
+        tag.textContent = labels[asset.status];
+        tag.className = asset.status === "missing" ? "refs-warn" : "refs-ok";
+        row.appendChild(tag);
+      }
+      $("packageItems").appendChild(row);
+    }
+    if (importing) {
+      current.ticket = report.ticket;
+      $("packageCount").textContent = assets.length ? "关联素材 " + assets.length + " 份" :
+        current.videos.length ? "无关联素材" : "纯文字草稿";
+      $("packageInfo").textContent = "导入时新建项目，保留当前草稿和本机档案。复用项与已有项目共用素材。";
+      $("packageNote").textContent = "不会自动连接算力、提交任务或启用 AI 导演。";
+      if (!report.ready) {
+        status("请先把缺失的原文件导入素材库，再重新选择这个项目包。也可在原设备导出含全部原文件的版本。", true);
+        return;
+      }
+      $("packageAction").textContent = "导入为新项目";
+    } else {
+      current.stamp = report.stamp;
+      const omit = current.draft.omit_sd_recipes;
+      $("packageRecipeRow").classList.toggle("hidden", !omit && !assets.some(asset => asset.recipe));
+      $("packageInfo").textContent = "「" + report.name + "」包含当前未保存的编辑。任务历史、模型权重和连接设置不随包导出。" +
+        (omit ? "已省略素材配方。生图编辑区的提示词及所选底图仍会保留。" : "");
+      selected();
+      $("packageAction").textContent = "下载 ZIP";
+    }
+    status("");
+    $("packageAction").classList.remove("hidden");
+  }
+
+  function replan() {
+    if (current && !current.busy && !current.importing) return planExport();
+  }
+
+  async function planExport() {
+    const focused = document.activeElement?.type === "checkbox" ? document.activeElement : null;
+    const omit = $("packageOmitRecipes").checked;
+    for (const {input, asset} of current.options) {
+      if (input.checked) current.excluded.delete(asset.id);
+      else current.excluded.add(asset.id);
+    }
+    current.options = [];
+    $("packageItems").replaceChildren();
+    $("packageInfo").textContent = $("packageNote").textContent = $("packageTotal").textContent = "";
+    for (const key of ["packageDetails", "packageAction"]) $(key).classList.add("hidden");
+    status("正在核对草稿、成片和关联素材…");
+    lock(true);
+    try {
+      if (!current.draft) {
+        current.draft = projects.snapshot();
+        if (!current.draft.name) current.draft.name = "未命名项目";
+      }
+      // Leave these controls live even when a selected draft references missing audio.
+      current.draft.video_ids = describeSelection();
+      current.draft.include_drafts = $("packageIncludeDrafts").checked;
+      current.draft.omit_sd_recipes = omit;
+      render(await post("plan", current.draft));
+    } catch (error) {
+      $("packageRecipeRow").classList.toggle("hidden", !omit && !state.assets.some(asset => asset.sd_recipe));
+      if (current.draft?.video_ids?.length) $("packageDraftsRow").classList.remove("hidden");
+      status(error.message, true);
+    } finally {
+      lock(false);
+      focused?.focus({preventScroll: true});
+    }
+  }
+
+  async function preview(file) {
+    if (current) return;
+    show(!!file);
+    if (!file) return planExport();
+    try {
+      const response = await fetch(base + "inspect", {method: "POST", headers: {"Content-Type": "application/zip"}, body: file});
+      const report = await response.json().catch(() => null);
+      if (!response.ok || !report?.ok) throw new Error(report?.error || "无法读取项目包，请确认文件完整。");
+      render(report);
+    } catch (error) {
+      status(error.message, true);
+    } finally {
+      lock(false);
+    }
+  }
+
+  async function submit() {
+    if (!current || current.busy || $("packageAction").classList.contains("hidden")) return;
+    if (current.project) {
+      if (!projects.openImported(current.project)) return;
+      $("packageDialog").close();
+      $("projectDialog").close();
+      globalThis.studioUI?.pane("composer");
+      return;
+    }
+    if (current.importing && !$("packageName").value.trim()) {
+      $("packageName").focus();
+      return status("请填写新项目名称。", true);
+    }
+    lock(true);
+    try {
+      if (!current.importing) {
+        status(current.videos.length ? "正在本机逐条解码检查成片并打包，大文件可能需要几分钟…" : "正在本机计算校验信息并打包…");
+        const include = current.options.filter(o => o.input.checked).map(o => o.asset.id);
+        const result = await post("export", {...current.draft, stamp: current.stamp, include});
+        const link = document.createElement("a");
+        link.href = base + "download/" + result.ticket;
+        link.download = current.draft.name.replace(/[\\/:*?"<>|]/g, "_") + ".zip";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        status("已请求浏览器下载项目包 · " + format(result.size) + "。请在下载列表确认。");
+        $("packageAction").textContent = "重新打包下载";
+        return;
+      }
+      status("正在校验并导入项目…");
+      const ticket = current.ticket;
+      current.ticket = null;
+      $("packageAction").classList.add("hidden");
+      const {project} = await post("import", {ticket, name: $("packageName").value.trim()});
+      current.project = project;
+      $("packageNameRow").classList.add("hidden");
+      $("packageDetails").classList.add("hidden");
+      $("packageVideos").classList.add("hidden");
+      $("packageInfo").textContent = "已导入「" + project.name + "」。当前编辑仍保留，可稍后从「我的项目」打开。" +
+        (current.videos.length ? current.videos.length + " 条成片已加入「任务与成品」。" : "");
+      if (current.videos.length) void loadJobs();
+      $("packageNote").textContent = "";
+      $("packageCancel").textContent = "留在当前项目";
+      try {
+        await Promise.all([loadAssets(), projects.refreshList()]);
+        status("");
+        $("packageAction").textContent = "打开导入的项目";
+        $("packageAction").classList.remove("hidden");
+      } catch {
+        status("项目已保存，刷新素材库失败。请刷新页面后从「我的项目」打开，无需重新导入。", true);
+      }
+    } catch (error) {
+      status(error.message + (current.importing ? " 请核对项目列表后再试。" : ""), true);
+    } finally {
+      lock(false);
+    }
+  }
+
+  function init(actions) {
+    projects = actions;
+    const dialog = $("packageDialog");
+    $("packageExport").onclick = () => preview(null);
+    $("packageOmitRecipes").onchange = $("packageIncludeDrafts").onchange = replan;
+    $("packageImport").onclick = () => $("packageFile").click();
+    $("packageFile").onchange = ev => {
+      const file = ev.target.files?.[0];
+      ev.target.value = "";
+      if (file) return preview(file);
+    };
+    $("packageClose").onclick = $("packageCancel").onclick = () => { if (!current.busy) dialog.close(); };
+    dialog.oncancel = ev => { if (current?.busy) ev.preventDefault(); };
+    dialog.onclose = () => {
+      discard(current?.ticket);
+      stopPreview();
+      current = null;
+      $("packageItems").replaceChildren();
+      $("packageVideoItems").replaceChildren();
+    };
+    $("packageAll").onchange = () => {
+      for (const {input} of current.options) input.checked = $("packageAll").checked;
+      selected();
+    };
+    $("packageAction").onclick = submit;
+  }
+
+  return {init};
+})();

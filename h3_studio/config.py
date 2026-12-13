@@ -148,16 +148,23 @@ def load_json(path: Path, default: Any) -> Any:
     return copy.deepcopy(default)
 
 
-def save_json(path: Path, data: Any) -> None:
+@contextmanager
+def staged_json(path: Path, data: Any) -> Iterator[Path]:
+    """Finish writing a replacement on the target filesystem before committing it."""
     path.parent.mkdir(parents=True, exist_ok=True)
     stream = tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False)
     tmp = Path(stream.name)
     try:
         with stream:
             json.dump(data, stream, ensure_ascii=False, indent=2)
-        tmp.replace(path)
+        yield tmp
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def save_json(path: Path, data: Any) -> None:
+    with staged_json(path, data) as staged:
+        staged.replace(path)
 
 
 def deep_merge(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:

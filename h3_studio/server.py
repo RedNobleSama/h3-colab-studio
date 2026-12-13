@@ -6,6 +6,7 @@ import json
 import logging
 import mimetypes
 import re
+import shutil
 import threading
 import time
 import urllib.parse
@@ -14,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import clips, cut_preview, drafts, enhance, lora_jobs, postprocess, projects, reference_check
+from . import clips, cut_preview, drafts, enhance, lora_jobs, package_transfers, postprocess, project_package, projects, reference_check
 from .batch import submit_images, submit_videos, submit_views
 from .comfy_client import COMFY, MONITOR, ComfyError
 from .config import (
@@ -244,6 +245,22 @@ class StudioHandler(BaseHTTPRequestHandler):
                     "guides": guides_status(),
                 })
                 return
+            match = re.fullmatch(r"/api/project-packages/download/([0-9a-f]{48})", path)
+            if match:
+                try:
+                    with package_transfers.download(match.group(1)) as (stream, size):
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", "application/zip")
+                        self.send_header("Content-Length", str(size))
+                        self.send_header("Content-Disposition", "attachment")
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        shutil.copyfileobj(stream, self.wfile, project_package.BLOCK)
+                except ValueError as exc:
+                    self._send_error(str(exc))
+                except ConnectionError:
+                    self.close_connection = True
+                return
             if path == "/api/projects":
                 self._send_json({"ok": True, "projects": projects.summaries()})
                 return
@@ -293,12 +310,16 @@ class StudioHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         try:
-            if path == "/api/assets/upload":
+            if path in ("/api/assets/upload", "/api/project-packages/inspect"):
                 try:
                     lengths = self.headers.get_all("Content-Length", [])
                     if (len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0])
                             or "Transfer-Encoding" in self.headers):
                         raise ValueError("请提供明确的素材文件大小。")
+                    if path.endswith("/inspect"):
+                        report = package_transfers.inspect_upload(self.rfile, int(lengths[0]))
+                        self._send_json({"ok": True, **report})
+                        return
                     raw_name = urllib.parse.unquote(self.headers.get("X-Filename") or "upload.png")
                     item = add_asset_stream(raw_name, self.rfile, int(lengths[0]))
                 except Exception:
@@ -309,6 +330,15 @@ class StudioHandler(BaseHTTPRequestHandler):
                 return
 
             body = self._read_json()
+            if path == "/api/project-packages/plan":
+                self._send_json({"ok": True, **project_package.plan(body)})
+                return
+            if path == "/api/project-packages/export":
+                self._send_json({"ok": True, **package_transfers.prepare_download(body)})
+                return
+            if path == "/api/project-packages/import":
+                self._send_json({"ok": True, "project": package_transfers.restore(body)})
+                return
             if path == "/api/references/check":
                 self._send_json({"ok": True, **reference_check.inspect(body)})
                 return
@@ -427,11 +457,13 @@ class StudioHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "job": job})
                 return
 
-            m = re.fullmatch(r"/api/jobs/([^/]+)/post/(prepare|export)", path)
+            m = re.fullmatch(r"/api/jobs/([^/]+)/post/(prepare|draft|export)", path)
             if m:
                 job_id = urllib.parse.unquote(m.group(1))
                 if m.group(2) == "prepare":
                     self._send_json({"ok": True, **postprocess.prepare(job_id, body)})
+                elif m.group(2) == "draft":
+                    self._send_json({"ok": True, **postprocess.update_draft(job_id, body)})
                 else:
                     self._send_json({"ok": True, "job": postprocess.export_video(job_id, body)})
                 return
@@ -479,6 +511,11 @@ class StudioHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         try:
+            match = re.fullmatch(r"/api/project-packages/([0-9a-f]{48})", path)
+            if match:
+                package_transfers.discard(match.group(1))
+                self._send_json({"ok": True})
+                return
             if path.startswith("/api/projects/"):
                 revision = urllib.parse.parse_qs(parsed.query).get("revision", ["0"])[0]
                 projects.remove(path.removeprefix("/api/projects/"), int(revision))

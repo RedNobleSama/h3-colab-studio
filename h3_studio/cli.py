@@ -13,7 +13,8 @@ from typing import Any
 
 from PIL import Image
 
-from . import direction, drafts, enhance, jobs, lora_jobs, reference_check, rewriter, sd, storyboard
+from . import (direction, drafts, enhance, jobs, lora_jobs, portable_videos, project_package, projects,
+               reference_check, rewriter, sd, storyboard)
 from .comfy_client import COMFY, MONITOR
 from .config import OUTPUTS_DIR, PROJECT_ROOT, load_config, save_config
 from .jobs import add_asset_file, refresh_jobs, run_rewrite, submit_image_job, submit_video_job
@@ -544,6 +545,45 @@ def _timeout_minutes(value: str) -> int:
     return minutes
 
 
+def _cmd_projects(args: argparse.Namespace) -> int:
+    if args.action == "list":
+        result = projects.summaries()
+    elif args.action == "videos":
+        projects.read(args.project_id)
+        result = portable_videos.choices(args.project_id)
+    elif args.action == "export":
+        record = projects.read(args.project_id)
+        video_ids = args.video_ids or []
+        if args.all_videos:
+            video_ids = [item["id"] for item in portable_videos.choices(args.project_id)]
+        record.update(project_id=args.project_id, video_ids=video_ids, include_drafts=args.include_drafts,
+                      omit_sd_recipes=args.omit_sd_recipes)
+        if args.manifest_only:
+            record["include"] = []
+        try:
+            output = args.path.open("xb")
+        except FileExistsError:
+            raise ValueError("目标文件已存在，请另选备份文件名。") from None
+        try:
+            with output:
+                project_package.export(record, output)
+        except BaseException:
+            args.path.unlink(missing_ok=True)
+            raise
+        result = {"path": str(args.path), "size": args.path.stat().st_size}
+        if args.all_videos or video_ids:
+            result["video_count"] = len(video_ids)
+    else:
+        with args.path.open("rb") as source:
+            if args.action == "inspect":
+                result = project_package.inspect(source)
+            else:
+                project = project_package.restore(source, name=args.name)
+                result = {key: project[key] for key in ("id", "name", "revision")}
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
 def _cmd_build_notebook(_args: argparse.Namespace) -> int:
     sys.path.insert(0, str(PROJECT_ROOT / "colab"))
     import build_notebook  # type: ignore
@@ -556,6 +596,30 @@ def _cmd_build_notebook(_args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="h3-studio", description="H3 Colab Studio — 本地控制台与 CLI（Colab GPU 算力）")
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    portable = sub.add_parser("projects", help="列出本地项目，备份或还原项目包")
+    portable.set_defaults(func=_cmd_projects)
+    actions = portable.add_subparsers(dest="action", required=True)
+    actions.add_parser("list", help="列出项目名称及 ID")
+    videos = actions.add_parser("videos", help="列出本项目可打包的成片，显示任务 ID、字幕和后期草稿状态")
+    videos.add_argument("project_id", metavar="PROJECT_ID")
+    pack = actions.add_parser("export", allow_abbrev=False, help="将已保存项目导出为 ZIP，默认含引用原文件，成片按需选入",
+                              description="默认导出已保存的创作草稿及其引用素材。选入成片时会同时导出该视频的字幕、后期草稿和关联音频。")
+    pack.add_argument("project_id", metavar="PROJECT_ID")
+    pack.add_argument("path", type=Path, metavar="PATH")
+    contents = pack.add_mutually_exclusive_group()
+    contents.add_argument("--manifest-only", action="store_true", help="只存草稿和素材清单，还原时须能在本机找到相同素材")
+    contents.add_argument("--video", dest="video_ids", action="append", metavar="JOB_ID",
+                          help="按任务 ID 选入成片，可重复指定。用 projects videos 查看可选成片")
+    contents.add_argument("--all-videos", action="store_true", help="选入本项目全部可导出的本地成片")
+    pack.add_argument("--without-post-drafts", dest="include_drafts", action="store_false",
+                      help="省略所选成片的后期草稿及其专用音频，保留随成片保存的字幕")
+    pack.add_argument("--omit-sd-recipes", action="store_true", help="省略素材的 SD 配方和仅被配方使用的底图")
+    inspect = actions.add_parser("inspect", help="检查项目包，预览成片及新增、复用与缺失的素材")
+    inspect.add_argument("path", type=Path)
+    unpack = actions.add_parser("import", help="将 ZIP 还原为一个新项目")
+    unpack.add_argument("path", type=Path)
+    unpack.add_argument("--name", help="导入后的项目名称")
 
     s_serve = sub.add_parser("serve", help="启动本地 Web 控制台")
     s_serve.add_argument("--host", default="127.0.0.1")

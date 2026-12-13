@@ -4,6 +4,7 @@ import io
 import json
 import shutil
 import socket
+import subprocess
 import threading
 import tracemalloc
 import unittest
@@ -55,6 +56,43 @@ class TestLibraryIngest(StudioTestCase):
         with patch.object(jobs, "save_json", side_effect=OSError("disk full")), self.assertRaises(OSError):
             jobs.add_asset_file(self.image)
         self.assertEqual(jobs.list_assets(), [original])
+        self.assertEqual(set(config.LIBRARY_DIR.rglob("*")), before)
+
+    def test_track_checks_for_existing_and_legacy_library_records(self):
+        with patch.object(jobs, "probe_media") as probe:
+            for asset in (dict(kind="image"), dict(kind="video", width=64, has_audio=False),
+                          dict(kind="audio", has_audio=True)):
+                jobs.validate_media_tracks(asset)
+            for asset in (dict(kind="audio", has_audio=False), dict(kind="video", width=None),
+                          dict(kind="video", width=0), dict(kind="video", file="../other.mp4")):
+                with self.subTest(asset=asset), self.assertRaises(ValueError):
+                    jobs.validate_media_tracks(asset)
+            probe.assert_not_called()
+            clip = config.LIBRARY_DIR / "legacy.mp4"
+            clip.touch()
+            probe.return_value = {"width": 64}
+            jobs.validate_media_tracks({"kind": "video", "file": clip.name})
+            probe.assert_called_once_with(clip, "video", local_only=True)
+
+    @unittest.skipUnless(shutil.which("ffprobe") and shutil.which("ffmpeg"), "requires FFmpeg")
+    def test_reject_audio_only_video_and_silent_audio_before_creating_thumbnails(self):
+        clip = self.data_dir / "silent.mp4"
+        voice = self.data_dir / "voice.m4a"
+        for path, spec in ((clip, "color=green:s=64x64:d=1"), (voice, "sine=d=1")):
+            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", spec,
+                            "-threads", "1", str(path)], check=True, timeout=10)
+        video = jobs.add_asset_file(clip)
+        audio = jobs.add_asset_file(voice)
+        self.assertFalse(video["has_audio"])
+        self.assertTrue(audio["has_audio"])
+        before = set(config.LIBRARY_DIR.rglob("*"))
+        with patch.object(jobs, "make_thumbnail") as thumbnail:
+            with self.assertRaisesRegex(ValueError, "视频轨道"):
+                jobs.add_asset_file(voice, filename="voice.mp4")
+            with self.assertRaisesRegex(ValueError, "音轨"):
+                jobs.add_asset_file(clip, filename="silent.m4a")
+            thumbnail.assert_not_called()
+        self.assertEqual(jobs.list_assets(), [audio, video])
         self.assertEqual(set(config.LIBRARY_DIR.rglob("*")), before)
 
     def test_invalid_lengths_and_interrupted_http_upload(self):

@@ -84,8 +84,9 @@ async function studio({workspace = false, assets = [], cache = new Map(), refere
   const ctx = vm.createContext({
     document: { getElementById: $, querySelectorAll: () => [], createElement },
     setInterval() {}, setTimeout() {}, confirm: message => message.includes("将把描述") && !message.includes("替换现有分镜"),
-    async fetch(url, { method = "GET", body }) {
-      const call = { url, method, body: body && JSON.parse(body) };
+    async fetch(url, { method = "GET", body, headers }) {
+      const call = { url, method, body: typeof body === "string" ? JSON.parse(body) : body };
+      if (body && typeof body !== "string") call.type = headers?.["Content-Type"];
       calls.push(call);
       const reply = await (typeof responses[url] === "function" ? responses[url](call) : responses[url]) || {};
       return { ok: true, json: async () => reply };
@@ -102,7 +103,7 @@ async function studio({workspace = false, assets = [], cache = new Map(), refere
     ctx.Option = class extends Element {
       constructor(label, value) { super(); this.textContent = label; this.value = value; }
     };
-    for (const file of ["projects.js", "cast.js"]) {
+    for (const file of ["packages.js", "projects.js", "cast.js"]) {
       vm.runInContext(fs.readFileSync(path.join(__dirname, "../h3_studio/static", file), "utf8"), ctx);
     }
   }
@@ -1005,6 +1006,404 @@ function localProjects(responses) {
   };
   responses["/api/projects/abc"] = () => ({project: saved});
 }
+
+const packageApi = "/api/project-packages/";
+const packageAssets = [
+  {id: "lead", kind: "image", name: "人物.png", size: 2048, character: "小岚", recipe: true},
+  {id: "voice", kind: "audio", name: "对白.wav", size: 1024},
+];
+const packageVideos = [
+  {id: "clip", title: "参考视频 · 15 秒", size: 4096, has_draft: true, has_subtitles: false},
+  {id: "post", title: "本地后期 · 15 秒", size: 2048, has_draft: false, has_subtitles: true},
+];
+
+function planVideos({body}) {
+  const videos = packageVideos.filter(v => body.video_ids.includes(v.id))
+    .map(({id, ...video}) => ({...video, has_draft: video.has_draft && body.include_drafts}));
+  const draft = videos.some(v => v.has_draft);
+  return {name: body.name, stamp: draft ? "with-audio" : "without-audio", available_videos: packageVideos,
+    videos, assets: draft ? packageAssets : [packageAssets[0]]};
+}
+
+function choosePackage({$, responses}, changes = {}) {
+  responses[packageApi + "inspect"] = {ok: true, name: "旅行", ready: true, assets: [], ticket: "preview", ...changes};
+  const input = $("packageFile");
+  input.value = "旅行.zip";
+  input.files = [new Blob(["mock zip"])];
+  return input.onchange({target: input});
+}
+
+test("项目包使用当前未保存编辑，按预览勾选原文件，下载链接不携带连接信息", async () => {
+  const {ctx, $, responses, calls, state, setUrl} = await studio({workspace: true, assets: workspaceAssets()});
+  localProjects(responses);
+  $("projectName").value = "旅行";
+  await $("saveProject").onclick();
+  calls.length = 0;
+  setUrl("https://private.invalid");
+  $("workerToken").value = "worker-secret";
+  $("setGeminiKey").value = "model-secret";
+  $("projectName").value = "旅行/新版";
+  ctx.selectCharacter(state.assets[0]);
+  $("promptInput").value = "未保存的夜景";
+  responses[packageApi + "plan"] = {name: "旅行/新版", stamp: "reviewed", assets: packageAssets};
+  responses[packageApi + "export"] = {ticket: "download-once", size: 4096};
+  const links = [];
+  ctx.document.body = new Element();
+  const create = ctx.document.createElement;
+  ctx.document.createElement = tag => {
+    const item = create(tag);
+    if (tag === "a") item.onclick = () => links.push([item.href, item.download, item.parent === ctx.document.body]);
+    return item;
+  };
+  await $("packageExport").onclick();
+  const planned = calls[0].body;
+  assert.equal(planned.name, "旅行/新版");
+  assert.equal(planned.project_id, "abc");
+  assert.equal("id" in planned || "revision" in planned, false);
+  assert.deepEqual(planned.video_ids, []);
+  assert.equal(planned.include_drafts, true);
+  assert.match($("packageVideoHint").textContent, /暂无已完成/);
+  assert.equal(planned.draft.media.video.prompt, "未保存的夜景");
+  assert.equal(planned.draft.characterId, "lead");
+  assert.doesNotMatch(JSON.stringify(planned), /private\.invalid|worker-secret|model-secret/);
+  assert.equal($("packageAll").checked, true);
+  assert.match($("packageCount").textContent, /2 \/ 2.*3\.0 KiB/);
+  const [lead, voice] = $("packageItems").children;
+  assert.match(lead.children[1].children[1].textContent, /人物 小岚.*SD 配方/);
+  $("packageAll").checked = false;
+  $("packageAll").onchange();
+  assert.equal(voice.children[0].checked, false);
+  lead.children[0].checked = true;
+  lead.children[0].onchange();
+  assert.equal($("packageAll").indeterminate, true);
+  assert.match($("packageCount").textContent, /1 \/ 2.*2\.0 KiB/);
+  assert.match($("packageNote").textContent, /未勾选/);
+  $("promptInput").value = "预览后变化";
+  await $("packageAction").onclick();
+  assert.deepEqual(calls.map(call => call.url), [packageApi + "plan", packageApi + "export"]);
+  assert.deepEqual(calls[1].body, {...planned, stamp: "reviewed", include: ["lead"]});
+  assert.deepEqual(links, [[packageApi + "download/download-once", "旅行_新版.zip", true]]);
+  assert.equal(ctx.document.body.children.length, 0);
+  assert.equal($("promptInput").value, "预览后变化");
+  assert.equal(state.projectId, "abc");
+});
+
+test("项目包成片默认留在本机，勾选后逐次核对并按后期草稿补入音频", async () => {
+  const {ctx, $, calls, responses} = await studio({workspace: true});
+  localProjects(responses);
+  $("projectName").value = "旅拍";
+  await $("saveProject").onclick();
+  calls.length = 0;
+  responses[packageApi + "plan"] = planVideos;
+  responses[packageApi + "export"] = {ticket: "download-once", size: 4096};
+  ctx.document.body = new Element();
+  await $("packageExport").onclick();
+  const [clip, post] = $("packageVideoItems").children.map(row => row.children[0]);
+  assert.equal(clip.checked || post.checked, false);
+  assert.equal($("packageDraftsRow").classList.contains("hidden"), true);
+  assert.match($("packageVideoCount").textContent, /0 \/ 2/);
+  assert.match($("packageVideoItems").children[1].children[1].children[1].textContent, /成片字幕/);
+  $("packageAll").checked = false;
+  $("packageAll").onchange();
+  clip.checked = true;
+  await clip.onchange();
+  assert.deepEqual(calls.at(-1).body.video_ids, ["clip"]);
+  assert.equal($("packageDraftsRow").classList.contains("hidden"), false);
+  assert.equal($("packageIncludeDrafts").checked, true);
+  assert.equal($("packageItems").children.length, 2);
+  assert.equal($("packageItems").children[0].children[0].checked, false);
+  const audio = $("packageItems").children[1].children[0];
+  assert.equal(audio.checked, true);
+  assert.match($("packageTotal").textContent, /5\.0 KiB/);
+  audio.checked = false;
+  audio.onchange();
+  $("packageIncludeDrafts").checked = false;
+  await $("packageIncludeDrafts").onchange();
+  assert.equal(calls.at(-1).body.include_drafts, false);
+  assert.equal($("packageItems").children.length, 1);
+  assert.match($("packageTotal").textContent, /4\.0 KiB/);
+  post.checked = true;
+  await post.onchange();
+  assert.deepEqual(calls.at(-1).body.video_ids, ["clip", "post"]);
+  $("packageIncludeDrafts").checked = true;
+  await $("packageIncludeDrafts").onchange();
+  assert.equal($("packageItems").children[1].children[0].checked, false);
+  assert.equal($("packageVideoItems").children[0].children[0], clip);
+  assert.match($("packageTotal").textContent, /6\.0 KiB/);
+  const checked = calls.at(-1).body;
+  await $("packageAction").onclick();
+  assert.deepEqual(calls.at(-1).body, {...checked, stamp: "with-audio", include: []});
+  $("packageClose").onclick();
+  await $("packageExport").onclick();
+  assert.deepEqual(calls.at(-1).body.video_ids, []);
+  assert.equal($("packageTotal").textContent, "");
+});
+
+test("导出成片仅按需预览当前项目的一个本地视频，切换或关闭释放播放器且不勾选", async () => {
+  const page = await studio({workspace: true});
+  const {$, calls, responses, state} = page;
+  localProjects(responses);
+  $("projectName").value = "旅拍";
+  await $("saveProject").onclick();
+  state.jobs = [
+    {id: "clip", project_id: "other", status: "done", local_file: "another.mp4"},
+    {id: "clip", project_id: "abc", status: "done", local_file: "成片 1.mp4"},
+    {id: "post", project_id: "abc", status: "done", local_file: "成片 2.mp4"},
+  ];
+  responses[packageApi + "plan"] = planVideos;
+  calls.length = 0;
+  await $("packageExport").onclick();
+  const player = $("packagePlayer");
+  let releases = 0;
+  player.load = () => { releases++; };
+  assert.equal(player.src, undefined);
+  const [clip, post] = $("packageVideoItems").children.map(row => row.children);
+  assert.equal(clip[1].textContent, "预览");
+  clip[1].click();
+  assert.equal(player.src, "/media/outputs/" + encodeURIComponent("成片 1.mp4"));
+  assert.equal(player.classList.contains("hidden"), false);
+  assert.equal(!!player.playing, false);
+  player.play();
+  post[1].click();
+  assert.equal(releases, 1);
+  assert.equal(clip[1].textContent, "预览");
+  assert.equal(post[1].textContent, "收起");
+  assert.equal(player.playing, false);
+  assert.equal(player.src, "/media/outputs/" + encodeURIComponent("成片 2.mp4"));
+  player.onerror();
+  assert.match($("packagePlayerError").textContent, /无法预览/);
+  post[1].click();
+  assert.equal(releases, 2);
+  assert.equal(player.src, undefined);
+  assert.equal($("packagePlayerError").textContent, "");
+  clip[1].click();
+  assert.equal(clip[0].children[0].checked || post[0].children[0].checked, false);
+  assert.equal(calls.length, 1);
+  $("packageClose").onclick();
+  assert.equal(releases, 3);
+  assert.equal(player.src, undefined);
+  assert.equal(player.classList.contains("hidden"), true);
+  state.jobs[1].local_file = "https://example.invalid/out.mp4";
+  state.jobs[2].project_id = "other";
+  await $("packageExport").onclick();
+  assert.ok($("packageVideoItems").children.every(row => row.tagName === "label"));
+  $("packageClose").onclick();
+  await choosePackage(page, {videos: packageVideos});
+  assert.ok($("packageVideoItems").children.every(row => row.children.length === 1));
+  assert.equal(player.src, undefined);
+});
+
+test("后期音频缺失时禁止沿用旧清单，可取消草稿或取消成片后继续打包", async () => {
+  const {$, calls, responses} = await studio({workspace: true});
+  localProjects(responses);
+  $("projectName").value = "旅拍";
+  await $("saveProject").onclick();
+  calls.length = 0;
+  responses[packageApi + "plan"] = call => call.body.video_ids.length && call.body.include_drafts ?
+    {ok: false, error: "配音素材已移除"} : planVideos(call);
+  await $("packageExport").onclick();
+  const clip = $("packageVideoItems").children[0].children[0];
+  clip.checked = true;
+  const pending = clip.onchange();
+  assert.equal(clip.disabled, true);
+  assert.equal($("packageIncludeDrafts").disabled, true);
+  await clip.onchange();
+  await pending;
+  assert.match($("packageStatus").textContent, /配音素材已移除/);
+  assert.equal($("packageAction").classList.contains("hidden"), true);
+  await $("packageAction").onclick();
+  assert.equal(calls.length, 2);
+  assert.equal(clip.disabled, false);
+  assert.equal($("packageIncludeDrafts").disabled, false);
+  $("packageIncludeDrafts").checked = false;
+  await $("packageIncludeDrafts").onchange();
+  assert.equal($("packageAction").classList.contains("hidden"), false);
+  assert.deepEqual(calls.at(-1).body.video_ids, ["clip"]);
+  $("packageIncludeDrafts").checked = true;
+  await $("packageIncludeDrafts").onchange();
+  clip.checked = false;
+  await clip.onchange();
+  assert.deepEqual(calls.at(-1).body.video_ids, []);
+  assert.equal($("packageAction").classList.contains("hidden"), false);
+  assert.equal($("packageStatus").textContent, "");
+});
+
+test("省略 SD 配方会重新核对清单，切换期间保留用户取消勾选的原件", async () => {
+  const {ctx, $, calls, responses} = await studio({workspace: true, assets: workspaceAssets()});
+  ctx.document.body = new Element();
+  const full = {name: "旅拍", stamp: "full", assets: packageAssets};
+  responses[packageApi + "plan"] = full;
+  responses[packageApi + "export"] = {ticket: "download-once", size: 4096};
+  await $("packageExport").onclick();
+  assert.equal($("packageRecipeRow").classList.contains("hidden"), false);
+  const option = $("packageItems").children[0].children[0];
+  option.checked = false;
+  option.onchange();
+  responses[packageApi + "plan"] = {...full, stamp: "light", assets: [{...packageAssets[0], recipe: false}]};
+  $("packageOmitRecipes").checked = true;
+  await $("packageOmitRecipes").onchange();
+  assert.equal(calls[1].body.omit_sd_recipes, true);
+  assert.equal($("packageItems").children.length, 1);
+  assert.equal($("packageItems").children[0].children[0].checked, false);
+  assert.match($("packageInfo").textContent, /已省略素材配方/);
+  await $("packageAction").onclick();
+  assert.deepEqual(calls[2].body, {...calls[1].body, stamp: "light", include: []});
+});
+
+test("未命名纯文字草稿可预览导出，导入预览缺原件时隐藏操作并清除上次选择", async () => {
+  const page = await studio({workspace: true});
+  const {$, calls, responses} = page;
+  responses[packageApi + "plan"] = {name: "未命名项目", stamp: "text", assets: []};
+  await $("packageExport").onclick();
+  assert.equal(calls[0].body.name, "未命名项目");
+  assert.equal("project_id" in calls[0].body, false);
+  assert.match($("packageVideoHint").textContent, /保存项目后/);
+  assert.equal($("packageVideoItems").children.length, 0);
+  assert.equal($("projectName").value, "");
+  assert.equal($("packageSelectRow").classList.contains("hidden"), true);
+  assert.equal($("packageAction").classList.contains("hidden"), false);
+  $("packageClose").onclick();
+  await choosePackage(page, {ticket: null, ready: false, assets: [{...packageAssets[0], status: "missing"}]});
+  assert.equal($("packageVideos").classList.contains("hidden"), true);
+  assert.equal(calls[1].type, "application/zip");
+  assert.equal(calls[1].body, $("packageFile").files[0]);
+  assert.equal($("packageFile").value, "");
+  assert.match($("packageStatus").textContent, /缺失的原文件/);
+  assert.equal($("packageItems").children[0].children.at(-1).textContent, "缺原文件");
+  assert.equal($("packageAction").classList.contains("hidden"), true);
+  await $("packageAction").onclick();
+  $("packageCancel").onclick();
+  assert.deepEqual(calls.map(c => c.url), [packageApi + "plan", packageApi + "inspect"]);
+});
+
+test("项目包核对时防止重复上传，取消就撤销本次导入凭据", async () => {
+  const page = await studio({workspace: true});
+  const {$, calls} = page;
+  const pending = choosePackage(page, {assets: [{...packageAssets[0], status: "reuse"}]});
+  let prevented = false;
+  $("packageDialog").oncancel({preventDefault() { prevented = true; }});
+  assert.equal(prevented, true);
+  assert.equal($("packageCancel").disabled, true);
+  await $("packageFile").onchange({target: $("packageFile")});
+  await pending;
+  assert.equal($("packageItems").children[0].children.at(-1).textContent, "复用本机");
+  $("packageCancel").onclick();
+  assert.equal($("packageDialog").open, false);
+  assert.equal($("packageItems").children.length, 0);
+  assert.deepEqual(calls.map(c => [c.method, c.url]), [["POST", packageApi + "inspect"], ["DELETE", packageApi + "preview"]]);
+});
+
+function importedProject(tray = []) {
+  return {id: "travel", name: "旅行副本", revision: 1, draft: {mode: "ref", version: 1,
+    media: {video: {prompt: "来自项目包", tray}}}};
+}
+
+test("预览导入成片和后期草稿，确认后独立刷新任务，保留未保存的编辑", async () => {
+  const page = await studio({workspace: true});
+  const {$, state, calls, responses} = page;
+  $("promptInput").value = "正在创作";
+  const videos = packageVideos.map(({id, ...video}) => video);
+  videos[0].title = "<b>原片</b>";
+  await choosePackage(page, {videos});
+  assert.match($("packageVideoCount").textContent, /2 条.*6\.0 KiB/);
+  assert.match($("packageVideoHint").textContent, /任务与成品/);
+  assert.equal($("packageVideoItems").children[0].children[0].children[0].textContent, "<b>原片</b>");
+  assert.match($("packageVideoItems").children[0].children[0].children[1].textContent, /后期草稿/);
+  assert.match($("packageVideoItems").children[1].children[0].children[1].textContent, /成片字幕/);
+  assert.doesNotMatch($("packageCount").textContent, /纯文字草稿/);
+  assert.equal($("packageDraftsRow").classList.contains("hidden"), true);
+  assert.equal(calls.length, 1);
+  const project = importedProject();
+  responses[packageApi + "import"] = {project};
+  responses["/api/projects"] = {projects: [project]};
+  let finish;
+  responses["/api/jobs"] = new Promise(resolve => { finish = resolve; });
+  await $("packageAction").onclick();
+  assert.equal(calls.filter(c => c.url === "/api/jobs").length, 1);
+  assert.equal($("projectSelect").options[1].value, "travel");
+  assert.match($("packageInfo").textContent, /2 条成片/);
+  assert.match($("packageAction").textContent, /打开导入的项目/);
+  assert.equal($("packageVideos").classList.contains("hidden"), true);
+  finish({jobs: [{id: "restored", project_id: project.id, status: "done", mode: "restored", local_file: "clip.mp4"}]});
+  await new Promise(setImmediate);
+  assert.equal(state.jobs[0].id, "restored");
+  assert.equal($("promptInput").value, "正在创作");
+  assert.equal(state.projectId, null);
+  assert.deepEqual(calls.filter(c => c.method !== "GET").map(c => c.url), [packageApi + "inspect", packageApi + "import"]);
+});
+
+test("导入另存新项目并保留工作区，用户确认切换后才打开导入的项目", async () => {
+  const page = await studio({workspace: true});
+  const {ctx, $, state, calls, responses} = page;
+  localProjects(responses);
+  $("projectName").value = "本机短片";
+  await $("saveProject").onclick();
+  calls.length = 0;
+  $("promptInput").value = "未保存的台词";
+  $("projectDialog").showModal();
+  await choosePackage(page);
+  $("packageName").value = "  ";
+  await $("packageAction").onclick();
+  assert.equal($("packageName").focused, true);
+  assert.equal(calls.length, 1);
+  $("packageName").value = " 旅行副本 ";
+  const project = importedProject();
+  responses[packageApi + "import"] = {project};
+  responses["/api/projects"] = {projects: [project]};
+  const importing = $("packageAction").onclick();
+  await $("packageAction").onclick();
+  await importing;
+  assert.deepEqual(calls[1].body, {ticket: "preview", name: "旅行副本"});
+  assert.equal($("projectSelect").options[1].value, "travel");
+  assert.equal(state.projectId, "abc");
+  assert.equal($("promptInput").value, "未保存的台词");
+  assert.match($("packageAction").textContent, /打开导入的项目/);
+  let warning;
+  ctx.confirm = text => { warning = text; return false; };
+  await $("packageAction").onclick();
+  assert.match(warning, /还未保存/);
+  assert.equal($("packageDialog").open, true);
+  assert.equal($("promptInput").value, "未保存的台词");
+  ctx.confirm = () => true;
+  await $("packageAction").onclick();
+  assert.equal(state.projectId, "travel");
+  assert.equal($("promptInput").value, "来自项目包");
+  assert.equal($("packageDialog").open, false);
+  assert.equal($("projectDialog").open, false);
+  assert.equal($("studioGrid").dataset.pane, "composer");
+  assert.deepEqual(calls.map(c => c.url), [packageApi + "inspect", packageApi + "import", "/api/assets", "/api/projects"]);
+});
+
+test("导入后关联素材被移除，拒绝忽略缺失项时仍留在核对窗口", async () => {
+  const page = await studio({workspace: true});
+  const {ctx, $, state, responses} = page;
+  await choosePackage(page, {assets: [{...packageAssets[0], status: "new"}]});
+  responses[packageApi + "import"] = {project: importedProject([{id: "lead", kind: "image"}])};
+  let warning;
+  ctx.confirm = text => { warning = text; return false; };
+  await $("packageAction").onclick();
+  await $("packageAction").onclick();
+  assert.match(warning, /关联素材已移除/);
+  assert.equal(state.projectId, null);
+  assert.equal($("packageDialog").open, true);
+  assert.doesNotMatch($("projectStatus").textContent, /已打开/);
+});
+
+test("项目已导入但刷新素材失败时不再提交，关闭不重复撤销已用凭据", async () => {
+  const page = await studio({workspace: true});
+  const {$, calls, responses} = page;
+  $("promptInput").value = "保留草稿";
+  await choosePackage(page);
+  responses[packageApi + "import"] = {project: importedProject()};
+  responses["/api/assets"] = {ok: false, error: "读取失败"};
+  await $("packageAction").onclick();
+  assert.match($("packageStatus").textContent, /无需重新导入/);
+  assert.equal($("packageAction").classList.contains("hidden"), true);
+  await $("packageAction").onclick();
+  $("packageCancel").onclick();
+  assert.equal($("promptInput").value, "保留草稿");
+  assert.deepEqual(calls.filter(c => c.method !== "GET").map(c => c.url), [packageApi + "inspect", packageApi + "import"]);
+});
 
 test("项目存取还原图像和视频草稿、分镜及逐段审核，连接和密钥不进入草稿", async () => {
   const {ctx, $, state, calls, cache, responses, setUrl} = await studio({workspace: true, assets: workspaceAssets()});

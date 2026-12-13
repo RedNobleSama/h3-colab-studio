@@ -1559,9 +1559,10 @@ function renderJobs() {
     const isImg = job.mode === "image";
     const isTraining = job.mode === "training";
     const isEnhance = job.mode === "enhance";
+    const isRestored = job.mode === "restored" || !!job.restored_title;
     const description = isEnhance && job.enhancement
       ? [job.enhancement.source_name, job.enhancement.audio_name].filter(Boolean).join(" · ")
-      : job.prompt || job.final_prompt || segments[0]?.prompt;
+      : job.restored_title || job.prompt || job.final_prompt || segments[0]?.prompt;
     const imageModel = isImg ? IMAGE_ENGINES[job.engine || "ph3"] : null;
     const sd = !!imageModel?.checkpoint;
     const statusMap = {
@@ -1632,7 +1633,7 @@ function renderJobs() {
     card.innerHTML = `
       <div class="job-top">
         <div class="job-badges">${metaBadges}</div>
-        ${isEnhance ? "" : `<span class="muted">seed ${job.seed}</span>`}
+        ${isEnhance || isRestored || job.seed == null ? "" : `<span class="muted">seed ${job.seed}</span>`}
       </div>
       ${sd ? `<div class="job-model">${escapeHtml(job.checkpoint || imageModel.checkpoint)}</div>` : ""}
       ${isEnhance ? `<div class="job-model">${escapeHtml(globalThis.studioEnhance?.summary(job.enhancement))}</div>` : ""}
@@ -1725,7 +1726,7 @@ function renderJobs() {
     btnPrompt.className = "btn btn-sm btn-ghost";
     btnPrompt.textContent = segments.length ? "查看分镜" : sd ? "提示词与参数" : "提示词";
     btnPrompt.onclick = () => showJobPrompts(job, sd, imageModel);
-    if (!isTraining && !isEnhance) actions.appendChild(btnPrompt);
+    if (!isTraining && !isEnhance && !isRestored) actions.appendChild(btnPrompt);
 
     if (disconnected || (!remoteActive && !localActive)) {
       const btnDel = document.createElement("button");
@@ -1740,7 +1741,9 @@ function renderJobs() {
           : files.length
             ? `永久删除任务记录及以下本地成品？此操作无法撤销。\n${files.join("\n")}`
             : "删除这条任务记录？此操作无法撤销。";
-        if (confirm(message)) return changeJob(job, btnDel, disconnected ? "forget" : "delete");
+        const draft = !disconnected && job.local_file && !["image", "training"].includes(job.mode)
+          ? "\n这条任务的后期草稿也会被删除。" : "";
+        if (confirm(message + draft)) return changeJob(job, btnDel, disconnected ? "forget" : "delete");
       };
       actions.appendChild(btnDel);
     }

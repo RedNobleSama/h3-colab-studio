@@ -17,6 +17,14 @@ from tests.studio_test_case import StudioTestCase
 
 
 class TestSubtitles(unittest.TestCase):
+    def test_rendered_end_tolerance_never_relaxes_manual_editor_validation(self):
+        srt = "1\n00:00:00,000 --> 00:00:01,066\n片尾\n"
+        self.assertEqual(post.output_srt(srt, 1.062), srt.replace("066", "062"))
+        with self.assertRaises(ValueError):
+            post.normalize_srt(srt, 1.062)
+        with self.assertRaises(ValueError):
+            post.output_srt(srt, 1.000)
+
     def test_segment_estimates_keep_silences_and_skip_extension_source(self):
         job = {"extend": {"frames": 48}, "segments": [
             {"seconds": 2, "prompt": "她说：<d>[Chinese] 早安</d> <d>[English] Hello</d>"},

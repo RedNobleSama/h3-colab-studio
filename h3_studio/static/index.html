@@ -38,7 +38,57 @@
       <span class="muted" role="status" id="projectStatus"></span>
       <label class="project-scope hidden" id="projectScope"><input type="checkbox" id="projectOnly" />只看本项目任务</label>
     </section>
+    <section class="project-pack" aria-label="项目备份与迁移">
+      <h4>备份与迁移</h4>
+      <p>打包当前草稿、分镜和关联素材，还可以带上本项目的成片和后期草稿。</p>
+      <div>
+        <button class="btn btn-sm btn-secondary" id="packageExport">导出当前项目</button>
+        <button class="btn btn-sm btn-secondary" id="packageImport">导入项目包</button>
+        <input type="file" id="packageFile" accept=".zip,application/zip" hidden />
+      </div>
+    </section>
     <div class="dialog-toasts" role="status"></div>
+  </dialog>
+  <dialog class="studio-dialog media-dialog" id="packageDialog" aria-labelledby="packageTitle">
+    <div class="modal-header">
+      <h3 id="packageTitle">项目包</h3>
+      <button class="btn-icon" id="packageClose" aria-label="关闭项目包">×</button>
+    </div>
+    <div class="modal-body">
+      <div id="packageInfo" class="muted"></div>
+      <label id="packageRecipeRow" class="package-recipe hidden">
+        <input type="checkbox" id="packageOmitRecipes" />
+        省略素材的 SD 配方和仅用于配方的底图
+      </label>
+      <label class="package-name" id="packageNameRow">新项目名称
+        <input id="packageName" type="text" maxlength="80" />
+      </label>
+      <section id="packageVideos" class="package-videos hidden" aria-labelledby="packageVideoCount">
+        <strong id="packageVideoCount" aria-live="polite"></strong>
+        <div id="packageVideoHint" class="muted"></div>
+        <div id="packageVideoItems" class="package-list"></div>
+        <video id="packagePlayer" class="hidden" controls playsinline preload="metadata" aria-label="本机成片预览"></video>
+        <div id="packagePlayerError" class="refs-warn" role="status"></div>
+        <label class="package-recipe hidden" id="packageDraftsRow">
+          <input type="checkbox" id="packageIncludeDrafts" checked />
+          带上后期草稿和关联音频
+        </label>
+      </section>
+      <div id="packageDetails">
+        <div class="package-overview">
+          <strong id="packageCount"></strong>
+          <label id="packageSelectRow"><input type="checkbox" id="packageAll" />包含全部素材原文件</label>
+        </div>
+        <div id="packageItems" class="package-list"></div>
+      </div>
+      <div class="muted" id="packageNote"></div>
+      <div id="packageStatus" role="status"></div>
+    </div>
+    <div class="modal-footer">
+      <span class="muted" id="packageTotal"></span>
+      <button class="btn btn-secondary" id="packageCancel">返回</button>
+      <button class="btn btn-primary" id="packageAction">继续</button>
+    </div>
   </dialog>
   <dialog class="studio-dialog help-dialog" id="workerDialog" aria-labelledby="workerTitle">
     <div class="modal-header"><h3 id="workerTitle">连接 Colab 算力</h3><button class="btn-icon" data-dismiss aria-label="关闭算力设置">×</button></div>
@@ -68,6 +118,7 @@
       <button data-route="frames"><strong>指定开头或结尾的画面</strong><span>点击首帧或尾帧位置，再去素材库选图。只选一张也可以生成。</span></button>
       <button data-route="image"><strong>先用 SD 画人物</strong><span>描述人物长相和服装，提交生图。在满意的成品上点「用作人物参考」，再写动作。</span></button>
       <button data-route="long"><strong>试试 30 秒连续故事</strong><span>加载一份可编辑的三段示例。先写开头，再推进动作，最后收尾。无需调用外部 AI。</span></button>
+      <p>换电脑时，到「我的项目」导出包含原文件的项目包。勾选要带走的成片和后期草稿，导入后在「任务与成品」中点「后期成片」继续编辑字幕和混音。</p>
       <p>不知怎么写？在设置里选好 AI 服务，点「AI 写描述」或「AI 写故事」。可留空让 AI 构思，也能输入关键词或选素材。确认发送后会得到可编辑的草稿，点生成才用 Colab。</p>
     </div>
   </dialog>
@@ -826,6 +877,7 @@
   </div>
 
   <div class="toast-container" id="toasts" role="status"></div>
+  <script src="/static/packages.js"></script>
   <script src="/static/projects.js"></script>
   <script src="/static/cast.js"></script>
   <script src="/static/training.js"></script>

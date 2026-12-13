@@ -280,3 +280,35 @@ button[aria-busy="true"]::before {
   .writer-primary { padding: 5px 7px; }
   .storyboard-list .shot-draft { font-size: 12px; }
 }
+
+/* Local project backups */
+.project-pack { border-top: 1px solid var(--border); padding: 15px 20px 18px; }
+.project-pack h4 { margin: 0 0 4px; font-size: 14px; }
+.project-pack > div { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.package-name { display: grid; gap: 6px; }
+.package-recipe { display: flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
+.package-videos {
+  padding: 12px; background: var(--inset); border: 1px solid var(--border);
+  border-radius: 10px; font-size: 13px; min-width: 0;
+}
+.package-videos .package-recipe { margin-top: 8px; }
+.package-video-row { display: flex; align-items: center; gap: 8px; border-top: 1px solid var(--border); }
+.package-video-row label.package-item { flex: 1; min-width: 0; margin-top: 0; border: 0; }
+.package-video-row .btn-link { padding-block: 10px; }
+#packagePlayer { display: block; width: 100%; max-height: min(26dvh, 230px); background: #05090b; border-radius: 8px; }
+.package-list { overflow-y: auto; max-height: min(30dvh, 240px); }
+.package-list .package-item + .package-item { margin-top: 0; }
+#packageTotal { margin-right: auto; font-variant-numeric: tabular-nums; }
+#packageTotal:empty { display: none; }
+#packageDialog .modal-footer { flex-wrap: wrap; }
+.package-overview, .package-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px;
+}
+.package-overview { flex-wrap: wrap; }
+.package-overview label, label.package-item { cursor: pointer; }
+.package-item { padding: 10px 0; border-top: 1px solid var(--border); margin-top: 8px; }
+.package-item > span:first-of-type { display: grid; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.package-item > span:first-of-type strong { font-weight: 550; }
+.package-item > input { margin: 0 6px 0 0; }
+#packageStatus:empty, #packageInfo:empty, #packageNote:empty { display: none; }
+#packageStatus, #packageInfo { overflow-wrap: anywhere; }

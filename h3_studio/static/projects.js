@@ -68,7 +68,7 @@ globalThis.studioProjects = (() => {
       item.tray = item.tray.filter(t => exists(t.id));
     }
     const lost = new Set(missing.filter(id => id && !exists(id)));
-    if (lost.size && !confirm(`有 ${lost.size} 个关联素材已移除。是否忽略它们并继续打开？请核对分镜和素材编号。`)) return;
+    if (lost.size && !confirm(`有 ${lost.size} 个关联素材已移除。是否忽略它们并继续打开？请核对分镜和素材编号。`)) return false;
     for (const key of fields) $(key).value = values[key];
     // Clear both menus before applying a saved model, even when the family hasn't changed.
     $("sdCheckpointInput").dataset.engine = "";
@@ -122,6 +122,7 @@ globalThis.studioProjects = (() => {
     baseline = dirty || lost.size ? null : current();
     lastCache = null;
     remember();
+    return true;
   }
 
   async function refreshList() {
@@ -133,7 +134,7 @@ globalThis.studioProjects = (() => {
 
   async function operate(action) {
     if (busy) return;
-    const buttons = ["saveProject", "copyProject", "newProject", "removeProject", "projectSelect"];
+    const buttons = ["saveProject", "copyProject", "newProject", "removeProject", "projectSelect", "packageExport", "packageImport"];
     busy = true;
     buttons.forEach(key => { $(key).disabled = true; });
     try { await action(); }
@@ -171,8 +172,7 @@ globalThis.studioProjects = (() => {
     $("projectSelect").value = "";
     if (!id) return;
     const {project} = await api("/api/projects/" + encodeURIComponent(id));
-    if (allowSwitch()) {
-      restore(project);
+    if (allowSwitch() && restore(project)) {
       note(current() === baseline ? "已打开 · v" + revision : "有未保存的修改");
     }
   }
@@ -250,6 +250,15 @@ globalThis.studioProjects = (() => {
     $("projectOnly").onchange = renderJobs;
     $("hourRate").oninput = visibleJobs;
     $("queueVideos").onclick = queue;
+    globalThis.studioPackages?.init({
+      snapshot: () => ({...JSON.parse(current()), ...(state.projectId ? {project_id: state.projectId} : {})}),
+      refreshList,
+      openImported(project) {
+        if (!allowSwitch() || !restore(project)) return false;
+        note(current() === baseline ? "已打开导入的项目" : "有未保存的修改");
+        return true;
+      },
+    });
     window.addEventListener("pagehide", remember);
     setInterval(remember, 1500);
     remember();

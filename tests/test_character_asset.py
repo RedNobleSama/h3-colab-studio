@@ -133,5 +133,6 @@ class TestCharacterAsset(StudioTestCase):
         post(self.job_id, {"character": "false"}, status=400)
         post("unknown", {"character": True}, status=400)
         post("video", {"character": True}, status=400)
-        with patch.object(jobs, "probe_media", return_value={}), patch.object(jobs, "make_thumbnail", return_value=False):
+        with patch.object(jobs, "probe_media", return_value={"width": 64, "height": 64}), \
+                patch.object(jobs, "make_thumbnail", return_value=False):
             self.assertEqual(post("video")["kind"], "video")

@@ -14,7 +14,7 @@ from typing import Any, BinaryIO
 
 from PIL import Image, UnidentifiedImageError
 
-from . import cast, continuity, direction, enhance, lora_jobs, media, projects, sd, sequence, storyboard
+from . import cast, continuity, direction, enhance, lora_jobs, media, post_drafts, projects, sd, sequence, storyboard
 from .comfy_client import COMFY, MONITOR, ComfyError, PromptRejected, verify_prompt_row
 from .config import (
     ASSETS_PATH,
@@ -136,15 +136,20 @@ _PROFILE_REFERENCE = re.compile(
 )
 
 
-def set_character_profile(asset_id: str, name: str, description: str = "", *, views=None, voice_id=None) -> dict[str, Any]:
+def character_fields(name: str, description: str = "") -> dict[str, str]:
     if not isinstance(name, str) or not 1 <= len(name.strip()) <= 40:
         raise ValueError("人物名称应为 1–40 个字符。")
     if not isinstance(description, str) or len(description.strip()) > 300:
         raise ValueError("外观要点应为不超过 300 个字符的文本。")
     profile = {"name": name.strip(), "description": description.strip()}
     for text in profile.values():
-        if re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]", text) or _PROFILE_REFERENCE.search(text):
+        if re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]", text) or _PROFILE_REFERENCE.search(text):
             raise ValueError("人物名称和外观要点不能包含换行、控制字符或媒体引用。")
+    return profile
+
+
+def set_character_profile(asset_id: str, name: str, description: str = "", *, views=None, voice_id=None) -> dict[str, Any]:
+    profile = character_fields(name, description)
     return _update_character_profile(asset_id, profile, views=views, voice_id=voice_id)
 
 
@@ -152,16 +157,21 @@ def remove_character_profile(asset_id: str) -> dict[str, Any]:
     return _update_character_profile(asset_id, None)
 
 
-def set_scene(asset_id: str, name: str) -> dict[str, Any]:
+def scene_title(name: str) -> str:
     if not isinstance(name, str) or len(name.strip()) > 40 or not name.strip().isprintable():
         raise ValueError("场景名称最多 40 个字符。")
+    return name.strip()
+
+
+def set_scene(asset_id: str, name: str) -> dict[str, Any]:
+    name = scene_title(name)
     with storage_transaction():
         assets = load_json(ASSETS_PATH, [])
         asset = next((a for a in assets if a["id"] == asset_id), None)
         if not asset or not _library_image_path(asset):
             raise ValueError("请使用素材库中的图片作为场景。")
-        if name.strip():
-            asset["scene_name"] = name.strip()
+        if name:
+            asset["scene_name"] = name
         else:
             asset.pop("scene_name", None)
         save_json(ASSETS_PATH, assets)
@@ -183,16 +193,65 @@ def add_asset_file(path: Path, *, filename: str | None = None, source_job_id: st
 def add_asset_stream(filename: str, stream: BinaryIO, length: int, *, source_job_id: str | None = None,
                      sd_recipe: dict[str, Any] | None = None) -> dict[str, Any]:
     """Read exactly one file / HTTP body, leaving any following request untouched."""
+    item = prepare_asset(uuid.uuid4().hex[:10], filename, stream, length)
+    try:
+        if source_job_id is not None:
+            item["source_job_id"] = source_job_id
+        if item["kind"] == "image" and sd_recipe:
+            item["sd_recipe"] = sd_recipe
+        with storage_transaction():
+            assets = load_json(ASSETS_PATH, [])
+            assets.insert(0, item)
+            save_json(ASSETS_PATH, assets)
+        return item
+    except Exception:
+        discard_prepared_asset(item)
+        raise
+
+
+def discard_prepared_asset(item: dict) -> None:
+    (LIBRARY_DIR / item["file"]).unlink(missing_ok=True)
+    if item.get("thumb"):
+        (THUMBS_DIR / item["thumb"]).unlink(missing_ok=True)
+
+
+def validate_media_tracks(asset: dict[str, Any]) -> None:
+    """Require the declared track on new uploads and existing library files."""
+    kind = asset.get("kind")
+    if kind not in ("video", "audio"):
+        return
+    name = asset.get("name") or asset.get("id", "")
+    video = kind == "video"
+    field = "width" if video else "has_audio"
+    meta = asset
+    if field not in asset and asset.get("file"):
+        # Older library records may lack probe results. Never trust a submitted path.
+        path = media.managed_file(LIBRARY_DIR, asset["file"], media.VIDEO_EXT if video else media.AUDIO_EXT)
+        try:
+            meta = probe_media(path, kind, local_only=True)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            raise ValueError(f"无法读取素材「{name}」，请检查文件是否完整。") from exc
+    if video and (type(meta.get("width")) is not int or meta["width"] <= 0):
+        raise ValueError(f"「{name}」缺少有效的视频轨道，请检查文件类型。")
+    if not video and meta.get("has_audio") is not True:
+        raise ValueError(f"「{name}」缺少音轨，请检查文件类型。")
+
+
+def prepare_asset(aid: str, filename: str, stream: BinaryIO, length: int) -> dict[str, Any]:
+    """Stage a file under a fresh, locally generated ID. Caller publishes or discards it."""
+    if not re.fullmatch(r"[a-f0-9]{10}", aid):
+        raise ValueError("素材编号无效。")
     if type(length) is not int or length <= 0:
         raise ValueError("素材文件不能为空。")
     ensure_dirs()
     kind = detect_kind(filename)
-    aid = uuid.uuid4().hex[:10]
     safe = _safe_filename(filename)
     stored_name = f"{aid}_{safe}"
     dest = LIBRARY_DIR / stored_name
     thumb_name = f"{aid}.jpg"
     thumb = THUMBS_DIR / thumb_name
+    if thumb.exists() or thumb.is_symlink():
+        raise ValueError("缩略图编号冲突，请重试。")
     output = dest.open("xb")
     try:
         with output:
@@ -204,14 +263,12 @@ def add_asset_stream(filename: str, stream: BinaryIO, length: int, *, source_job
                 output.write(chunk)
                 remaining -= len(chunk)
         meta = probe_media(dest, kind, timing=kind == "video", local_only=True)
-        has_thumb = make_thumbnail(dest, kind, thumb)
         item = {
             "id": aid,
             "name": Path(filename).name,
             "kind": kind,
             "file": stored_name,
             "remote_name": f"h3s_{stored_name}",
-            "thumb": thumb_name if has_thumb else None,
             "width": meta.get("width"),
             "height": meta.get("height"),
             "duration": meta.get("duration"),
@@ -219,16 +276,10 @@ def add_asset_stream(filename: str, stream: BinaryIO, length: int, *, source_job
             "size_bytes": length,
             "created": time.time(),
         }
+        validate_media_tracks(item)
+        item["thumb"] = thumb_name if make_thumbnail(dest, kind, thumb) else None
         if meta.get("fps"):
             item["fps"] = meta["fps"]
-        if source_job_id is not None:
-            item["source_job_id"] = source_job_id
-        if kind == "image" and sd_recipe:
-            item["sd_recipe"] = sd_recipe
-        with storage_transaction():
-            assets = load_json(ASSETS_PATH, [])
-            assets.insert(0, item)
-            save_json(ASSETS_PATH, assets)
         return item
     except Exception as exc:
         dest.unlink(missing_ok=True)
@@ -1718,6 +1769,7 @@ def delete_job(job_id: str, *, forget: bool = False) -> None:
         for other in remaining:
             files.difference_update(sequence.segment_files(other))
         save_json(JOBS_PATH, remaining)
+        post_drafts.remove(job_id)
     if not forget:
         for filename in files:
             (OUTPUTS_DIR / filename).unlink(missing_ok=True)
@@ -1751,6 +1803,13 @@ def _existing_image_asset(job_id: str, label: str, src: Path) -> dict[str, Any] 
     return None
 
 
+SD_RECIPE_FIELDS = (
+    "engine", "checkpoint", "lora_name", "lora_strength", "sampler", "scheduler", "steps",
+    "cfg", "denoise", "task", "aspect", "seed", "negative_prompt", "final_prompt", "prompt",
+    "width", "height", "view_caption",
+)
+
+
 def save_output_to_library(job_id: str, *, character: bool = False) -> dict[str, Any]:
     target = _get_job(job_id)
     if target.get("mode") == "training":
@@ -1775,10 +1834,7 @@ def save_output_to_library(job_id: str, *, character: bool = False) -> dict[str,
     checkpoint = target.get("checkpoint")
     if family in sd.SD_ENGINES and isinstance(checkpoint, str) and checkpoint.strip():
         # Persist only reproducible settings. Tray entries can contain arbitrary client metadata.
-        fields = ("engine", "checkpoint", "lora_name", "lora_strength", "sampler", "scheduler", "steps",
-                  "cfg", "denoise", "task", "aspect", "seed", "negative_prompt", "final_prompt", "prompt",
-                  "width", "height", "view_caption")
-        recipe = {key: target[key] for key in fields if isinstance(target.get(key), (str, int, float))}
+        recipe = {key: target[key] for key in SD_RECIPE_FIELDS if isinstance(target.get(key), (str, int, float))}
         if isinstance(target.get("tray"), list):
             recipe["tray"] = [
                 {"id": ref["id"]} if isinstance(ref, dict) else ref for ref in target["tray"]

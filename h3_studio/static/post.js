@@ -1,11 +1,16 @@
 /* Local video finishing. Uses the studio's API, toast and job refresh helpers. */
 (() => {
   let dialog, editor;
-  const drafts = new Map();
+  const pending = new Map();
+  const unsaved = new Map();
   const rendering = new Set();
   const field = (name) => dialog.querySelector("#post-" + name);
   const url = (job, action) => "/api/jobs/" + encodeURIComponent(job.id) + "/post/" + action;
-  const request = (job, action, data) => api(url(job, action), { method: "POST", body: JSON.stringify(data) });
+  function request(job, action, data) {
+    const body = JSON.stringify(data);
+    const keepalive = action === "draft" && document.hidden && new Blob([body]).size < 60000;
+    return api(url(job, action), { method: "POST", body, keepalive });
+  }
 
   function saveSrt(text) {
     const link = document.createElement("a");
@@ -16,7 +21,7 @@
   }
 
   function addActions(job, actions) {
-    if (job.status !== "done" || job.mode === "image" || !job.local_file) return;
+    if (job.status !== "done" || ["image", "training"].includes(job.mode) || !job.local_file) return;
     const button = document.createElement("button");
     button.className = "btn btn-sm btn-secondary";
     button.textContent = "后期成片";
@@ -37,8 +42,154 @@
   }
 
   function setBusy(active) {
+    editor.busy = active;
     field("controls").disabled = active;
-    field("render").disabled = active;
+    updateDraftState(editor);
+  }
+
+  function values() {
+    const body = { srt: field("srt").value, canvas: field("canvas").value, fit: field("fit").value,
+      music_id: field("music").value, voice_id: field("voice").value };
+    for (const key of ["burn", "sharpen", "interpolate"]) body[key] = field(key).checked;
+    for (const key of ["original", "music", "voice"]) body[key + "_volume"] = Number(field(key + "-volume").value);
+    return body;
+  }
+
+  const same = (a, b) => !!a && !!b && Object.keys(a).length === Object.keys(b).length &&
+    Object.keys(a).every(key => a[key] === b[key]);
+  const dirty = c => !!c.value && !same(c.value, c.baseline);
+  const cacheKey = id => "h3.post.v1." + id;
+
+  // The tab copy covers edits made between the last keystroke and the server acknowledgement.
+  function stash(c, keep = dirty(c)) {
+    const id = c.job.id;
+    const record = {revision: c.revision, draft: c.value};
+    if (keep) unsaved.set(id, record);
+    else unsaved.delete(id);
+    try {
+      if (keep) sessionStorage.setItem(cacheKey(id), JSON.stringify(record));
+      else sessionStorage.removeItem(cacheKey(id));
+    } catch { /* Private browsing or quota exceeded. The server copy still works. */ }
+  }
+
+  function cached(id) {
+    if (unsaved.has(id)) return unsaved.get(id);
+    try {
+      const item = JSON.parse(sessionStorage.getItem(cacheKey(id)));
+      if (item?.draft && Number.isInteger(item.revision) && typeof item.draft.srt === "string") return item;
+    } catch { /* No recoverable tab copy. */ }
+    return null;
+  }
+
+  function updateDraftState(c) {
+    if (editor !== c) return;
+    const conflict = c.conflict != null;
+    const blocked = c.busy || !!c.saving;
+    const missing = c.value && ["music", "voice"].filter(key => {
+      const id = c.value[key + "_id"];
+      return id && !c.tracks.has(id);
+    }).map(key => key === "music" ? "配乐" : "配音");
+    field("missing").textContent = missing?.length ? missing.join("、") + "素材已移除，请重新选择或取消添加。" : "";
+    field("render").disabled = c.busy || !!missing?.length;
+    field("save").textContent = conflict ? "覆盖保存" : "保存草稿";
+    field("save").disabled = blocked || (!dirty(c) && !conflict);
+    field("discard").textContent = conflict ? "读取最新" : "丢弃草稿";
+    field("discard").disabled = blocked || (!dirty(c) && !conflict && !c.saved);
+    field("draft").classList.toggle("post-error", conflict || !!c.error);
+    field("draft").textContent = !c.value ? "" : c.error ||
+      (conflict ? "另一窗口已修改草稿，本页编辑仍保留。" : c.saving ? "正在保存后期草稿…" :
+        dirty(c) ? "有修改，即将自动保存。" : c.saved ? "草稿已存到本机 · v" + c.revision : "修改后自动保存到本机。");
+  }
+
+  async function drain(c) {
+    // Only one write per source at a time. Edits during a request are sent against its new revision.
+    try {
+      while (dirty(c)) {
+        const draft = c.value;
+        const response = await request(c.job, "draft", {draft, revision: c.revision});
+        if (!response.saved) {
+          c.conflict = response.revision;
+          stash(c, true);
+          return;
+        }
+        c.revision = response.revision;
+        c.baseline = draft;
+        c.saved = true;
+        stash(c);
+      }
+    } catch (e) {
+      c.error = "未能保存草稿。" + e.message;
+      stash(c, true);
+    }
+  }
+
+  function flush(c) {
+    clearTimeout(c.timer);
+    if (c.saving || !dirty(c) || c.conflict != null) return c.saving;
+    c.error = "";
+    c.saving = drain(c).finally(() => {
+      pending.delete(c.job.id);
+      c.saving = null;
+      updateDraftState(c);
+      if (editor !== c && (c.error || c.conflict != null)) {
+        toast("后期草稿未能同步，请在原视频打开后期检查。", "err");
+      }
+    });
+    pending.set(c.job.id, c.saving);
+    updateDraftState(c);
+    return c.saving;
+  }
+
+  function changed() {
+    const c = editor;
+    if (!c?.value) return;
+    c.value = values();
+    c.error = "";
+    clearTimeout(c.timer);
+    stash(c, dirty(c) || !!c.saving || c.conflict != null);
+    if (dirty(c) && !c.saving && c.conflict == null) c.timer = setTimeout(() => flush(c), 800);
+    updateDraftState(c);
+  }
+
+  function saveNow() {
+    const c = editor;
+    if (!c || field("save").disabled) return;
+    if (c.conflict != null) {
+      if (!confirm("将用当前编辑覆盖另一窗口保存的后期草稿，确定继续吗？")) return;
+      c.revision = c.conflict;
+      c.conflict = c.baseline = null;
+      stash(c, true);
+    }
+    return flush(c);
+  }
+
+  async function discard() {
+    const c = editor;
+    if (!c || field("discard").disabled) return;
+    const reload = c.conflict != null;
+    if (!confirm(reload ? "放弃本页编辑，读取本机最新草稿？" : "清除这条视频的后期草稿并还原默认设置？已导出的成片会保留。")) return;
+    clearTimeout(c.timer);
+    c.discarding = true;
+    setBusy(true);
+    field("close").disabled = true;
+    try {
+      if (reload) {
+        const info = await request(c.job, "prepare", {});
+        if (editor === c) restore(c, info, false);
+      } else {
+        const result = await request(c.job, "draft", {draft: null, revision: c.revision});
+        if (!result.saved) c.conflict = result.revision;
+        else if (editor === c) restore(c, {...c.info, draft: null, draft_revision: result.revision}, false);
+      }
+    } catch (e) {
+      if (editor === c) status(e.message, true);
+    } finally {
+      c.discarding = false;
+      if (editor === c) {
+        field("close").disabled = false;
+        setBusy(false);
+      }
+    }
   }
 
   function timing(text) {
@@ -81,6 +232,47 @@
     updateCues();
   }
 
+  function restore(c, info, recover = true) {
+    c.info = info;
+    c.revision = info.draft_revision;
+    c.saved = !!info.draft;
+    c.tracks = new Set(info.audio.map(track => track.id));
+    c.error = "";
+    c.conflict = null;
+    field("form").reset();
+    const defaults = {...values(), music_id: "", voice_id: "", srt: info.srt};
+    c.baseline = info.draft || defaults;
+    const local = recover && cached(c.job.id);
+    c.value = local?.draft || c.baseline;
+    if (local && dirty(c) && local.revision !== c.revision) c.conflict = c.revision;
+    for (const key of ["music", "voice"]) {
+      const select = field(key), id = c.value[key + "_id"];
+      select.length = 1;
+      for (const track of info.audio) select.add(new Option(track.name, track.id));
+      if (id && !c.tracks.has(id)) select.add(new Option("素材已移除，请重新选择", id));
+      select.value = id;
+    }
+    for (const key of ["canvas", "fit"]) field(key).value = c.value[key];
+    for (const key of ["burn", "sharpen", "interpolate"]) field(key).checked = c.value[key];
+    for (const key of ["original", "music", "voice"]) field(key + "-volume").value = String(c.value[key + "_volume"]);
+    field("meta").textContent = info.width + " × " + info.height + " · " + info.duration.toFixed(2) +
+      " 秒 · " + (info.has_audio ? "有原声" : "无原声");
+    field("original-volume").disabled = !info.has_audio;
+    field("whisper").disabled = !info.can_transcribe;
+    field("setup").hidden = info.can_transcribe || !info.has_audio;
+    field("whisper").title = info.has_audio ? "用本机 whisper.cpp 转写原声" : "原片没有音轨";
+    applyText(c.value.srt, dirty(c) ? "已恢复本页尚未保存的后期编辑。" :
+      c.saved ? "已恢复本机草稿，可接着编辑字幕和混音。" :
+      info.source === "saved" ? "沿用上次导出的字幕。已烧录的文字无法移除。" :
+      info.srt ? "根据分镜台词和片段时长估算，未识别语音，请校对。" :
+      "未找到分镜台词。可在下方逐行填写台词，点击「逐行估时」。");
+    preview();
+    updateVolumes();
+    status();
+    if (dirty(c)) changed();
+    else stash(c, false);
+  }
+
   async function openEditor(job) {
     if (rendering.has(job.id)) return toast("这个视频正在本机导出，请稍候。");
     const current = editor = { job };
@@ -88,6 +280,7 @@
     field("video").src = "/media/outputs/" + encodeURIComponent(job.local_file);
     for (const id of ["hint", "meta", "caption"]) field(id).textContent = "";
     field("font").hidden = field("setup").hidden = true;
+    field("close").disabled = false;
     field("original-volume").disabled = false;
     field("fit").disabled = false;
     for (const key of ["music", "voice"]) field(key).length = 1;
@@ -95,25 +288,11 @@
     status("正在读取本地视频…");
     dialog.showModal();
     try {
+      if (pending.has(job.id)) await pending.get(job.id);
+      if (editor !== current) return;
       const info = await request(job, "prepare", {});
       if (editor !== current) return;
-      current.info = info;
-      field("meta").textContent = info.width + " × " + info.height + " · " + info.duration.toFixed(2) +
-        " 秒 · " + (info.has_audio ? "有原声" : "无原声");
-      field("original-volume").disabled = !info.has_audio;
-      for (const key of ["music", "voice"]) {
-        for (const track of info.audio) field(key).add(new Option(track.name, track.id));
-      }
-      field("whisper").disabled = !info.can_transcribe;
-      field("setup").hidden = info.can_transcribe || !info.has_audio;
-      field("whisper").title = info.has_audio ? "用本机 whisper.cpp 转写原声" : "原片没有音轨";
-      if (drafts.has(job.id)) applyText(drafts.get(job.id), "已恢复本页未导出的字幕草稿。");
-      else applyText(info.srt, info.source === "saved" ? "沿用上次导出的字幕。已烧录的文字无法移除。" :
-        info.srt ? "根据分镜台词和片段时长估算，未识别语音，请校对。" :
-        "未找到分镜台词。可在下方逐行填写台词，点击「逐行估时」。");
-      preview();
-      updateVolumes();
-      status();
+      restore(current, info);
       setBusy(false);
     } catch (e) {
       if (editor === current) status(e.message, true);
@@ -131,8 +310,8 @@
       if (editor !== current) return;
       if (source === "srt") saveSrt(result.srt);
       else {
-        drafts.set(current.job.id, result.srt);
         applyText(result.srt, source === "lines" ? "已按整片时长平均分配每行台词，请校对。" : "已识别原声音轨，请校对文字和时码。");
+        changed();
       }
       status();
     } catch (e) {
@@ -154,10 +333,9 @@
     const current = editor;
     const { job } = current;
     if (rendering.has(job.id)) return;
-    const body = { srt: field("srt").value, canvas: field("canvas").value, fit: field("fit").value,
-      music_id: field("music").value, voice_id: field("voice").value };
-    for (const key of ["burn", "sharpen", "interpolate"]) body[key] = field(key).checked;
-    for (const key of ["original", "music", "voice"]) body[key + "_volume"] = Number(field(key + "-volume").value);
+    const body = values();
+    if (!same(body, current.value)) changed();
+    if (field("render").disabled) return;
     if (body.burn && !body.srt.trim()) return status("请先填写字幕或取消烧录。", true);
     if (body.burn && job.postprocess?.burn && !confirm("原视频已烧录字幕，继续可能叠字。仍要烧录吗？")) return;
     rendering.add(job.id);
@@ -165,10 +343,12 @@
     setBusy(true);
     status("正在本机导出，可关闭窗口。完成后将新增一条成片任务。");
     try {
+      const saving = flush(current);
       await request(job, "export", body);
-      drafts.delete(job.id);
+      await saving;
       if (editor === current) dialog.close();
       toast("后期成片已保存，原视频已保留。", "ok");
+      if (current.error || current.conflict != null) toast("后期草稿未能同步，请在原视频打开后期检查。", "err");
       await loadJobs();
     } catch (e) {
       if (editor === current) status(e.message, true);
@@ -229,19 +409,33 @@
           <p class="muted">原声包含片中人声与音乐。新配乐自动循环，配音从开头播放一次。</p>
         </section>
       </fieldset></form>
-      <footer><div><div id="post-status" role="status"></div><span class="muted">本机 FFmpeg 另存 MP4，保留原片。</span></div>
+      <footer><div class="post-footer-info"><div id="post-status" role="status"></div>
+        <div id="post-missing" class="post-error" role="alert"></div>
+        <div id="post-draft" class="muted" role="status"></div></div>
+        <button id="post-discard" class="btn-link">丢弃草稿</button>
+        <button id="post-save" class="btn btn-secondary">保存草稿</button>
         <button id="post-render" class="btn btn-primary">导出新成片</button></footer>`;
     document.body.appendChild(dialog);
+    const flushOnLeave = () => {
+      if (editor && !editor.discarding && !editor.error) flush(editor);
+    };
+    document.addEventListener?.("visibilitychange", () => { if (document.hidden) flushOnLeave(); });
+    window.addEventListener?.("pagehide", flushOnLeave);
     field("close").onclick = () => dialog.close();
+    field("save").onclick = saveNow;
+    field("discard").onclick = discard;
+    dialog.oncancel = e => { if (editor?.discarding) e.preventDefault(); };
     dialog.onclose = () => {
+      const current = editor;
       editor = null;
+      if (current && !current.discarding && !current.error) flush(current);
       field("video").pause();
       field("video").removeAttribute("src");
       field("video").load();
     };
     field("form").onsubmit = (e) => e.preventDefault();
     field("srt").oninput = () => {
-      drafts.set(editor.job.id, field("srt").value);
+      changed();
       field("hint").textContent = "按 SRT 格式编辑，或替换为每行一句的纯台词后逐行估时。";
       updateCues();
     };
@@ -256,18 +450,21 @@
       if (!file || !current) return;
       if (file.size > 400000) return status("字幕过大，请使用 10 万字符以内的 UTF-8 SRT。", true);
       if (field("srt").value.trim() && !confirm("用导入的 SRT 替换当前字幕？")) return;
+      const before = current.value;
       try {
         const text = await file.text();
-        if (editor !== current) return;
-        drafts.set(current.job.id, text);
+        if (editor !== current || current.value !== before || current.busy) return;
+        if (text.length > 100000 || text.includes("\0")) return status("请使用 10 万字符以内的 UTF-8 SRT。", true);
         applyText(text, "已导入 SRT，请播放校对。");
+        changed();
       } catch (e) {
         if (editor === current) status(e.message, true);
       }
     };
-    for (const key of ["canvas", "fit"]) field(key).onchange = preview;
-    for (const key of ["music", "voice"]) field(key).onchange = updateVolumes;
-    for (const key of ["original", "music", "voice"]) field(key + "-volume").oninput = updateVolumes;
+    for (const key of ["canvas", "fit"]) field(key).onchange = () => { preview(); changed(); };
+    for (const key of ["music", "voice"]) field(key).onchange = () => { updateVolumes(); changed(); };
+    for (const key of ["original", "music", "voice"]) field(key + "-volume").oninput = () => { updateVolumes(); changed(); };
+    for (const key of ["burn", "sharpen", "interpolate"]) field(key).onchange = changed;
     field("render").onclick = render;
   }
 

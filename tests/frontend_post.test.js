@@ -10,8 +10,9 @@ const source = { id: "source", mode: "text", status: "done", local_file: "clip.m
 const srt = "1\n00:00:00,000 --> 00:00:01,000\n你好";
 const info = { width: 640, height: 360, duration: 1, has_audio: true, audio: [], srt };
 
-function studio() {
-  const calls = [], controls = {}, actions = [];
+function studio({drafts = new Map(), storage = new Map()} = {}) {
+  const calls = [], controls = {}, actions = [], timers = new Map(), reply = {};
+  let timer = 0;
   let prepare = info;
   const dialog = {
     setAttribute() {}, showModal() { this.open = true; }, close() { this.open = false; this.onclose(); },
@@ -20,10 +21,11 @@ function studio() {
       assert.ok(this.innerHTML.includes('id="post-' + id + '"'), id);
       return controls[id] ??= {
         classList: { toggle() {} }, value: "", style: {}, checked: false, currentTime: 0,
-        load() {}, pause() {}, removeAttribute() {},
+        load() {}, pause() {}, removeAttribute() {}, add() {},
         reset() {
           $("canvas").value = "original";
           $("fit").value = "contain";
+          for (const key of ["sharpen", "burn", "interpolate"]) $(key).checked = false;
           for (const key of ["original", "voice", "music"]) $(key + "-volume").value = key === "music" ? "20" : "100";
         },
       };
@@ -31,11 +33,25 @@ function studio() {
   };
   const $ = (id) => dialog.querySelector("#post-" + id);
   const ctx = vm.createContext({
-    window: {}, toast() {}, loadJobs() { calls.push("reload"); },
-    document: { createElement: (tag) => tag === "dialog" ? dialog : {}, body: { appendChild() {} } },
-    async api(url, { body }) {
-      calls.push([url, JSON.parse(body)]);
-      if (url.endsWith("/prepare")) return prepare;
+    window: {}, Blob, toast() {}, loadJobs() { calls.push("reload"); },
+    setTimeout(fn) { timers.set(++timer, fn); return timer; }, clearTimeout(key) { timers.delete(key); },
+    confirm() { return true; }, Option: class { constructor(label, value) { Object.assign(this, {label, value}); } },
+    sessionStorage: {getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value),
+      removeItem: key => storage.delete(key)},
+    document: { createElement: (tag) => tag === "dialog" ? dialog : {}, body: { appendChild() {} },
+      addEventListener(name, fn) { this["on" + name] = fn; } },
+    async api(url, { body, keepalive }) {
+      const data = JSON.parse(body);
+      calls.push([url, data]);
+      const [, , , id, , action] = url.split("/");
+      if (reply[action]) return reply[action](data, id, keepalive);
+      const last = drafts.get(id) || {revision: 0, draft: null};
+      if (action === "prepare") return {...await prepare, draft_revision: last.revision, draft: last.draft};
+      if (action === "draft") {
+        if (data.revision !== last.revision) return {saved: false, revision: last.revision};
+        drafts.set(id, {revision: last.revision + 1, draft: data.draft});
+        return {saved: true, revision: last.revision + 1};
+      }
       return { job: { id: "post" } };
     },
   });
@@ -43,19 +59,21 @@ function studio() {
   const ui = ctx.window.studioPost;
   ui.init();
   const add = (job) => ui.addActions(job, { appendChild: (button) => actions.push(button) });
-  return { $, actions, add, calls, dialog, setPrepare: (data) => { prepare = data; } };
+  const tick = () => Promise.all([...timers.values()].map(timer => timer()));
+  return { $, actions, add, calls, dialog, setPrepare: (data) => { prepare = data; }, tick, reply, ctx, drafts, storage };
 }
 
 test("后期只接受本地成片并保留字幕下载入口", () => {
   const { add, actions } = studio();
-  for (const changes of [{ mode: "image" }, { status: "running" }, { local_file: null }]) add({ ...source, ...changes });
+  for (const changes of [{ mode: "image" }, {mode: "training"}, { status: "running" }, { local_file: null }]) add({ ...source, ...changes });
   assert.equal(actions.length, 0);
   add({ ...source, postprocess: { srt } });
   assert.deepEqual(actions.map((a) => a.textContent), ["后期成片", "下载字幕"]);
 });
 
 test("字幕、混音与画幅参数用于另存，不发送本地路径或原任务参数", async () => {
-  const { $, actions, add, calls, dialog } = studio();
+  const { $, actions, add, calls, dialog, setPrepare, drafts } = studio();
+  setPrepare({...info, audio: [{id: "song", name: "音乐"}]});
   add(source);
   await actions[0].onclick();
   assert.equal($("srt").value, srt);
@@ -74,10 +92,12 @@ test("字幕、混音与画幅参数用于另存，不发送本地路径或原�
   $("music").onchange();
   $("music-volume").value = "32";
   await $("render").onclick();
-  assert.deepEqual(calls[1], ["/api/jobs/source/post/export", { canvas: "portrait", fit: "cover", burn: true,
+  assert.deepEqual(calls[2], ["/api/jobs/source/post/export", { canvas: "portrait", fit: "cover", burn: true,
     srt: srt.replace("你好", "Hi"), music_id: "song", voice_id: "", original_volume: 100, music_volume: 32,
     voice_volume: 100, sharpen: false, interpolate: false }]);
-  assert.equal(calls[2], "reload");
+  assert.deepEqual(calls[1], ["/api/jobs/source/post/draft", {revision: 0, draft: calls[2][1]}]);
+  assert.deepEqual(drafts.get(source.id).draft, calls[2][1]);
+  assert.equal(calls[3], "reload");
   assert.equal(dialog.open, false);
 });
 
@@ -99,4 +119,173 @@ test("关闭后过期返回不覆盖新任务，重新打开保留当前页的�
   dialog.close();
   await actions[1].onclick();
   assert.equal($("srt").value, "保留草稿");
+});
+
+async function edit(options = {}, media = info) {
+  const page = studio(options);
+  page.setPrepare(media);
+  page.add(source);
+  await page.actions[0].onclick();
+  return page;
+}
+
+function replace($, name, value, event = "onchange") {
+  $(name)[typeof value === "boolean" ? "checked" : "value"] = value;
+  $(name)[event]();
+}
+
+test("后期改动合并为一次保存，换页恢复未完成字幕、混音、烧录和输出画幅", async () => {
+  const media = {...info, audio: [{name:"配乐",id:"music"}, {name:"配音",id:"voice"}]};
+  const {$, drafts, tick, storage, calls} = await edit({}, media);
+  const raw = "1\n00:00:00,000 -->\n  尚未完成  \n";
+  replace($, "srt", raw, "oninput");
+  replace($, "canvas", "landscape_hd");
+  replace($, "fit", "cover");
+  replace($, "music", "music");
+  replace($, "voice", "voice");
+  for (const key of ["burn", "sharpen", "interpolate"]) replace($, key, true);
+  replace($, "music-volume", "21", "oninput");
+  replace($, "voice-volume", "120", "oninput");
+  replace($, "original-volume", "0", "oninput");
+  assert.equal(calls.length, 1);
+  assert.equal(storage.size, 1);
+  await tick();
+  assert.equal(calls.length, 2);
+  assert.equal(storage.size, 0);
+  assert.match($("draft").textContent, /已存到本机/);
+  const next = await edit({drafts}, media);
+  assert.equal(next.$("srt").value, raw);
+  assert.equal(next.$("canvas").value, "landscape_hd");
+  assert.equal(next.$("fit").value, "cover");
+  for (const key of ["burn", "sharpen", "interpolate"]) assert.equal(next.$(key).checked, true);
+  for (const key of ["music", "voice"]) assert.equal(next.$(key).value, key);
+  assert.equal(next.$("music-value").textContent, "21%");
+  assert.equal(next.$("voice-value").textContent, "120%");
+  assert.equal(next.$("original-value").textContent, "0%");
+  assert.equal(next.$("save").disabled, true);
+  next.ctx.confirm = () => false;
+  await next.$("discard").onclick();
+  assert.equal(next.calls.length, 1);
+  next.ctx.confirm = () => true;
+  await next.$("discard").onclick();
+  assert.equal(next.$("srt").value, srt);
+  assert.equal(next.$("canvas").value, "original");
+  assert.equal(next.$("music").value, "");
+  assert.equal(next.$("sharpen").checked, false);
+  assert.deepEqual(drafts.get(source.id), {revision: 2, draft: null});
+});
+
+test("标签页隐藏时立即提交最后的编辑，小草稿启用 keepalive", async () => {
+  const {$, ctx, reply} = await edit();
+  const sent = [];
+  reply.draft = ({draft}, id, keepalive) => {
+    sent.push([id, draft.srt, keepalive]);
+    return {saved: true, revision: 1};
+  };
+  replace($, "srt", "即将离开", "oninput");
+  ctx.document.hidden = true;
+  ctx.document.onvisibilitychange();
+  assert.deepEqual(sent, [[source.id, "即将离开", true]]);
+});
+
+test("刷新发生在自动保存之前时可从本标签页恢复，失败可重试", async () => {
+  const first = await edit();
+  replace(first.$, "srt", "刷新前", "oninput");
+  const {$, storage, reply, tick, drafts} = await edit(first);
+  assert.equal($("srt").value, "刷新前");
+  reply.draft = () => { throw new Error("磁盘写入失败"); };
+  await tick();
+  assert.match($("draft").textContent, /磁盘写入失败/);
+  assert.equal(storage.size, 1);
+  delete reply.draft;
+  await $("save").onclick();
+  assert.equal(storage.size, 0);
+  assert.equal(drafts.get(source.id).draft.srt, "刷新前");
+});
+
+test("两个窗口编辑的草稿不会自动互相覆盖，可以选择读取另一版或明确覆盖", async () => {
+  const first = await edit();
+  const second = await edit({drafts: first.drafts});
+  replace(first.$, "srt", "甲", "oninput");
+  await first.tick();
+  replace(second.$, "srt", "乙", "oninput");
+  await second.tick();
+  assert.match(second.$("draft").textContent, /另一窗口/);
+  assert.equal(second.$("save").textContent, "覆盖保存");
+  assert.equal(second.$("discard").textContent, "读取最新");
+  second.ctx.confirm = () => false;
+  await second.$("save").onclick();
+  assert.equal(first.drafts.get(source.id).draft.srt, "甲");
+  const reload = await edit(second);
+  assert.equal(reload.$("srt").value, "乙");
+  assert.match(reload.$("draft").textContent, /另一窗口/);
+  await reload.tick();
+  assert.equal(first.drafts.get(source.id).draft.srt, "甲");
+  await reload.$("save").onclick();
+  assert.equal(first.drafts.get(source.id).draft.srt, "乙");
+  replace(first.$, "srt", "甲的修改", "oninput");
+  await first.tick();
+  await first.$("discard").onclick();
+  assert.equal(first.$("srt").value, "乙");
+  assert.equal(first.storage.size, 0);
+});
+
+test("保存尚未回执时的编辑依旧按序保存，关闭后不影响其他视频", async () => {
+  const {$, tick, reply, dialog, add, actions, calls, storage, drafts} = await edit();
+  let finish;
+  reply.draft = ({draft}, id) => new Promise(resolve => {
+    finish = () => {
+      drafts.set(id, {revision: 1, draft});
+      resolve({revision: 1, saved: true});
+    };
+  });
+  replace($, "srt", "第一版", "oninput");
+  const pending = tick();
+  replace($, "srt", "最新编辑", "oninput");
+  dialog.close();
+  add({...source, id: "other"});
+  await actions[1].onclick();
+  assert.equal($("srt").value, srt);
+  delete reply.draft;
+  finish();
+  await pending;
+  assert.equal(drafts.get(source.id).draft.srt, "最新编辑");
+  assert.equal(calls.at(-1)[1].revision, 1);
+  assert.equal(calls.at(-1)[0], "/api/jobs/source/post/draft");
+  assert.equal(storage.size, 0);
+  assert.equal($("srt").value, srt);
+  assert.match($("draft").textContent, /自动保存/);
+});
+
+test("草稿选过的音频移除后提示重选，不能静默导出无配乐版本", async () => {
+  const first = await edit({}, {...info, audio:[{id:"track", name:"配乐"}]});
+  replace(first.$, "music", "track");
+  await first.tick();
+  const {$, drafts, tick} = await edit(first);
+  assert.match($("missing").textContent, /配乐素材已移除/);
+  assert.equal($("render").disabled, true);
+  replace($, "srt", "保留文字", "oninput");
+  await tick();
+  assert.equal(drafts.get(source.id).draft.music_id, "track");
+  replace($, "music", "");
+  assert.equal($("render").disabled, false);
+  assert.equal($("missing").textContent, "");
+});
+
+test("导出失败仍可从源任务草稿继续，迟到的本地文件读取不覆盖新输入", async () => {
+  const {$, reply, dialog, drafts} = await edit();
+  let finish;
+  const file = {size: 120, text: () => new Promise(resolve => { finish = resolve; })};
+  const imported = $("file").onchange({target: {files: [file]}});
+  replace($, "srt", "新输入", "oninput");
+  finish("旧文件");
+  await imported;
+  assert.equal($("srt").value, "新输入");
+  reply.export = () => { throw new Error("时间码有误"); };
+  await $("render").onclick();
+  assert.match($("status").textContent, /时间码有误/);
+  assert.equal(dialog.open, true);
+  assert.equal(drafts.get(source.id).draft.srt, "新输入");
+  const restored = await edit({drafts});
+  assert.equal(restored.$("srt").value, "新输入");
 });

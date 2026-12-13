@@ -11,7 +11,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import config, jobs, media
+from . import config, jobs, media, post_drafts
 
 CANVASES = {
     "original": None, "portrait": (720, 1280), "landscape": (1280, 720),
@@ -23,11 +23,16 @@ _TIMING = re.compile(_TIMESTAMP + r"\s*-->\s*" + _TIMESTAMP)
 _CJK = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
 
 
-def _video(job_id: str):
+def _source(job_id: str):
     job = jobs._get_job(job_id)
-    if job.get("status") != "done" or job.get("mode") == "image" or not job.get("local_file"):
+    if job.get("status") != "done" or job.get("mode") in ("image", "training") or not job.get("local_file"):
         raise ValueError("仅已完成且下载到本地的视频可以进行后期处理。")
     path = media.managed_file(config.OUTPUTS_DIR, job["local_file"], config.VIDEO_EXT)
+    return job, path
+
+
+def _video(job_id: str):
+    job, path = _source(job_id)
     try:
         info = media.probe_media(path, "video")
     except subprocess.CalledProcessError as exc:
@@ -59,7 +64,7 @@ def _text(value: Any) -> str:
     return value.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip()
 
 
-def normalize_srt(text: str, duration: float, *, from_whisper: bool = False) -> str:
+def normalize_srt(text: str, duration: float, *, from_whisper: bool = False, tail_ms: int = 0) -> str:
     """Validate edited captions before embedding or returning a UTF-8 SRT download."""
     text = _text(text)
     if not text:
@@ -77,13 +82,18 @@ def normalize_srt(text: str, duration: float, *, from_whisper: bool = False) -> 
         start = _milliseconds(timing.groups()[:4])
         end = _milliseconds(timing.groups()[4:])
         # Whisper timestamps are rounded to centiseconds and may slightly exceed the final frame.
-        if from_whisper:
+        if from_whisper or 0 < end - limit <= tail_ms:
             end = min(end, limit)
         if start < previous or start >= end or end > limit:
             raise ValueError(f"第 {i} 条字幕时码重叠、倒置或超出视频时长（{duration:.3f} 秒）。")
         previous = end
         cues.append(_cue(i, start, end, "\n".join(lines[1:]).strip()))
     return "\n".join(cues)
+
+
+def output_srt(text: str, duration: float) -> str:
+    """Allow one timeline frame of rounding when re-timing captions to a rendered file."""
+    return normalize_srt(text, duration, tail_ms=round(1000 / config.FPS))
 
 
 def _dialogue(prompt: str) -> list[str]:
@@ -175,9 +185,23 @@ def _transcribe(path: Path, info: dict) -> str:
         return normalize_srt(result.read_text(encoding="utf-8-sig"), info["duration"], from_whisper=True)
 
 
+def _audio_assets(selected: set[str] | None = None) -> list[dict]:
+    available = []
+    for item in jobs.list_assets():
+        if item.get("kind") != "audio" or (selected is not None and item.get("id") not in selected):
+            continue
+        try:
+            media.managed_file(config.LIBRARY_DIR, item.get("file"), config.AUDIO_EXT)
+        except ValueError:
+            continue
+        available.append({"id": item["id"], "name": item["name"]})
+    return available
+
+
 def prepare(job_id: str, req: dict) -> dict:
     job, path, info = _video(job_id)
     source = req.get("source", "auto")
+    editing = {}
     duration = info["duration"]
     if source == "whisper":
         srt = _transcribe(path, info)
@@ -191,18 +215,19 @@ def prepare(job_id: str, req: dict) -> dict:
     elif source == "auto":
         srt = job.get("postprocess", {}).get("srt", "")
         source = "saved" if srt else "dialogue"
-        srt = srt or estimate_srt(job, duration)
+        srt = output_srt(srt, duration) if srt else estimate_srt(job, duration)
+        saved = post_drafts.read(job_id)
+        editing = {"draft_revision": saved["revision"], "draft": saved["draft"]}
     else:
         raise ValueError("未知的字幕来源。")
-    audio = [{"id": a["id"], "name": a["name"]} for a in jobs.list_assets() if a["kind"] == "audio"]
-    return {**info, "srt": srt, "source": source, "font_zh": _font_zh(), "audio": audio,
+    return {**info, **editing, "srt": srt, "source": source, "font_zh": _font_zh(), "audio": _audio_assets(),
             "can_transcribe": bool(info["has_audio"] and _whisper())}
 
 
-def _options(req: dict, info: dict) -> dict:
+def _settings(req: dict, *, draft: bool = False) -> dict:
     result = dict(canvas="original", fit="contain", burn=False, sharpen=False, interpolate=False,
                   original_volume=100, music_volume=20, voice_volume=100, music_id="", voice_id="", srt="")
-    if set(req) - set(result):
+    if not isinstance(req, dict) or set(req) - set(result) or (draft and set(req) != set(result)):
         raise ValueError("后期参数无效，请刷新后重试。")
     for key, value in req.items():
         if type(value) is not type(result[key]):
@@ -212,7 +237,42 @@ def _options(req: dict, info: dict) -> dict:
         result[key] = value
     if result["canvas"] not in CANVASES or result["fit"] not in ("cover", "contain"):
         raise ValueError("不支持此画幅或适配方式。")
-    result["srt"] = _text(result["srt"])
+    # Preserve raw text (including unfinished timecodes and trailing blank lines) in a draft.
+    text = _text(result["srt"])
+    if not draft:
+        result["srt"] = text
+    return result
+
+
+def update_draft(job_id: str, req: dict) -> dict:
+    """Save or clear an editor snapshot without decoding the source or starting a render."""
+    if (not isinstance(req, dict) or set(req) != {"revision", "draft"}
+            or type(req["revision"]) is not int or req["revision"] < 0):
+        raise ValueError("请提供后期草稿及其版本。")
+    draft = _settings(req["draft"], draft=True) if req["draft"] is not None else None
+    with config.storage_transaction():
+        _source(job_id)
+        saved = post_drafts.read(job_id)
+        revision = saved["revision"]
+        if saved["draft"] == draft:
+            # A retry after a lost acknowledgement is safe, including a repeated discard.
+            return {"revision": revision, "saved": True}
+        if req["revision"] != revision:
+            return {"revision": revision, "saved": False}
+        if draft and (draft["music_id"] or draft["voice_id"]):
+            audio = {a["id"] for a in _audio_assets({draft["music_id"], draft["voice_id"]})}
+            for key, role in (("music_id", "配乐"), ("voice_id", "配音")):
+                aid = draft[key]
+                # An earlier draft may refer to an audio asset deleted in the meantime.
+                # Retain that ID until the user explicitly replaces or removes it.
+                if aid and aid not in audio and aid != (saved["draft"] or {}).get(key):
+                    raise ValueError(f"{role}素材已移除，请重新选择或取消添加。")
+        post_drafts.save(job_id, revision + 1, draft)
+        return {"revision": revision + 1, "saved": True}
+
+
+def _options(req: dict, info: dict) -> dict:
+    result = _settings(req)
     if result["burn"] or result["srt"]:
         result["srt"] = normalize_srt(result["srt"], info["duration"])
     return result
@@ -293,12 +353,15 @@ def export_video(job_id: str, req: dict) -> dict:
         meta = media.probe_media(result, "video")
         if not meta["width"] or not meta["duration"] or abs(meta["duration"] - info["duration"]) > 0.15:
             raise ValueError("导出的视频画面或时长异常，原片未改动。")
-        inherited = ("project_id", "project_name", "character_id", "character_name", "co_star_ids", "prompt", "final_prompt")
+        if opts["srt"]:
+            opts["srt"] = output_srt(opts["srt"], meta["duration"])
+        inherited = ("project_id", "project_name", "character_id", "character_name", "co_star_ids",
+                     "prompt", "final_prompt", "seed", "restored_title")
         job = {key: source[key] for key in inherited if key in source}
         job.update(id=output_id, source_job_id=job_id, task="本地后期", mode="post", engine="ffmpeg",
                    status="done", created=started, finished=time.time(), local_file=dest.name,
                    width=meta["width"], height=meta["height"], seconds=round(meta["duration"], 3),
-                   seed=source.get("seed", 0), postprocess=opts)
+                   postprocess=opts)
         # Link only a fully verified result. Exclusive creation must never replace an existing file.
         os.link(result, dest)
         try:

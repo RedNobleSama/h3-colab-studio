@@ -4,7 +4,10 @@
   padding: 14px 20px; background: var(--panel);
 }
 .post-dialog header { border-bottom: 1px solid var(--border); }
-.post-dialog footer { border-top: 1px solid var(--border); position: sticky; bottom: 0; z-index: 1; }
+.post-dialog footer { border-top: 1px solid var(--border); position: sticky; bottom: 0; z-index: 1; flex-wrap: wrap; }
+.post-footer-info { flex: 1 1 260px; min-width: 0; line-height: 1.6; overflow-wrap: anywhere; }
+#post-draft.post-error { color: #fca5a5; }
+#post-discard { font-size: 13px; }
 .post-dialog h2 { margin: 0; font-size: 17px; }
 .post-dialog p { margin: 7px 0; line-height: 1.5; overflow-wrap: anywhere; }
 #post-controls {
@@ -41,4 +44,9 @@
   .post-preview { min-height: 0; }
   .post-dialog header, .post-dialog footer { padding: 12px 14px; }
   .post-dialog .post-options { grid-template-columns: 1fr; }
+}
+@media (max-width: 680px) {
+  .post-dialog footer { gap: 8px; }
+  .post-footer-info { flex-basis: 100%; max-height: 23vh; overflow-y: auto; }
+  .post-dialog footer .btn { padding: 8px; font-size: 13px; }
 }

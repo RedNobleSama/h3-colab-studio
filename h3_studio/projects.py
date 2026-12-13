@@ -6,6 +6,7 @@ import math
 import re
 import time
 import uuid
+from contextlib import contextmanager
 from typing import Any
 
 from . import config
@@ -48,7 +49,7 @@ def _validate(data: Any) -> None:
         raise ValueError("项目参数无效。")
 
 
-def save(body: dict) -> dict:
+def validate(body: dict) -> tuple[str, dict]:
     if not isinstance(body, dict):
         raise ValueError("项目请求必须是 JSON 对象。")
     name, draft = body.get("name"), body.get("draft")
@@ -60,15 +61,38 @@ def save(body: dict) -> dict:
     _validate(draft)
     if len(json.dumps(draft, ensure_ascii=False).encode()) > 2_000_000:
         raise ValueError("草稿过大，请精简分镜或提示词。")
+    return name.strip(), draft
+
+
+def save_locked(name: str, draft: dict, previous: dict | None = None) -> dict:
+    """Write validated fields inside an existing storage transaction."""
+    project_id = previous["id"] if previous else uuid.uuid4().hex[:16]
+    if not previous and _path(project_id).exists():
+        raise ValueError("项目编号冲突，请重试。")
+    project = {"id": project_id, "name": name, "updated": time.time(),
+               "revision": previous["revision"] + 1 if previous else 1, "draft": draft}
+    config.save_json(_path(project_id), project)
+    return project
+
+
+@contextmanager
+def create_locked(name: str, draft: dict):
+    """Roll back a new project if committing its prepared assets fails."""
+    project = save_locked(name, draft)
+    try:
+        yield project
+    except BaseException:
+        _path(project["id"]).unlink(missing_ok=True)
+        raise
+
+
+def save(body: dict) -> dict:
+    name, draft = validate(body)
     with config.storage_transaction():
         previous = read(body["id"]) if body.get("id") is not None else None
         if previous and (type(body.get("revision")) is not int or previous["revision"] != body["revision"]):
             raise ValueError("项目已在其他窗口更新。请另存为副本或重新打开。")
-        project_id = previous["id"] if previous else uuid.uuid4().hex[:16]
-        project = {"id": project_id, "name": name.strip(), "updated": time.time(),
-                   "revision": previous["revision"] + 1 if previous else 1, "draft": draft}
-        config.save_json(_path(project_id), project)
-    return project
+        return save_locked(name, draft, previous)
 
 
 def remove(project_id: str, revision: int) -> None:
