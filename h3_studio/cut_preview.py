@@ -38,8 +38,8 @@ def render(job: dict, index: int, filename: str, slot: str) -> bytes:
             or slot not in ("previous", "start", "end", "next")):
         raise ValueError("只能查看当前待审核分段的衔接画面。")
     part = parts[index]
-    if (not isinstance(filename, str) or not filename
-            or not any(take.get("file") == filename for take in [part, *part.get("versions", [])])):
+    take = next((take for take in [part, *part.get("versions", [])] if take.get("file") == filename), None)
+    if not isinstance(filename, str) or not filename or not take:
         raise ValueError("未找到选中的分段版本，请刷新后重试。")
     path = media.managed_file(config.OUTPUTS_DIR, filename, config.VIDEO_EXT)
     if slot == "previous":
@@ -61,6 +61,8 @@ def render(job: dict, index: int, filename: str, slot: str) -> bytes:
         part = parts[index + 1]
         path = media.managed_file(config.OUTPUTS_DIR, part.get("file"), config.VIDEO_EXT)
     count, width, height = part.get("frames"), job.get("width"), job.get("height")
+    if job.get("single_take") and slot in ("start", "end"):
+        count = take.get("output_frames", count)
     if (type(count) is not int or count < 1
             or any(type(n) is not int or n < 2 or n % 2 for n in (width, height))):
         raise ValueError("分段尺寸或帧数无效。")

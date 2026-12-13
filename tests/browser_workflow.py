@@ -341,6 +341,54 @@ class BrowserWorkflow(unittest.TestCase):
         self.assertEqual(len(self.worker.prompts), 2)
         self.assertFalse(self.errors + self.outside)
 
+    def test_auto_action_short_review_limit_old_take_and_batch_without_cross_talk(self):
+        config.save_config({"rewriter":{"gemini":{"api_key":"offline-only"}}})
+        self.clip(4.25)
+        page = self.open(390)
+        get = page.locator
+        get('[data-mode="text"]').click()
+        get("#secondsNumberInput").fill("4")
+        get("#promptInput").fill("双手接球")
+        get("#actionOptions summary").click()
+        get("#autoActionMode").select_option("1")
+        expect(get("#autoActionHint")).to_contain_text("未分段")
+        issue = dict(verdict="mismatch", evidence="球留在地板上。", fix="双手向前托稳来球，顺势收回胸前。", frames=[7,10])
+        with patch.object(rewriter, "_call_gemini", return_value=json.dumps(issue)) as ai:
+            get("#btnGenerate").click()
+            expect(get("#planBudget")).to_contain_text("最多新增 1 次 GPU")
+            get("#planSubmit").click()
+            page.get_by_role("button", name="审核视频").click()
+            expect(get('[data-review="reason"]')).to_contain_text("重拍上限")
+            expect(get('[data-review="observation"]')).to_contain_text(issue["fix"])
+            get('[data-review="version"]').select_option("1")
+            expect(get('[data-review="prompt"]')).to_have_value("双手接球")
+            get('[data-review="approve"]').click()
+            expect(page.get_by_role("button", name="比较版本与重拍")).to_be_visible()
+            self.assertEqual(ai.call_count, 2)
+        self.assertEqual(len(self.worker.prompts), 2)
+        done = jobs.list_jobs()[0]
+        self.assertNotIn(issue["fix"], done["final_prompt"])
+        self.assertEqual((config.OUTPUTS_DIR / done["local_file"]).read_bytes(), self.worker.video)
+        page.get_by_role("button", name="复核动作", exact=True).click()
+        expect(get("#interactionFrames img")).to_have_count(6)
+        get("#interactionClose").click()
+        page.locator('.compact-nav [data-pane="composer"]').click()
+        get("#autoActionMode").select_option("0")
+        get("#videoBatch summary").click()
+        get("#videoTakes").fill("小猫跳起\n小狗叼起球")
+        good = dict(verdict="no_conflict", frames=[3,8], evidence="动作合理。", fix="")
+        with patch.object(rewriter, "_call_gemini", return_value=json.dumps(good)) as ai:
+            with page.expect_request("**/generate/videos") as submitted:
+                get("#queueVideos").click()
+            consent = submitted.value.post_data_json["action_review_consent"]
+            self.assertEqual((consent["limit"],consent["shots"]), (0,2))
+            expect(get("#videoBatchStatus")).to_contain_text("已提交 2 条")
+            page.locator('.compact-nav [data-pane="jobs"]').click()
+            expect(page.get_by_role("button", name="比较版本与重拍")).to_have_count(3)
+            self.assertEqual(ai.call_count, 2)
+        self.assertEqual(len(self.worker.prompts), 4)
+        self.assertFalse(self.errors + self.outside)
+
     def test_review_selected_frames_suggestions_and_old_takes_without_submitting(self):
         config.save_config({"rewriter": {"gemini": {"api_key": "offline-only"}}})
         self.clip(4.25)

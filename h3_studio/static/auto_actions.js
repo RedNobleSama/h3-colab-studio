@@ -2,7 +2,7 @@
 globalThis.studioAutoActions = (() => {
   const mode = () => $("autoActionMode").value;
   function limit(payload) {
-    if (!payload.segmented || payload.mode === "image" || payload.action_logic === false ||
+    if (payload.trial_for || payload.mode === "image" || payload.action_logic === false ||
         !studioActions.enabled() || mode() === "off") return null;
     if (!["0", "1", "2"].includes(mode())) throw new Error("请重新选择自动检查方式。");
     return Number(mode());
@@ -13,19 +13,19 @@ globalThis.studioAutoActions = (() => {
       : "不自动重拍");
   }
   function refresh(seconds) {
-    const select = $("autoActionMode");
-    select.disabled = !state.segmented;
     const retries = limit(state);
     const box = $("autoActionBox");
     box.dataset.active = String(retries !== null);
     const duration = seconds ?? clampSeconds($("secondsNumberInput").value || $("secondsInput").value);
-    $("autoActionHint").textContent = select.disabled ? "开启自动分段后可用，4 秒试拍不会发送画面。" :
-      retries === null ? "可让看图模型逐段核对接触和落点。需要额外授权，可能计费。" :
-      budget(segmentCount(duration), retries) + "。每次发送本段最多 10 帧和拍摄要求，证据不足时暂停。";
+    $("autoActionHint").textContent = retries === null
+      ? "可让看图模型核对接触和落点。提交前会确认用量，可能计费。"
+      : budget(state.segmented ? segmentCount(duration) : 1, retries) +
+        "。每次发送本段最多 10 帧和拍摄要求，证据不足时暂停。" +
+        (!state.segmented && retries ? "未分段时重拍全部新增画面。" : "");
     if (studioActions.enabled()) {
       $("actionSummary").textContent = retries === null
         ? ($("actionNotes").value.trim() ? "自动 · 已填全片要求" : "自动 · 本机处理") +
-          (state.segmented ? " · 可选 AI 重拍" : "")
+          " · 可选 AI 重拍"
         : retries ? "AI 检查 · 每段最多重拍 " + retries + " 次" : "AI 检查 · 有问题暂停";
     }
     return retries;
@@ -33,7 +33,7 @@ globalThis.studioAutoActions = (() => {
   function approve(payload) {
     const retries = limit(payload);
     if (retries === null) return true;
-    const shots = segmentCount(payload.seconds);
+    const shots = payload.segmented ? segmentCount(payload.seconds) : payload.prompts?.length || 1;
     const {title, params} = studioWriter.destination({kind:"director"});
     const {expected_provider: provider, expected_model: model, expected_url: url} = params;
     if (!model?.trim()) throw new Error("请在设置里填写看图模型名。");
@@ -41,9 +41,10 @@ globalThis.studioAutoActions = (() => {
     const explanation = retries
       ? "至少两帧显示明确冲突时，AI 会补充本段画面提示，自动重拍这一段并复查。原版保留。"
       : "发现冲突后暂停，由你选择是否重拍。";
-    const notice = "确认对这 " + shots + " 段自动检查动作？\n\n" +
+    const notice = "确认对这 " + shots + (payload.prompts ? " 条独立视频" : " 段") + "自动检查动作？\n\n" +
       "每次将本段最多 10 帧、采样时间、本段提示词、动作、起止状态和连续性要求发送给\n" + title +
       "\n不发送完整视频、延伸原片或音频。\n\n" + explanation +
+      (!payload.segmented && retries ? "每条视频都按一个镜头重拍全部新增画面。" : "") +
       "证据不足或检查失败也会暂停。抽帧可能漏判或误判。\n\n" +
       budget(shots, retries) + "，可能计费。手动重拍另计。";
     if (!confirm(notice)) return false;

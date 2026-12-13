@@ -65,7 +65,10 @@ def _selection(job_id: str, req: dict) -> _Selection:
         if not take:
             raise ValueError(_STALE)
         count = part["frames"]
-        if type(count) is not int or not 1 <= count <= 15 * config.FPS:
+        if job.get("single_take"):
+            count = take.get("output_frames", count)
+        max_seconds = config.MAX_VIDEO_SECONDS if job.get("single_take") else 15
+        if type(count) is not int or not 1 <= count <= max_seconds * config.FPS:
             raise ValueError("本段时长无效。")
         if job.get("shot_states"):
             context["start_state"], context["end_state"] = job["shot_states"][index:index+2]

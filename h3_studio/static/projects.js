@@ -119,6 +119,7 @@ globalThis.studioProjects = (() => {
       data.reviewOnWarning ? "reviewWarningInput" : "autoReviewInput");
     $("longTakeInput").checked = data.longTake === true;
     $("autoDirectInput").checked = data.autoDirect === true;
+    if (globalThis.studioAutoActions) $("autoActionMode").value = "off";
     $("continuityOptions").open = !!(data.longTake || data.autoDirect || values.continuityNotes);
     const video = media.get("video");
     const enabled = data.mode === "image" ? video?.segmented : data.segmented;
@@ -246,13 +247,12 @@ globalThis.studioProjects = (() => {
     if (prompts.length < 2 || prompts.length > 8) return toast("每行一条，最多 8 条，至少 2 条。", "err");
     if (state.projectId) payload.project_id = state.projectId;
     const request = {...payload, prompt: "", final_prompt: "", colab_url: url, prompts};
-    const body = JSON.stringify(request);
     $("queueVideos").disabled = true;
     const status = msg => { $("videoBatchStatus").textContent = msg; };
     let submitting = false;
     try {
       const stamp = () => JSON.stringify([state.projectId, $("videoTakes").value, collectRequestPayload(),
-        $("colabUrlInput").value.trim(), $("workerToken").value]);
+        $("colabUrlInput").value.trim(), $("workerToken").value, globalThis.studioAutoActions?.mode()]);
       const before = stamp();
       const reports = await globalThis.studioActions?.inspect(request) || [];
       const warnings = reports.flatMap((report, i) => report.warnings.map(w => "第 " + (i + 1) + " 条 · " + w));
@@ -266,9 +266,10 @@ globalThis.studioProjects = (() => {
         if (!await studioReferences.allow(request)) return status("已取消，本次未提交。");
       }
       if (before !== stamp()) return status("内容已变化，本次未提交。");
+      if (globalThis.studioAutoActions && !studioAutoActions.approve(request)) return status("已取消，本次未提交。");
       submitting = true;
       status("正在逐条提交，请勿重复操作…");
-      const result = await api("/api/generate/videos", {method: "POST", body});
+      const result = await api("/api/generate/videos", {method: "POST", body: JSON.stringify(request)});
       globalThis.studioHistory?.latest();
       status(result.batch_error || `已提交 ${result.jobs.length} 条独立视频，请在任务区查看。`);
     } catch (e) {

@@ -49,6 +49,16 @@ test("自动检查按新任务确认服务和上限，关闭、试拍、拒绝�
   assert.deepEqual(JSON.parse(JSON.stringify(payload.action_review_consent)),{
     approved:true, target:{provider:"openai",model:"look",base_url:"https://local.invalid/v1"}, shots:3, limit:0});
   assert.match(notice,/不自动重拍/);
+  const batch = {mode:"text",prompts:["甲","乙","丙","丁"],seconds:4};
+  select.value="2";
+  assert.equal(auto.approve(batch),true);
+  assert.deepEqual([batch.action_review_consent.limit,batch.action_review_consent.shots],[2,4]);
+  assert.match(notice,/4 条独立视频/);
+  assert.match(notice,/最多 12 次.*最多新增 8 次 GPU/);
+  const single = {mode:"frames",seconds:10};
+  assert.equal(auto.approve(single),true);
+  assert.equal(single.action_review_consent.shots,1);
+  assert.match(notice,/全部新增画面/);
 });
 
 test("已有视频延伸、首尾帧和单段视频不提供独立试拍", () => {

@@ -42,11 +42,11 @@ globalThis.studioActionReview = (() => {
       status.scrollIntoView({block:"nearest"});
     }
     const index = () => selected?.index ?? Number(selector.value);
-    selector.hidden = !job.segmented || !!selected;
+    selector.hidden = !job.segmented || !!selected || !!job.single_take;
     selector.replaceChildren(...(job.segments || []).map((_, i) => new Option("第 " + (i + 1) + " 段", String(i))));
     field("Title").textContent = selected ? "复核第 " + (index() + 1) + " 段动作" : "复核动作";
     field("Plan").open = false;
-    apply.textContent = selected ? "填入本段要求" : job.segmented ? "带到分段重拍" : "填入创作台";
+    apply.textContent = selected ? "填入本段要求" : job.single_take ? "带到重拍" : job.segmented ? "带到分段重拍" : "填入创作台";
     const canApply = () => job.segmented ? job.action_logic !== false :
       state.mode === job.mode && !state.segmented && (job.project_id || null) === state.projectId &&
       studioActions.enabled() && !!job.prompt?.trim() && $("promptInput").value === job.prompt;

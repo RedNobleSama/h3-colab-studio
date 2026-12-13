@@ -295,12 +295,14 @@ def _build_request(args: argparse.Namespace) -> dict[str, Any]:
             req["segment_prompts"] = _read_segment_prompts(prompt_path, len(frames))
 
     if getattr(args, "action_retries", None) is not None:
-        if (not req.get("segmented") or not req["action_logic"] or args.check_only or args.check_actions):
-            raise ValueError("自动检查需要启用分段生成和动作逻辑，不能与本机检查同时使用。")
+        if not req["action_logic"] or args.check_only or args.check_actions:
+            raise ValueError("自动检查需要启用动作逻辑，不能与本机检查同时使用。")
         target = direction.director_target(load_config())
-        count = len(frames)
+        count = len(frames) if req.get("segmented") else 1
         limit = args.action_retries
         req["action_review_consent"] = dict(approved=True, target=target, shots=count, limit=limit)
+        if count == 1 and limit:
+            print("本次只拍一个镜头，自动重拍会重新生成全部新增画面。", flush=True)
         print(f"将向 {target.get('base_url', 'Gemini')} 的 {target['model']} 自动发送每段最多 10 帧、"
               f"时间和本段拍摄要求。最多检查 {count*(limit+1)} 次，每段最多自动重拍 {limit} 次，"
               f"共最多新增 {count*limit} 次 GPU 生成，可能计费。", flush=True)
@@ -374,7 +376,8 @@ def _submit(req: dict[str, Any], url: str | None) -> dict[str, Any]:
 
 def _finish(job: dict[str, Any], args: argparse.Namespace) -> int:
     segments = len(job.get("segments") or [])
-    default = {"image": 20, "training": 120}.get(job.get("mode"), 40 * max(1, segments))
+    passes = 1 + (job.get("action_review") or {}).get("limit", 0)
+    default = {"image": 20, "training": 120}.get(job.get("mode"), 40 * max(1, segments) * passes)
     if job.get("status") != "done":
         job = _wait_job(job["id"], timeout_min=args.timeout_min or default)
     src = OUTPUTS_DIR / job["local_file"]
@@ -390,6 +393,8 @@ def _finish(job: dict[str, Any], args: argparse.Namespace) -> int:
         else:
             shutil.copy2(src, dest)
     print(f"[DONE] {dest}")
+    if policy := job.get("action_review"):
+        print(f"AI 动作检查 {sum(policy['checks'])} 次，自动重拍 {sum(policy['retakes'])} 次。")
     if job.get("mode") == "training":
         print(f"SD LoRA 文件 {job['lora_name']}，触发词 {job['trigger']}。")
         if job.get("drive_saved"):
@@ -580,6 +585,10 @@ def _cmd_resume(args: argparse.Namespace) -> int:
     if args.url is not None and not args.url.strip():
         raise ValueError("--url 需要填写有效的 Colab 地址。")
     job = jobs._get_job(args.job_id)
+    if action := job.get("action_review"):
+        if not action.get("disabled") and job["status"] not in ("done", "review"):
+            print(f"原任务已授权向 {action['target']['model']} 发送抽帧和本段要求，"
+                  f"每段最多自动重拍 {action['limit']} 次，可能计费。", flush=True)
     if args.locate:
         if job.get("segments") and not job.get("review") and not job.get("stop_after_segment"):
             print("找到原任务后将按原计划自动生成剩余分段。", flush=True)
@@ -886,7 +895,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_vid.add_argument("--check-actions", action="store_true", help="仅在本机查看动作提示和待核对的落点，不导入文件、不生成视频")
     automatic = s_vid.add_mutually_exclusive_group()
     automatic.add_argument("--auto-check-actions", dest="action_retries", action="store_const", const=0,
-                           help="同意分段后自动发送抽帧和本段要求给看图服务，遇到问题暂停，可能计费")
+                           help="同意生成后自动发送抽帧和本段要求给看图服务，遇到问题暂停，可能计费")
     automatic.add_argument("--auto-repair-actions", dest="action_retries", type=int, choices=(1, 2),
                            help="同意自动看图检查、修正提示并按此上限重拍每段，会额外消耗 AI 和 GPU 额度")
     s_vid.add_argument("--prompt", default="")

@@ -24,7 +24,7 @@ class ReviewChanged(ValueError):
     """Stop before another external request when a film, service or file has changed."""
 
 
-def plan(cfg: dict, approval: object, shots: int) -> dict:
+def plan(cfg: dict, approval: object, shots: int, *, independent: bool = False) -> dict:
     """Bind the displayed budget and public service identity to this submission only."""
     if (not isinstance(approval, dict) or set(approval) != {"approved", "target", "shots", "limit"}
             or approval["approved"] is not True
@@ -34,7 +34,8 @@ def plan(cfg: dict, approval: object, shots: int) -> dict:
     target = direction.director_target(cfg)
     if approval["target"] != target:
         raise ValueError("自动检查使用的看图服务、接口或模型已变化，请重新确认。")
-    return {"target": target, "limit": approval["limit"], "checks": [0] * shots, "retakes": [0] * shots}
+    length = 1 if independent else shots
+    return {"target": target, "limit": approval["limit"], "checks": [0] * length, "retakes": [0] * length}
 
 
 def enabled(job: dict) -> bool:
@@ -80,7 +81,8 @@ def inspect(job: dict, rw: dict, verify: Callable[[], None]) -> dict:
     part = job["segments"][index]
     path = media.managed_file(config.OUTPUTS_DIR, part["file"], config.VIDEO_EXT)
     count = part["frames"]
-    if type(count) is not int or not 1 <= count <= 15 * config.FPS:
+    max_seconds = config.MAX_VIDEO_SECONDS if job.get("single_take") else 15
+    if type(count) is not int or not 1 <= count <= max_seconds * config.FPS:
         raise ValueError("分段帧数无效。")
 
     def identity():

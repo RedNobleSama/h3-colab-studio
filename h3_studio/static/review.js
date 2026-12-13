@@ -27,7 +27,7 @@
             <button class="btn-link" data-review="inspect">复核本段动作</button>
             <a data-review="download">下载原段</a>
           </div>
-          <p class="review-raw-note">这里预览完整原段。拼接时会按计划时长裁切或补帧。</p>
+          <p class="review-raw-note" data-review="rawNote"></p>
         </div>
         <div class="review-fields">
           <fieldset class="review-policy" data-review="scope" aria-describedby="reviewPlan" hidden>
@@ -215,7 +215,10 @@
     const edits = new Map();
     let takes, take, beforeAI = null, beforeRetake = null;
     field("title").textContent = fromEditor ? `只重拍原片第 ${fixedIndex + 1} 段`
+      : job.single_take ? (restore ? "找回旧版" : fork ? "比较版本与重拍" : "审核视频")
       : fork ? "分段重拍" : restore ? "找回旧版" : singleReview ? "审核单段重拍" : "审核分段";
+    field("rawNote").textContent = job.single_take ? (job.extend ? "这里仅预览新增画面，保留原片。" : "这里预览当前所选版本。")
+      : "这里预览完整原段。拼接时会按计划时长裁切或补帧。";
     const reason = field("reason");
     reason.textContent = job.status === "review" ? job.review_message || ({
       warning: "画面检查发现异常，已暂停。请核对衔接画面，选择通过或重拍。",
@@ -227,9 +230,9 @@
     reason.hidden = !reason.textContent;
     choices(segment, job.segments.map((s, i) => `第 ${i + 1} / ${job.segments.length} 段`));
     segment.value = String(fork ? fixedIndex ?? 0 : job.segment_index);
-    const lockScope = !fork || fromEditor;
+    const lockScope = !fork || fromEditor || !!job.single_take;
     segment.disabled = field("scope").hidden = lockScope;
-    only.checked = fixedIndex !== undefined;
+    only.checked = fixedIndex !== undefined || !!job.single_take;
     onward.checked = !only.checked;
     match.checked = false;
     const single = () => fork ? fromEditor || only.checked : singleReview;
@@ -242,7 +245,8 @@
     url.value = job.colab_url;
     const joins = singleReview || job.segment_index === job.segments.length - 1;
     const autoContinue = job.review === false;
-    approve.textContent = restore ? "恢复此版到待审核" : singleReview ? "通过并本地拼接" : joins ? "通过并拼接成片"
+    approve.textContent = restore ? "恢复此版到待审核" : job.single_take ? "通过并保存此版"
+      : singleReview ? "通过并本地拼接" : joins ? "通过并拼接成片"
       : autoContinue ? "通过并恢复自动生成" : "通过并生成下一段";
 
     const canEditNext = !restore && !fork && !joins;
@@ -381,7 +385,8 @@
       showCuts(job, take.file);
       field("download").href = source;
       field("download").download = take.file;
-      field("duration").textContent = `成片取 ${part.seconds.toFixed(2)} 秒 · 种子 ${take.seed}`;
+      const duration = take.output_frames ? take.output_frames / 24 : part.seconds;
+      field("duration").textContent = `成片取 ${duration.toFixed(2)} 秒 · 种子 ${take.seed}`;
       const warning = field("warning");
       const index = Number(segment.value);
       const edges = job.shot_states?.slice(index, index + 2);
@@ -405,6 +410,7 @@
     }
 
     function retakePlan() {
+      if (job.single_take) return job.extend ? "GPU 仅重拍新增画面，原片保留。" : "GPU 将重新生成整个镜头。";
       const index = Number(segment.value);
       const shots = job.segments.slice(index, single() ? index + 1 : undefined);
       const seconds = Number(shots.reduce((sum, shot) => sum + shot.seconds, 0).toFixed(2));
@@ -419,11 +425,14 @@
       const note = field("note");
       retake.textContent = "重拍本段";
       if (fork) {
-        retake.textContent = single() ? `仅重拍第 ${Number(segment.value) + 1} 段` : "重拍并创建新版";
+        retake.textContent = job.single_take ? "重拍并创建新版" :
+          single() ? `仅重拍第 ${Number(segment.value) + 1} 段` : "重拍并创建新版";
         note.textContent = retakePlan() + (fromEditor
           ? "原片和剪辑草稿保留。审核完成后重新打开本地剪辑，选中该段点「换用新版」。" : "原成片保留。");
       } else if (restore) {
         note.textContent = "恢复后仍需审核，不会自动提交生成任务。";
+      } else if (job.single_take) {
+        note.textContent = "通过会保留当前预览版本。手动重拍后会再次暂停，等你选择。";
       } else if (singleReview) {
         note.textContent = "切换版本核对衔接。通过会采用当前预览版本，其余分镜保留，无需连接 Colab。" +
           (matchNext() ? "再次重拍仍会上传下一段首帧。" : "");
@@ -639,9 +648,9 @@
     button.className = "btn btn-sm " + (job.status === "review" ? "btn-primary" : "btn-secondary");
     button.onclick = () => job.summary ? studioHistory.open(job, button, open) : open(job);
     if (job.status === "review") {
-      button.textContent = `审核第 ${job.segment_index + 1} 段`;
+      button.textContent = job.single_take ? "审核视频" : `审核第 ${job.segment_index + 1} 段`;
     } else if (job.status === "done") {
-      button.textContent = "分段重拍";
+      button.textContent = job.single_take ? "比较版本与重拍" : "分段重拍";
     } else if (job.retry_stage === "review") {
       button.textContent = "恢复审核";
       button.onclick = () => changeJob(job, button, "retry");

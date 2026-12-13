@@ -85,6 +85,13 @@ class TestSegmentCLI(StudioTestCase):
                                        shots=3, limit=limit))
             self.assertIn(f"最多检查 {3*(limit+1)} 次", text)
             self.assertNotIn("sensitive", text + str(msg))
+        text = self.invoke("video", "--mode", "text", "--lite", "--seconds", "6",
+                           "--prompt", "open the box", "--auto-repair-actions", "1")
+        req = self.submit_video_job.call_args.args[0]
+        self.assertNotIn("segmented", req)
+        self.assertEqual(req["action_review_consent"]["shots"], 1)
+        self.assertIn("全部新增画面", text)
+        self.assertIn("最多检查 2 次", text)
 
     def test_video_rewrites_once_and_honors_explicit_timeout(self):
         self.invoke("video", "--seconds", "30", "--segmented", "--rewrite", "--prompt", "daybreak",

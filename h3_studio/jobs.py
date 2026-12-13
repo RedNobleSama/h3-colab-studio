@@ -477,8 +477,9 @@ def _segmented(req: dict[str, Any]) -> bool:
         raise ValueError("连续镜头与连续性要求仅支持分段生成。")
     if "director_consent" in req and not req.get("auto_direct"):
         raise ValueError("请在启用 AI 导演时确认使用的服务。")
-    if "action_review_consent" in req and (not value or req.get("action_logic", True) is not True):
-        raise ValueError("自动检查动作需要启用分段生成和动作逻辑。")
+    if ("action_review_consent" in req and (req.get("action_logic", True) is not True
+            or req.get("mode", "ref") not in ("text", "ref", "frames") or req.get("trial_for") is not None)):
+        raise ValueError("自动检查仅支持开启动作逻辑的正式视频拍摄。")
     return value
 
 
@@ -646,8 +647,12 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
     if not segmented and "segment_prompts" in req:
         raise ValueError("提供分镜时请启用分段生成。")
     seconds = sequence.duration(req) if segmented else clamp_video_seconds(req.get("seconds", 10))
-    policy = (action_repair.plan(cfg, req["action_review_consent"], len(storyboard.plan_frames(seconds)))
-              if "action_review_consent" in req else None)
+    policy = None
+    if "action_review_consent" in req:
+        if req.get("engine", "enhanced") not in ("enhanced", "lite"):
+            raise ValueError("自动检查动作需要选择 Enhanced 或 Lite 视频引擎。")
+        count = len(storyboard.plan_frames(seconds)) if segmented else batch[2] if batch else 1
+        policy = action_repair.plan(cfg, req["action_review_consent"], count, independent=bool(batch))
     trial_for = req.get("trial_for")
     if trial_for is not None and (type(trial_for) not in (int, float) or not 15 < trial_for <= 150
                                   or seconds != 4 or segmented or batch or mode not in {"text", "ref"}):
@@ -655,7 +660,7 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
     engine = req.get("engine", "enhanced")  # "enhanced" | "lite"
     if mode == "ref" and "segment_prompts" not in req and MENTION_RE.search(str(req.get("final_prompt") or "")):
         raise ValueError("请在主描述中用 @ 选择素材，最终提示词请使用 <Picture 1>、<Video 1>、<Audio 1> 等模型编号。")
-    tagged, chosen, task, extend_src = resolve_video_inputs(req, include_tail=not segmented)
+    tagged, chosen, task, extend_src = resolve_video_inputs(req, include_tail=not segmented and not policy)
 
     if extend_src and engine == "lite":
         raise ValueError("视频延伸需要 Enhanced 引擎（Motion Context 节点），请切换为 SelfLift 增强引擎。")
@@ -664,9 +669,12 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
     if not segmented and not final_prompt:
         if not tagged.strip():
             raise ValueError("请输入提示词。")
-        final_prompt = raw_video_prompt(tagged, task, seconds, chosen, extend_src)
+        # A journalled single extension extracts the source frame only at submission.
+        numbered = dict(chosen, image=[*chosen["image"], {}]) if policy and extend_src else chosen
+        final_prompt = raw_video_prompt(tagged, task, seconds, numbered, extend_src)
     if not segmented:
         final_prompt = with_character_reference(final_prompt, chosen)
+    if not segmented and not policy:
         if trial_for is not None and "shot_actions" in req:
             logic["action_note"] = action_logic.shot_actions(req, 1)[0]
         cue = action_logic.analyze(final_prompt, logic, logic.get("action_note", ""))["cue"]
@@ -679,8 +687,11 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
             break
     size = video_dims(str(req.get("aspect", "16:9")), str(req.get("resolution", "540p")), auto_size)
 
-    if segmented:
-        job = sequence.create_job(req, cfg, colab_url, tagged, chosen, task, extend_src, seconds, size)
+    if segmented or policy:
+        job = sequence.create_job(req, cfg, colab_url, tagged, chosen, task, extend_src, seconds, size,
+                                  single_prompt=None if segmented else final_prompt)
+        if batch:
+            job["video_batch_id"], job["video_index"], job["video_count"] = batch
         if req.get("review_on_warning") or req.get("review_on_unchecked"):
             job["review_on_warning"] = True
         if req.get("review_on_unchecked"):
@@ -794,7 +805,7 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
 
 def prepare_image_job(req: dict[str, Any]) -> tuple[dict, dict]:
     """Check the entire stack and upload the optional source once before any image submission."""
-    if _segmented(req) or "segment_prompts" in req:
+    if _segmented(req) or "segment_prompts" in req or "action_review_consent" in req:
         raise ValueError("图片任务不支持分段生成。")
     cfg = load_config()
     colab_url = _target_url(req, cfg)
@@ -1128,7 +1139,10 @@ def _download_file(job: dict[str, Any], dest: Path) -> int | None:
             _validate_image_output(path)
             return None
         target = None
-        if job.get("segmented"):
+        if job.get("single_take"):
+            context = (job["settings"]["extend"]["context_length"] if job.get("extend") else 0)
+            target = min(MAX_VIDEO_FRAMES, round(float(job["seconds"]) * FPS)) - int(context)
+        elif job.get("segmented"):
             target = job["segments"][job["segment_index"]]["frames"]
         elif job.get("seconds"):
             # A single H3 render rounds up to its grid, caps the timeline,
@@ -1217,6 +1231,10 @@ def _finish_transfer(job: dict[str, Any]) -> None:
 
 
 def _check_series_worker(job: dict, audio: bool) -> None:
+    if job.get("single_take"):
+        if job.get("extend"):
+            COMFY.ensure_video_support(job["colab_url"], job["settings"], audio=audio, intensity=job["intensity"])
+        return
     first_task = storyboard.clip_task(job["task"], job["segment_index"])
     reaches_end = not job.get("retake_only") or job["segment_index"] + 1 == len(job["segments"])
     COMFY.ensure_video_support(job["colab_url"], job["settings"], initial_task=first_task,
@@ -1426,7 +1444,9 @@ def _run_sequence(job: dict[str, Any], *, checked: bool = False) -> None:
             checked = not job.get("force_reupload")
             suffix = f"_{parts[idx]['take_id']}" if parts[idx].get("take_id") else ""
             output = OUTPUTS_DIR / f"{job['id']}_{idx + 1:02d}{suffix}.mp4"
-            _download_file(job, output)
+            actual = _download_file(job, output)
+            if job.get("single_take"):
+                parts[idx].update(frames=actual, seconds=actual / FPS, output_frames=actual)
             parts[idx]["file"] = output.name
             # A diagnostic must never interrupt a paid render, replay the job,
             # or make an otherwise valid clip unavailable to the user.
@@ -1468,14 +1488,20 @@ def _run_sequence(job: dict[str, Any], *, checked: bool = False) -> None:
             checked = True
         if job["status"] == "joining":
             full = sequence.assemble(job, assets)
-            _transition(job, status="done", local_file=full.name, finished=time.time())
+            fields = {}
+            if job.get("single_take"):
+                part = job["segments"][0]
+                fields["final_prompt"] = action_logic.add_visual_cues(part["prompt"], [part.get("action_cue", "")])
+                if job.get("extend"):
+                    fields["clip_file"] = part["file"]
+            _transition(job, status="done", local_file=full.name, finished=time.time(), **fields)
             return
 
         if not checked:
             _check_series_worker(job, any(assets.get(r["id"], {}).get("kind") == "audio" for r in job["references"]))
         workflow, _, steps, low = sequence.build_workflow(job, assets, COMFY)
         if idx == 0:
-            _prepare_gpu(load_config(), job["colab_url"], "enhanced")
+            _prepare_gpu(load_config(), job["colab_url"], job.get("engine", "enhanced"))
         request_id = str(uuid.uuid4())
         parts = [dict(part) for part in job["segments"]]
         if job.get("action_logic"):
@@ -2012,6 +2038,7 @@ def delete_job(job_id: str, *, forget: bool = False) -> None:
         remaining = [j for j in jobs if j["id"] != job_id]
         # Another cut may still use any of these segments or alternate takes.
         files = sequence.segment_files(target)
+        shared_files = {name for name in (target.get("local_file"), target.get("clip_file")) if name in files}
         for other in remaining:
             files.difference_update(sequence.segment_files(other))
         save_json(JOBS_PATH, remaining)
@@ -2021,7 +2048,7 @@ def delete_job(job_id: str, *, forget: bool = False) -> None:
         for filename in files:
             (OUTPUTS_DIR / filename).unlink(missing_ok=True)
         for key in ("local_file", "clip_file"):
-            if target.get(key):
+            if target.get(key) and target[key] not in shared_files:
                 (OUTPUTS_DIR / target[key]).unlink(missing_ok=True)
 
 

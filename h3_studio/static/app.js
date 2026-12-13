@@ -1724,7 +1724,7 @@ function renderJobs() {
       isTraining ? `<span class="badge">${escapeHtml(IMAGE_ENGINES[job.engine]?.label)}</span>` : `<span class="badge">${job.width}×${job.height}</span>`,
       !isImg && job.seconds ? `<span class="badge">${job.seconds}s</span>` : "",
       job.edit_count || job.edit_recipe?.clips?.length ? `<span class="badge">${job.edit_count || job.edit_recipe.clips.length} 段</span>` : "",
-      segments.length ? `<span class="badge">已保存 ${segments.filter((s) => s.file).length}/${segments.length} 段</span>` : "",
+      segments.length && !job.single_take ? `<span class="badge">已保存 ${segments.filter((s) => s.file).length}/${segments.length} 段</span>` : "",
       job.long_take ? '<span class="badge">连续长镜头</span>' : "",
       job.review_on_unchecked ? '<span class="badge">异常或检测未完成时暂停</span>' : job.review_on_warning ? '<span class="badge">异常时暂停</span>' : "",
       job.auto_direct && job.status !== "directing" && job.review_reason !== "director_error" ? '<span class="badge">AI 导演</span>' : "",
@@ -1772,7 +1772,7 @@ function renderJobs() {
       ${bodyHtml}
       ${job.status === "review" && job.review_message ? `<div class="param-warn">${escapeHtml(job.review_message)}</div>` : ""}
       ${warnings}
-      ${segmentDownloads(segments)}
+      ${job.single_take && job.status === "done" ? "" : segmentDownloads(segments)}
       <div class="job-actions"></div>
     `;
 
