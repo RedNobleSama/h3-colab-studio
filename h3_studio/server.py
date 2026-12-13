@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import clips, cut_preview, drafts, enhance, lora_jobs, package_transfers, postprocess, project_package, projects, reference_check
+from . import clips, cut_preview, drafts, editing, enhance, lora_jobs, package_transfers, postprocess, project_package, projects, reference_check
 from .batch import submit_images, submit_videos, submit_views
 from .comfy_client import COMFY, MONITOR, ComfyError
 from .config import (
@@ -296,6 +296,9 @@ class StudioHandler(BaseHTTPRequestHandler):
                     return
                 self._send_json({"ok": True, "project": project})
                 return
+            if path == "/api/editing/sources":
+                self._send_json({"ok": True, "sources": editing.sources()})
+                return
             if path == "/api/assets":
                 self._send_json({"ok": True, "assets": list_assets()})
                 return
@@ -369,6 +372,12 @@ class StudioHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/project-packages/import":
                 self._send_json({"ok": True, "project": package_transfers.restore(body)})
+                return
+            if path == "/api/editing/prepare":
+                self._send_json({"ok": True, "clip": editing.prepare(body)})
+                return
+            if path == "/api/editing/export":
+                self._send_json({"ok": True, "job": editing.export_video(body)})
                 return
             if path == "/api/references/check":
                 self._send_json({"ok": True, **reference_check.inspect(body)})

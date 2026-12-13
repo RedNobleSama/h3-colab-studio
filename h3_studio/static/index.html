@@ -12,6 +12,7 @@
   <link rel="stylesheet" href="/static/enhance.css" />
   <link rel="stylesheet" href="/static/studio.css" />
   <link rel="stylesheet" href="/static/references.css" />
+  <link rel="stylesheet" href="/static/editing.css" />
 </head>
 <body>
   <header class="topbar">
@@ -118,6 +119,7 @@
       <button data-route="frames"><strong>指定开头或结尾的画面</strong><span>点击首帧或尾帧位置，再去素材库选图。只选一张也可以生成。</span></button>
       <button data-route="image"><strong>先用 SD 画人物</strong><span>描述人物长相和服装，提交生图。在满意的成品上点「用作人物参考」，再写动作。</span></button>
       <button data-route="long"><strong>试试 30 秒连续故事</strong><span>加载一份可编辑的三段示例。先写开头，再推进动作，最后收尾。无需调用外部 AI。</span></button>
+      <button id="guideEdit"><strong>把几个视频剪成一条</strong><span>打开「任务与成品」里的本地剪辑，导入视频或选择已有成片。选段、排序后导出，再用「后期成片」加字幕和音乐。</span></button>
       <p>换电脑时，到「我的项目」导出包含原文件的项目包。勾选要带走的成片和后期草稿，导入后在「任务与成品」中点「后期成片」继续编辑字幕和混音。</p>
       <p>不知怎么写？在设置里选好 AI 服务，点「AI 写描述」或「AI 写故事」。可留空让 AI 构思，也能输入关键词或选素材。确认发送后会得到可编辑的草稿，点生成才用 Colab。</p>
     </div>
@@ -505,6 +507,7 @@
       <div class="panel-header">
         <h2><svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 6v6l4 2"/><circle cx="12" cy="12" r="9"/></svg>任务与成品</h2>
         <span class="muted" id="jobsCount">0 条记录</span>
+        <button class="btn btn-sm btn-secondary" id="editOpen"><svg class="ui-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="m8 8 12 12M8 16 20 4"/></svg>本地剪辑</button>
       </div>
       <details id="runSummary"><summary id="usageLabel">运行用时</summary>
         <label class="param">每小时参考单价（元，选填）<input id="hourRate" type="number" min="0" step="0.01" placeholder="按自己的算力单价填写" /></label>
@@ -513,6 +516,79 @@
       <div class="job-list" id="jobList"></div>
     </section>
   </main>
+
+  <dialog id="editDialog" class="studio-dialog" aria-labelledby="editHeading">
+    <div class="modal-header">
+      <h3 id="editHeading">本地剪辑</h3>
+      <span id="editProject" class="muted"></span>
+      <button class="btn-icon" data-dismiss aria-label="关闭本地剪辑">×</button>
+    </div>
+    <fieldset id="editControls">
+      <div class="edit-picker">
+        <select id="editSource" aria-label="视频来源"></select>
+        <button class="btn btn-secondary" id="editAdd">＋ 添加片段</button>
+        <button class="btn btn-ghost" id="editImport" title="导入本机视频到素材库，并追加到本次剪辑">导入视频</button>
+        <input type="file" id="editFile" accept=".mp4,.mov,.webm,.mkv,.avi" hidden />
+      </div>
+      <div class="edit-work">
+        <div>
+          <div class="edit-stage">
+            <div id="editPlaceholder">选择已有视频或导入本机视频</div>
+            <div id="editFrame" hidden><video id="editVideo" playsinline preload="metadata"></video></div>
+          </div>
+          <fieldset id="editTrim">
+            <div class="edit-line edit-scrub">
+              <button class="btn btn-sm btn-ghost" id="editPlay">播放选段</button>
+              <input type="range" min="0" step="1" value="0" id="editSeek" aria-label="定位原片画面" />
+              <output id="editTime" for="editSeek">0 / 0 秒</output>
+            </div>
+            <div class="edit-bounds">
+              <label>起点（秒）<input type="number" id="editStart" min="0" step="any" /></label>
+              <label>终点（秒）<input type="number" id="editEnd" min="0" step="any" /></label>
+              <label id="editSound"><input type="checkbox" id="editMute" />此段静音</label>
+              <button class="btn btn-sm btn-secondary" id="editIn">设为起点</button>
+              <button class="btn btn-sm btn-secondary" id="editOut">设为终点</button>
+              <button class="btn btn-sm btn-secondary" id="editSplit">在此分割</button>
+            </div>
+            <div class="edit-line edit-tips"><span class="muted">拖动进度条定位，或直接输入秒数。</span>
+              <button class="btn-link" id="editReset">恢复整段</button>
+            </div>
+          </fieldset>
+        </div>
+        <div class="edit-sequence">
+          <div class="edit-line">
+            <strong id="editCount">片段顺序</strong>
+            <button class="btn-link" id="editSequence">从头连播</button>
+            <button class="btn-link" id="editClear">清空</button>
+          </div>
+          <div id="editList" aria-label="剪辑片段"></div>
+          <div id="editTrack" aria-label="片段时长分布"></div>
+          <div class="edit-output">
+            <label>成片名称<input type="text" id="editTitle" maxlength="80" placeholder="本地剪辑" /></label>
+            <label>输出画幅<select id="editCanvas">
+              <option value="original">跟随第一段</option>
+              <option value="portrait">竖屏 · 720 × 1280</option>
+              <option value="landscape">横屏 · 1280 × 720</option>
+              <option value="portrait_hd">竖屏 · 1080 × 1920</option>
+              <option value="landscape_hd">横屏 · 1920 × 1080</option>
+              <option value="square">方形 · 1080 × 1080</option>
+            </select></label>
+            <label>画面适配<select id="editFit">
+              <option value="contain">完整显示 · 留黑边</option>
+              <option value="cover">居中裁满</option>
+            </select></label>
+            <label><input type="checkbox" id="editSubs" checked />保留已导出的字幕（SRT）</label>
+          </div>
+          <p class="muted" id="editHelp"></p>
+        </div>
+      </div>
+    </fieldset>
+    <div class="modal-footer">
+      <div><strong id="editTotal"></strong><div id="editStatus" role="status" aria-live="polite"></div></div>
+      <button class="btn btn-primary" id="editExport">导出新视频</button>
+    </div>
+    <div class="dialog-toasts" role="status"></div>
+  </dialog>
 
   <dialog id="refsDialog" class="studio-dialog media-dialog" aria-labelledby="refsTitle">
     <div class="modal-header">
@@ -884,6 +960,7 @@
   <script src="/static/portraits.js"></script>
   <script src="/static/review.js"></script>
   <script src="/static/post.js"></script>
+  <script src="/static/editing.js"></script>
   <script src="/static/enhance.js"></script>
   <script src="/static/studio.js"></script>
   <script src="/static/writer.js"></script>

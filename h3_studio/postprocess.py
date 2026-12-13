@@ -356,7 +356,9 @@ def export_video(job_id: str, req: dict) -> dict:
         if opts["srt"]:
             opts["srt"] = output_srt(opts["srt"], meta["duration"])
         inherited = ("project_id", "project_name", "character_id", "character_name", "co_star_ids",
-                     "prompt", "final_prompt", "seed", "restored_title")
+                     "prompt", "final_prompt", "seed", "restored_title", "edit_title")
+        if (source.get("postprocess") or {}).get("burn"):
+            opts["burn"] = True
         job = {key: source[key] for key in inherited if key in source}
         job.update(id=output_id, source_job_id=job_id, task="本地后期", mode="post", engine="ffmpeg",
                    status="done", created=started, finished=time.time(), local_file=dest.name,

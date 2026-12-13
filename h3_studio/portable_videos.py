@@ -10,7 +10,7 @@ from pathlib import Path
 from . import config, jobs, media, portable_assets, post_drafts, postprocess
 
 _LABELS = {"ref": "参考视频", "text": "文字视频", "frames": "首尾帧", "enhance": "视频增强",
-           "post": "本地后期", "restored": "导入视频"}
+           "post": "本地后期", "edit": "本地剪辑", "restored": "导入视频"}
 _JOB_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _AUDIO_KEYS = ("music_id", "voice_id")
 _FIELDS = {"title", "ext", "srt", "burn", "draft"}

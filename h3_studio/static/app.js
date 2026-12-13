@@ -1559,10 +1559,10 @@ function renderJobs() {
     const isImg = job.mode === "image";
     const isTraining = job.mode === "training";
     const isEnhance = job.mode === "enhance";
-    const isRestored = job.mode === "restored" || !!job.restored_title;
+    const isRestored = job.mode === "restored" || !!job.restored_title || !!job.edit_title;
     const description = isEnhance && job.enhancement
       ? [job.enhancement.source_name, job.enhancement.audio_name].filter(Boolean).join(" · ")
-      : job.restored_title || job.prompt || job.final_prompt || segments[0]?.prompt;
+      : job.edit_title || job.restored_title || job.prompt || job.final_prompt || segments[0]?.prompt;
     const imageModel = isImg ? IMAGE_ENGINES[job.engine || "ph3"] : null;
     const sd = !!imageModel?.checkpoint;
     const statusMap = {
@@ -1594,6 +1594,7 @@ function renderJobs() {
       imageModel ? `<span class="badge">${imageModel.label}</span>` : "",
       isTraining ? `<span class="badge">${escapeHtml(IMAGE_ENGINES[job.engine]?.label)}</span>` : `<span class="badge">${job.width}×${job.height}</span>`,
       !isImg && job.seconds ? `<span class="badge">${job.seconds}s</span>` : "",
+      job.edit_recipe?.clips?.length ? `<span class="badge">${job.edit_recipe.clips.length} 段</span>` : "",
       segments.length ? `<span class="badge">已保存 ${segments.filter((s) => s.file).length}/${segments.length} 段</span>` : "",
       job.long_take ? '<span class="badge">连续长镜头</span>' : "",
       job.review_on_warning ? '<span class="badge">异常时暂停</span>' : "",
@@ -1663,6 +1664,7 @@ function renderJobs() {
     globalThis.studioEnhance?.addActions(job, actions);
     if (isTraining) globalThis.studioTraining?.addActions(job, actions);
     else globalThis.studioPost?.addActions(job, actions);
+    globalThis.studioEditing?.addActions(job, actions);
     appendLocate(actions, job, disconnected);
     appendRetry(actions, job, disconnected);
 
@@ -1889,6 +1891,7 @@ function init() {
   globalThis.studioWriter?.init();
   globalThis.studioReview?.init();
   globalThis.studioPost?.init();
+  globalThis.studioEditing?.init();
   globalThis.studioEnhance?.init();
   globalThis.studioReferences?.init();
   globalThis.studioCast?.init();

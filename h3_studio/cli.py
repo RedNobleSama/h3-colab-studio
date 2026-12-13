@@ -13,10 +13,10 @@ from typing import Any
 
 from PIL import Image
 
-from . import (direction, drafts, enhance, jobs, lora_jobs, portable_videos, project_package, projects,
+from . import (direction, drafts, enhance, jobs, lora_jobs, portable_videos, postprocess, project_package, projects,
                reference_check, rewriter, sd, storyboard)
 from .comfy_client import COMFY, MONITOR
-from .config import OUTPUTS_DIR, PROJECT_ROOT, load_config, save_config
+from .config import FPS, OUTPUTS_DIR, PROJECT_ROOT, load_config, save_config
 from .jobs import add_asset_file, refresh_jobs, run_rewrite, submit_image_job, submit_video_job
 from .media import detect_kind
 from .server import run_server
@@ -545,6 +545,58 @@ def _timeout_minutes(value: str) -> int:
     return minutes
 
 
+def _edit_clip(value: str) -> tuple[str, str, int, int | None]:
+    parts = value.split(":")
+    if (len(parts) not in (2, 4) or parts[0] not in ("asset", "job")
+            or not re.fullmatch(r"[A-Za-z0-9_-]+", parts[1])):
+        raise argparse.ArgumentTypeError("请使用 asset:ID 或 job:ID，可在末尾加 :起始秒:结束秒。")
+    if len(parts) == 2:
+        return parts[0], parts[1], 0, None
+    try:
+        first, last = map(float, parts[2:])
+        start, end = round(first * FPS), round(last * FPS)
+    except (ValueError, OverflowError):
+        raise argparse.ArgumentTypeError("起始秒和结束秒必须是有限数字。") from None
+    if first < 0 or end <= start:
+        raise argparse.ArgumentTypeError("起始秒不能为负，取整后须保留至少一帧。")
+    return parts[0], parts[1], start, end
+
+
+def _cmd_edit(args: argparse.Namespace) -> int:
+    from . import editing
+
+    if args.action == "list":
+        result = [dict(item, ref=f"{item['source']}:{item['id']}") for item in editing.sources()]
+    else:
+        if args.project_id is not None and not args.project_id.strip():
+            raise ValueError("--project-id 不能为空。")
+        try:
+            muted = {int(index) for index in args.mute}
+        except ValueError:
+            raise ValueError("--mute 请填写片段序号，从 1 开始。") from None
+        if any(index < 1 or index > len(args.clip) for index in muted):
+            raise ValueError(f"--mute 片段序号须在 1 到 {len(args.clip)} 之间。")
+        prepared = {}
+        clips = []
+        for index, (source, item_id, start, end) in enumerate(args.clip, 1):
+            key = (source, item_id)
+            if key not in prepared:
+                prepared[key] = editing.prepare({"source": source, "id": item_id})
+            info = prepared[key]
+            if end is None:
+                end = info["frames"]
+            elif end > info["frames"]:
+                raise ValueError(f"第 {index} 段的结束时间超出原视频时长。")
+            clips.append(dict(source=source, id=item_id, start=start, end=end,
+                              muted=index in muted, stamp=info["stamp"]))
+        request = dict(clips=clips, canvas=args.canvas, fit=args.fit, subtitles=args.subtitles, title=args.title)
+        if args.project_id is not None:
+            request["project_id"] = args.project_id
+        result = editing.export_video(request)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0
+
+
 def _cmd_projects(args: argparse.Namespace) -> int:
     if args.action == "list":
         result = projects.summaries()
@@ -596,6 +648,23 @@ def _cmd_build_notebook(_args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="h3-studio", description="H3 Colab Studio — 本地控制台与 CLI（Colab GPU 算力）")
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    edit = sub.add_parser("edit", help="在本地裁剪、拼接素材视频和已完成的成片")
+    edit.set_defaults(func=_cmd_edit)
+    edits = edit.add_subparsers(dest="action", required=True)
+    edits.add_parser("list", help="列出可剪辑的视频，ref 可直接传给 --clip")
+    export = edits.add_parser("export", allow_abbrev=False, help="按 --clip 顺序导出新成片",
+                              description="用 edit list 查看来源。最多 16 段，总时长不超过 10 分钟。"
+                                          f"截取范围按 {FPS} 帧/秒取整，包含起始帧，排除结束帧。",
+                              epilog="./h3 edit export --clip asset:abc --clip job:xyz:1.5:5 --mute 2")
+    export.add_argument("--clip", action="append", type=_edit_clip, required=True, metavar="REF",
+                        help="asset:ID 或 job:ID，默认使用全片。可加 :起始秒:结束秒，可重复指定")
+    export.add_argument("--mute", action="append", default=[], metavar="N", help="将第 N 段静音，从 1 开始，可重复指定")
+    export.add_argument("--canvas", choices=postprocess.CANVASES, default="original", help="画布尺寸，默认沿用首段")
+    export.add_argument("--fit", choices=("contain", "cover"), default="contain", help="保留完整画面（默认）或裁切铺满")
+    export.add_argument("--no-subtitles", dest="subtitles", action="store_false", help="跳过合并外挂字幕")
+    export.add_argument("--title", default="", help="成片标题")
+    export.add_argument("--project-id", help="将成片归入指定项目，默认不关联项目")
 
     portable = sub.add_parser("projects", help="列出本地项目，备份或还原项目包")
     portable.set_defaults(func=_cmd_projects)
