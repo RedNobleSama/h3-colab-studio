@@ -86,9 +86,17 @@ globalThis.studioCast = (() => {
       field.append(select);
       grid.append(field);
     }
-    const job = asset.sd_recipe || state.jobs.find(j => j.id === asset.source_job_id);
-    $("reuseRecipe").classList.toggle("hidden", !IMAGE_ENGINES[job?.engine]?.checkpoint);
-    $("reuseRecipe").onclick = () => recipe(job);
+    const reuse = $("reuseRecipe");
+    function bindRecipe(job) {
+      reuse.classList.toggle("hidden", !IMAGE_ENGINES[job?.engine]?.checkpoint);
+      reuse.onclick = () => recipe(job);
+    }
+    if (!asset.sd_recipe && asset.source_job_id && globalThis.studioHistory) {
+      bindRecipe(null);
+      studioHistory.details({ids:[asset.source_job_id]}).then(([job]) => {
+        if (active()) bindRecipe(job);
+      }).catch(() => { if (active()) toast("暂时无法读取原生图参数。", "err"); });
+    } else bindRecipe(asset.sd_recipe || state.jobs.find(j => j.id === asset.source_job_id));
   }
   function links() {
     const views = {};

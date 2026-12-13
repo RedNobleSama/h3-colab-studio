@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import (clips, cut_preview, drafts, edit_drafts, edit_queue, edit_timeline, edit_usage, editing, enhance,
+from . import (clips, cut_preview, drafts, edit_drafts, edit_queue, edit_timeline, edit_usage, editing, enhance, history,
                lora_jobs, package_transfers, postprocess, project_package, projects, recovery, reference_check)
 from .batch import submit_images, submit_videos, submit_views
 from .comfy_client import COMFY, MONITOR, ComfyError
@@ -88,6 +88,9 @@ def _request_url(body: dict[str, Any]) -> str:
 
 class StudioHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # Headers and short JSON payloads are separate writes on a persistent
+    # loopback connection. Do not wait for a delayed ACK between the two.
+    disable_nagle_algorithm = True
 
     def handle_one_request(self) -> None:
         # One handler may serve several requests on a keep-alive connection.
@@ -118,12 +121,14 @@ class StudioHandler(BaseHTTPRequestHandler):
         # Keep terminal clean unless debugging
         pass
 
-    def _send_json(self, data: Any, status: int = 200) -> None:
+    def _send_json(self, data: Any, status: int = 200, *, tag: str | None = None) -> None:
         raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
+        if tag:
+            self.send_header("ETag", tag)
         self.end_headers()
         self.wfile.write(raw)
 
@@ -320,6 +325,20 @@ class StudioHandler(BaseHTTPRequestHandler):
             if path == "/api/jobs":
                 self._send_jobs()
                 return
+            if path == "/api/jobs/page":
+                try:
+                    tag, page = history.page(parsed.query, self.headers.get("If-None-Match"), MONITOR.connected)
+                except ValueError as exc:
+                    self._request_failed(exc, status=400)
+                    return
+                if page is None:
+                    self.send_response(HTTPStatus.NOT_MODIFIED)
+                    self.send_header("ETag", tag)
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                else:
+                    self._send_json(page, tag=tag)
+                return
 
             match = re.fullmatch(r"/api/jobs/([^/]+)/(cut-preview|seams\.jpg)", path)
             if match:
@@ -419,6 +438,9 @@ class StudioHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/editing/draft/save":
                 self._send_json({"ok": True, **edit_drafts.save(body)})
+                return
+            if path == "/api/jobs/details":
+                self._send_json(history.details(body))
                 return
             if path == "/api/editing/tasks":
                 self._send_json({"ok": True, "task": edit_queue.submit(body)})
@@ -552,13 +574,24 @@ class StudioHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "job": job})
                 return
 
-            m = re.fullmatch(r"/api/jobs/([^/]+)/post/(prepare|draft|export)", path)
+            m = re.fullmatch(r"/api/jobs/([^/]+)/post/(prepare|draft|preview|queue|export)", path)
             if m:
                 job_id = urllib.parse.unquote(m.group(1))
                 if m.group(2) == "prepare":
                     self._send_json({"ok": True, **postprocess.prepare(job_id, body)})
                 elif m.group(2) == "draft":
                     self._send_json({"ok": True, **postprocess.update_draft(job_id, body)})
+                elif m.group(2) == "preview":
+                    wav, stamp = postprocess.preview_mix(job_id, body)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "audio/wav")
+                    self.send_header("Content-Length", str(len(wav)))
+                    self.send_header("X-H3-Mix-Stamp", stamp)
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(wav)
+                elif m.group(2) == "queue":
+                    self._send_json({"ok": True, "task": edit_queue.submit_post(job_id, body)})
                 else:
                     self._send_json({"ok": True, "job": postprocess.export_video(job_id, body)})
                 return

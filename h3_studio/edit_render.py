@@ -35,15 +35,18 @@ def _fit(width: int, height: int, fit: str) -> str:
     raise ValueError("请选择完整显示或居中裁满。")
 
 
-def _run(cmd: list[str], timeout: int, progress: Progress | None, frames: int = 0) -> subprocess.CompletedProcess:
+def run_command(cmd: list[str], timeout: int, progress: Progress | None, frames: int = 0,
+                *, cwd: Path | None = None) -> subprocess.CompletedProcess:
     """Poll even when decoding is stalled. A cancellation must reap the child before cleanup."""
     if progress is None:
-        return subprocess.run(cmd, check=True, capture_output=True, timeout=timeout)
+        return subprocess.run(cmd, check=True, capture_output=True, timeout=timeout, cwd=cwd, stdin=subprocess.DEVNULL)
     progress(1 if frames else 96)
     if frames:
         stats = Path(cmd[-1]).with_name("progress.txt")
+        if cwd is not None and not stats.is_absolute():
+            stats = cwd.resolve() / stats
         cmd = [cmd[0], "-progress", str(stats), *cmd[1:]]
-    with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+    with subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         deadline = time.monotonic() + timeout
         percent = 1 if frames else 96
         try:
@@ -74,7 +77,7 @@ def _run(cmd: list[str], timeout: int, progress: Progress | None, frames: int = 
 
 def _verify(path: Path, frames: int, audio: bool, progress: Progress | None = None) -> None:
     # Count decoded frames. A container's duration can include an audio tail.
-    result = _run([
+    result = run_command([
         ffprobe_exe(), "-v", "error", *LOCAL_MEDIA_OPTIONS, "-threads", "2", "-count_frames",
         "-show_entries", "stream=codec_type,nb_read_frames,time_base,duration_ts,sample_rate",
         "-of", "json", str(path),
@@ -152,7 +155,7 @@ def render(clips: list[dict], dest: Path, width: int, height: int, fit: str, *, 
     with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".h3-edit-") as td:
         output = Path(td) / "edit.mp4"
         try:
-            _run([*cmd, str(output)], 1800, progress, frames)
+            run_command([*cmd, str(output)], 1800, progress, frames)
             _verify(output, frames, audio, progress)
         except subprocess.CalledProcessError as exc:
             # The server returns the exception text to the client. Keep local

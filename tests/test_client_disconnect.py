@@ -1,5 +1,6 @@
 """Exercise HTTP/1.1 client disconnects deterministically, including keep-alive reuse."""
 import io
+import socket
 from unittest.mock import patch
 
 from h3_studio import config, server
@@ -30,6 +31,10 @@ class ClientSocket:
         self.error = error
         self.attempts = 0
         self.response = bytearray()
+        self.options = {}
+
+    def setsockopt(self, level, name, value):
+        self.options[level, name] = value
 
     def makefile(self, *args):
         return self.reader
@@ -69,8 +74,20 @@ class ClientDisconnectTests(StudioTestCase):
         client = ClientSocket(GET_FILE + b"Range: bytes=12-15\r\n\r\n")
         client.reader.reset_at_eof = True
         self.assertTrue(client.serve().close_connection)
+        self.assertEqual(client.options[socket.IPPROTO_TCP, socket.TCP_NODELAY], 1)
         self.assertIn(b"Content-Range: bytes 12-15/180000", client.response)
         self.assertTrue(client.response.endswith(b"\r\n\r\nvvvv"))
+
+    def test_aborted_mix_preview_never_appends_json(self):
+        client = ClientSocket(b"POST /api/jobs/source/post/preview HTTP/1.1\r\nHost: localhost\r\n"
+                              b"Content-Length: 2\r\nContent-Type: application/json\r\n\r\n{}",
+                              fail_at=2, error=ConnectionResetError)
+        with patch.object(server.postprocess, "preview_mix", return_value=(b"RIFF", "test")) as mix:
+            self.assertTrue(client.serve().close_connection)
+        mix.assert_called_once_with("source", {})
+        self.assertEqual(client.attempts, 2)
+        self.assertIn(b"Content-Type: audio/wav", client.response)
+        self.assertEqual(client.response.count(b"HTTP/1.1 "), 1)
 
     def test_disconnect_sending_headers_json_and_error_reply(self):
         for request, attempt in ((GET_ASSETS, 1), (GET_ASSETS, 2),

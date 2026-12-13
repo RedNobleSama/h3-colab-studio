@@ -1,6 +1,8 @@
 """Local post-production. All inputs are managed asset/job IDs, never client paths."""
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -11,7 +13,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import config, jobs, media, post_drafts
+from . import config, edit_render, jobs, media, post_drafts
 
 CANVASES = {
     "original": None, "portrait": (720, 1280), "landscape": (1280, 720),
@@ -34,7 +36,7 @@ def _source(job_id: str):
 def _video(job_id: str):
     job, path = _source(job_id)
     try:
-        info = media.probe_media(path, "video")
+        info = media.probe_media(path, "video", timing=True, local_only=True)
     except subprocess.CalledProcessError as exc:
         raise ValueError("无法读取视频，请检查本地成品。") from exc
     if not info.get("width") or not info.get("duration"):
@@ -155,16 +157,17 @@ def _whisper():
     return (executable, model.resolve()) if executable and model.is_file() else None
 
 
-def _run(cmd: list[str], folder: Path, label: str) -> None:
+def _run(cmd: list[str], folder: Path, label: str, *, progress: edit_render.Progress | None = None,
+         frames: int = 0, timeout: int = 3600) -> None:
     try:
-        process = subprocess.run(cmd, cwd=folder, capture_output=True, timeout=3600,
-                                 stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace")
+        edit_render.run_command(cmd, timeout, progress, frames, cwd=folder)
     except subprocess.TimeoutExpired as exc:
         raise ValueError(f"{label}耗时过长，已停止。") from exc
-    if process.returncode:
-        if "No such filter" in process.stderr and "subtitles" in process.stderr:
-            raise ValueError("此 FFmpeg 缺少字幕滤镜，请安装带 libass 的版本或单独导出 SRT。")
-        raise ValueError(f"{label}失败。{process.stderr.strip()[-400:]}")
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or b"").decode("utf-8", errors="replace").strip()
+        if "No such filter" in detail and "subtitles" in detail:
+            raise ValueError("此 FFmpeg 缺少字幕滤镜，请安装带 libass 的版本或单独导出 SRT。") from exc
+        raise ValueError(f"{label}失败。{detail[-400:]}") from exc
 
 
 def _transcribe(path: Path, info: dict) -> str:
@@ -302,11 +305,14 @@ def _video_filter(opts: dict, w: int, h: int, directory: Path) -> str:
     return ",".join(filters)
 
 
-def _mix(opts: dict, info: dict) -> tuple[list[str], list[str]]:
-    inputs, tracks = [], []
-    if info["has_audio"] and opts["original_volume"]:
-        tracks.append((0, opts["original_volume"]))
-    idx = 0
+def _mix_sources(source: dict, video: Path, opts: dict) -> tuple[dict[str, Path], str]:
+    """Bind a preview and a queued render to the same local media and mix levels."""
+    def identity(path: Path) -> tuple:
+        stat = path.stat()
+        return path.name, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    paths = {}
+    signature = [source["id"], source.get("project_id"), identity(video), opts["original_volume"]]
     for key in ("music", "voice"):
         asset_id = opts[f"{key}_id"]
         if not asset_id:
@@ -314,7 +320,23 @@ def _mix(opts: dict, info: dict) -> tuple[list[str], list[str]]:
         asset = jobs.get_asset(asset_id)
         if asset["kind"] != "audio":
             raise ValueError("配乐和配音只能选择音频素材。")
-        path = media.managed_file(config.LIBRARY_DIR, asset["file"], config.AUDIO_EXT)
+        paths[key] = media.managed_file(config.LIBRARY_DIR, asset["file"], config.AUDIO_EXT)
+        signature.append((key, asset_id, identity(paths[key]), opts[f"{key}_volume"]))
+    return paths, hashlib.sha256(json.dumps(signature).encode()).hexdigest()
+
+
+def _check_sources(job_id: str, opts: dict, stamp: str) -> None:
+    if _mix_sources(*_source(job_id), opts)[1] != stamp:
+        raise ValueError("原片或音频已变化，请重新打开后期，核对素材再导出。")
+
+
+def _mix(opts: dict, info: dict, paths: dict[str, Path], *,
+         preview: tuple[int, int] | None = None) -> tuple[list[str], list[str]]:
+    inputs, tracks = [], []
+    if info["has_audio"] and opts["original_volume"]:
+        tracks.append((0, opts["original_volume"]))
+    idx = 0
+    for key, path in paths.items():
         if not opts[f"{key}_volume"]:
             continue
         idx += 1
@@ -329,16 +351,72 @@ def _mix(opts: dict, info: dict) -> tuple[list[str], list[str]]:
         f"volume={volume / 100},apad,atrim=duration={info['duration']:.6f}[a{i}]" for i, volume in tracks
     ]
     labels = "".join(f"[a{i}]" for i, _ in tracks)
-    filters.append(f"{labels}amix=inputs={len(tracks)}:normalize=0,alimiter=limit=0.96:level=0:latency=1[mix]")
-    return inputs, ["-filter_complex", ";".join(filters), "-map", "[mix]", "-c:a", "aac", "-b:a", "192k"]
+    mix = f"{labels}amix=inputs={len(tracks)}:normalize=0,alimiter=limit=0.96:level=0:latency=1"
+    if preview:
+        # Cut after the limiter. Seeking the inputs would replay the voice or restart a music loop.
+        start, end = preview
+        mix += f",atrim=start_sample={start}:end_sample={end},asetpts=PTS-STARTPTS"
+    filters.append(mix + "[mix]")
+    codec = ["-c:a", "pcm_s16le"] if preview else ["-c:a", "aac", "-b:a", "192k"]
+    return inputs, ["-filter_complex", ";".join(filters), "-map", "[mix]", *codec]
 
 
-def export_video(job_id: str, req: dict) -> dict:
+def preview_mix(job_id: str, req: dict) -> tuple[bytes, str]:
+    if not isinstance(req, dict) or set(req) != {"settings", "start", "duration"}:
+        raise ValueError("请指定试听起点、时长和混音参数。")
+    start, span = req["start"], req["duration"]
+    if type(span) is not int or span not in (5, 10) or type(start) not in (int, float):
+        raise ValueError("请设置有效的起点，试听长度可选 5 或 10 秒。")
+    opts = _settings(req["settings"])
+    source, path, info = _video(job_id)
+    if not 0 <= start < info["duration"]:
+        raise ValueError("请从 0 秒到视频结束前选择试听起点。")
+    first = round(start * 48000)
+    stop = min(first + span * 48000, round(info["duration"] * 48000))
+    if first >= stop:
+        raise ValueError("试听起点必须早于视频结尾。")
+    paths, stamp = _mix_sources(source, path, opts)
+    inputs, audio = _mix(opts, info, paths, preview=(first, stop))
+    if audio == ["-an"]:
+        raise ValueError("当前没有可试听的声音，请调高音量或选择配乐、配音。")
+    with tempfile.TemporaryDirectory(dir=config.TMP_DIR) as directory:
+        folder = Path(directory)
+        _run([media.ffmpeg_exe(), "-v", "error", "-nostdin", "-n", "-protocol_whitelist", "file",
+              "-i", str(path), *inputs, "-vn", *audio, "mix.wav"], folder, "混音试听", timeout=60)
+        _check_sources(job_id, opts, stamp)
+        out = folder / "mix.wav"
+        # 16-bit stereo PCM plus the WAV header. Allow one sample of rounding at the end.
+        expected_bytes = (stop - first) * 4
+        if not expected_bytes <= out.stat().st_size <= expected_bytes + 4096:
+            raise ValueError("试听音频长度异常，请检查音频素材。")
+        return out.read_bytes(), stamp
+
+
+def queued_recipe(job_id: str, req: dict) -> dict:
+    if not isinstance(req, dict) or set(req) - {"settings", "preview_stamp"} or "settings" not in req:
+        raise ValueError("请提供后期导出参数。")
+    source, path, info = _video(job_id)
+    opts = _options(req["settings"], info)
+    _, stamp = _mix_sources(source, path, opts)
+    if "preview_stamp" in req and req["preview_stamp"] != stamp:
+        raise ValueError("原片、音频或音量已变化，请重新试听后再导出。")
+    title = source.get("edit_title") or source.get("restored_title") or source.get("project_name") or job_id[:8]
+    return dict(title="后期 · " + title[:80], source_id=job_id, project_id=source.get("project_id"),
+                stamp=stamp, settings=opts)
+
+
+def export_video(job_id: str, req: dict, *, output_id: str | None = None,
+                 progress: edit_render.Progress | None = None, expected_stamp: str | None = None) -> dict:
+    output_id = output_id or f"post_{uuid.uuid4().hex}"
+    if not re.fullmatch(r"post_[0-9a-f]{32}", output_id):
+        raise ValueError("后期任务编号无效。")
     source, path, info = _video(job_id)
     opts = _options(req, info)
     width, height = CANVASES[opts["canvas"]] or tuple(info[k] + info[k] % 2 for k in ("width", "height"))
-    inputs, audio = _mix(opts, info)
-    output_id = f"post_{uuid.uuid4().hex}"
+    paths, stamp = _mix_sources(source, path, opts)
+    if expected_stamp is not None and stamp != expected_stamp:
+        raise ValueError("排队后原片或音频已变化，请重新打开后期，核对素材再导出。")
+    inputs, audio = _mix(opts, info, paths)
     dest = config.OUTPUTS_DIR / f"{output_id}.mp4"
     started = time.time()
     with tempfile.TemporaryDirectory(dir=config.OUTPUTS_DIR) as directory:
@@ -348,11 +426,13 @@ def export_video(job_id: str, req: dict) -> dict:
                    "-i", str(path), *inputs, "-map", "0:v:0", *audio, "-vf", filters,
                    "-t", f"{info['duration']:.6f}", "-c:v", "libx264", "-crf", "18", "-preset", "veryfast",
                    "-pix_fmt", "yuv420p", "-movflags", "+faststart", "result.mp4"]
-        _run(command, folder, "本地视频导出")
+        fps = 48 if opts["interpolate"] else info.get("fps") or config.FPS
+        _run(command, folder, "本地视频导出", progress=progress, frames=max(1, round(fps * info["duration"])))
         result = folder / "result.mp4"
-        meta = media.probe_media(result, "video")
-        if not meta["width"] or not meta["duration"] or abs(meta["duration"] - info["duration"]) > 0.15:
-            raise ValueError("导出的视频画面或时长异常，原片未改动。")
+        meta = media.probe_media(result, "video", local_only=True)
+        if ((meta["width"], meta["height"]) != (width, height) or meta["has_audio"] != (audio != ["-an"])
+                or not meta["duration"] or abs(meta["duration"] - info["duration"]) > 0.15):
+            raise ValueError("导出的视频画面、声音或时长异常，原片未改动。")
         if opts["srt"]:
             opts["srt"] = output_srt(opts["srt"], meta["duration"])
         inherited = ("project_id", "project_name", "character_id", "character_name", "co_star_ids",
@@ -365,6 +445,9 @@ def export_video(job_id: str, req: dict) -> dict:
                    width=meta["width"], height=meta["height"], seconds=round(meta["duration"], 3),
                    postprocess=opts)
         # Link only a fully verified result. Exclusive creation must never replace an existing file.
+        _check_sources(job_id, opts, stamp)
+        if progress:
+            progress(99)
         os.link(result, dest)
         try:
             jobs._record_job(job)

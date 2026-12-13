@@ -31,7 +31,8 @@
       const srt = document.createElement("button");
       srt.className = "btn btn-sm btn-ghost";
       srt.textContent = "下载字幕";
-      srt.onclick = () => saveSrt(job.postprocess.srt);
+      srt.onclick = () => job.summary ? studioHistory.open(job, srt, full => saveSrt(full.postprocess.srt))
+        : saveSrt(job.postprocess.srt);
       actions.appendChild(srt);
     }
   }
@@ -90,7 +91,7 @@
       return id && !c.tracks.has(id);
     }).map(key => key === "music" ? "配乐" : "配音");
     field("missing").textContent = missing?.length ? missing.join("、") + "素材已移除，请重新选择或取消添加。" : "";
-    field("render").disabled = c.busy || !!missing?.length;
+    field("render").disabled = field("listen").disabled = c.busy || !!missing?.length || !!c.listening;
     field("save").textContent = conflict ? "覆盖保存" : "保存草稿";
     field("save").disabled = blocked || (!dirty(c) && !conflict);
     field("discard").textContent = conflict ? "读取最新" : "丢弃草稿";
@@ -233,6 +234,7 @@
   }
 
   function restore(c, info, recover = true) {
+    resetMix(c);
     c.info = info;
     c.revision = info.draft_revision;
     c.saved = !!info.draft;
@@ -258,6 +260,7 @@
     field("meta").textContent = info.width + " × " + info.height + " · " + info.duration.toFixed(2) +
       " 秒 · " + (info.has_audio ? "有原声" : "无原声");
     field("original-volume").disabled = !info.has_audio;
+    field("start").max = Math.max(0, (Math.ceil(info.duration * 1000) - 1) / 1000);
     field("whisper").disabled = !info.can_transcribe;
     field("setup").hidden = info.can_transcribe || !info.has_audio;
     field("whisper").title = info.has_audio ? "用本机 whisper.cpp 转写原声" : "原片没有音轨";
@@ -275,6 +278,7 @@
 
   async function openEditor(job) {
     if (rendering.has(job.id)) return toast("这个视频正在本机导出，请稍候。");
+    for (const video of document.querySelectorAll?.("video.job-media") || []) video.pause();
     const current = editor = { job };
     field("form").reset();
     field("video").src = "/media/outputs/" + encodeURIComponent(job.local_file);
@@ -329,6 +333,75 @@
     }
   }
 
+  function resetMix(c = editor) {
+    if (!c) return;
+    c.listening?.abort();
+    c.listening = null;
+    c.mixStamp = null;
+    if (c.mixUrl) {
+      const audio = field("mix");
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.load();
+      URL.revokeObjectURL(c.mixUrl);
+      c.mixUrl = null;
+    }
+    field("mix").hidden = true;
+    field("mix-result").textContent = "";
+    field("listen").textContent = "试听混音";
+    updateDraftState(c);
+  }
+
+  async function listen() {
+    const c = editor;
+    if (!c || field("listen").disabled) return;
+    resetMix(c);
+    const start = field("start").valueAsNumber, duration = Number(field("span").value);
+    const result = field("mix-result");
+    if (!(start >= 0 && start < c.info.duration)) {
+      result.textContent = "请填写从 0 秒到视频结束前的试听起点。";
+      field("start").focus();
+      return;
+    }
+    field("video").pause();
+    const controller = c.listening = new AbortController();
+    const valid = () => c === editor && c.listening === controller;
+    const settings = Object.fromEntries(Object.entries(values()).filter(([key]) =>
+      key.endsWith("_volume") || key.endsWith("_id")));
+    field("listen").textContent = "正在混音…";
+    updateDraftState(c);
+    try {
+      const response = await fetch(url(c.job, "preview"), {
+        method:"POST", signal:controller.signal, headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({start, duration, settings}),
+      });
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.error || "未能生成试听，请稍后再试。");
+      }
+      const stamp = response.headers.get("X-H3-Mix-Stamp");
+      const blob = await response.blob();
+      if (!valid()) return;
+      if (!stamp || blob.type !== "audio/wav" || !blob.size) throw new Error("试听内容无效，请重试。");
+      const audio = field("mix");
+      c.mixStamp = stamp;
+      audio.src = c.mixUrl = URL.createObjectURL(blob);
+      audio.hidden = false;
+      const end = Number(Math.min(c.info.duration, start + duration).toFixed(3));
+      result.textContent = "试听 " + start + " 至 " + end +
+        " 秒。导出会使用相同混音处理整片。";
+      audio.play().catch(() => {}); // Some mobile browsers require tapping the player directly.
+    } catch (e) {
+      if (valid()) result.textContent = e.message;
+    } finally {
+      if (valid()) {
+        c.listening = null;
+        field("listen").textContent = "试听混音";
+        updateDraftState(c);
+      }
+    }
+  }
+
   async function render() {
     const current = editor;
     const { job } = current;
@@ -340,14 +413,21 @@
     if (body.burn && job.postprocess?.burn && !confirm("原视频已烧录字幕，继续可能叠字。仍要烧录吗？")) return;
     rendering.add(job.id);
     field("video").pause();
+    field("mix").pause();
     setBusy(true);
-    status("正在本机导出，可关闭窗口。完成后将新增一条成片任务。");
+    const queue = globalThis.studioEditQueue;
+    status(queue?.submitPost ? "正在加入本地导出队列…" : "正在本机导出，可关闭窗口。完成后将新增一条成片任务。");
     try {
       const saving = flush(current);
-      await request(job, "export", body);
+      if (queue?.submitPost) {
+        const data = {settings:body};
+        if (current.mixStamp) data.preview_stamp = current.mixStamp;
+        await queue.submitPost(job.id, data);
+        globalThis.studioHistory?.latest();
+      } else await request(job, "export", body);
       await saving;
       if (editor === current) dialog.close();
-      toast("后期成片已保存，原视频已保留。", "ok");
+      toast(queue?.submitPost ? "已加入本地导出，可在任务区查看进度或取消。" : "后期成片已保存，原视频已保留。", "ok");
       if (current.error || current.conflict != null) toast("后期草稿未能同步，请在原视频打开后期检查。", "err");
       await loadJobs();
     } catch (e) {
@@ -378,7 +458,7 @@
       <form id="post-form"><fieldset id="post-controls">
         <section>
           <div class="post-preview"><div id="post-frame"><video id="post-video" playsinline controls></video><div id="post-caption"></div></div></div>
-          <p class="muted">预览画幅和字幕，播放原声。混音和画质调整在成片中生效。</p>
+          <p class="muted">视频播放原声，可预览画幅和字幕。到「混音」试听配乐和配音。</p>
           <div class="post-options">
             <label>导出画幅<select id="post-canvas">
               <option value="original">保持原画幅</option>
@@ -407,6 +487,14 @@
           <div class="post-audio"><strong>混音</strong><span class="muted">从素材库选择音频</span></div>
           ${track("original", "原声", 100)}${track("music", "配乐", 20)}${track("voice", "配音", 100)}
           <p class="muted">原声包含片中人声与音乐。新配乐自动循环，配音从开头播放一次。</p>
+          <div class="post-row post-listen">
+            <label>从 <input id="post-start" type="number" min="0" step="any" value="0" inputmode="decimal"> 秒</label>
+            <button id="post-position" type="button" class="btn-link">用视频位置</button>
+            <select id="post-span" aria-label="试听时长"><option value="5">5 秒</option><option value="10">10 秒</option></select>
+            <button id="post-listen" type="button" class="btn btn-sm btn-secondary">试听混音</button>
+          </div>
+          <p id="post-mix-result" class="muted" role="status"></p>
+          <audio id="post-mix" controls hidden aria-label="混音试听"></audio>
         </section>
       </fieldset></form>
       <footer><div class="post-footer-info"><div id="post-status" role="status"></div>
@@ -427,6 +515,7 @@
     dialog.oncancel = e => { if (editor?.discarding) e.preventDefault(); };
     dialog.onclose = () => {
       const current = editor;
+      resetMix(current);
       editor = null;
       if (current && !current.discarding && !current.error) flush(current);
       field("video").pause();
@@ -440,6 +529,14 @@
       updateCues();
     };
     field("video").ontimeupdate = showCaption;
+    field("video").onplay = () => field("mix").pause();
+    field("mix").onplay = () => field("video").pause();
+    field("listen").onclick = listen;
+    field("position").onclick = () => {
+      resetMix();
+      field("start").value = Math.min(Number(field("start").max), Math.floor(field("video").currentTime * 1000) / 1000);
+    };
+    field("start").oninput = field("span").onchange = () => resetMix();
     field("whisper").onclick = () => captions("whisper");
     field("lines").onclick = () => captions("lines");
     field("download").onclick = () => captions("srt");
@@ -462,8 +559,9 @@
       }
     };
     for (const key of ["canvas", "fit"]) field(key).onchange = () => { preview(); changed(); };
-    for (const key of ["music", "voice"]) field(key).onchange = () => { updateVolumes(); changed(); };
-    for (const key of ["original", "music", "voice"]) field(key + "-volume").oninput = () => { updateVolumes(); changed(); };
+    const mixChanged = () => { resetMix(); updateVolumes(); changed(); };
+    for (const key of ["music", "voice"]) field(key).onchange = mixChanged;
+    for (const key of ["original", "music", "voice"]) field(key + "-volume").oninput = mixChanged;
     for (const key of ["burn", "sharpen", "interpolate"]) field(key).onchange = changed;
     field("render").onclick = render;
   }

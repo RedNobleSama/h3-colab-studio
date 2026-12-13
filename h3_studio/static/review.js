@@ -515,6 +515,7 @@
       try {
         await api("/api/jobs/" + encodeURIComponent(job.id) + "/review",
           { method: "POST", body: JSON.stringify(payload) });
+        if (fork) globalThis.studioHistory?.latest();
         dialog.close();
         toast(restore ? "已恢复，请重新审核。" : fork ? "已创建新版，原成片已保留。" : "已确认，请查看任务进度。", "ok");
       } catch (e) {
@@ -581,7 +582,7 @@
     const part = job.segments[job.segment_index];
     const button = document.createElement("button");
     button.className = "btn btn-sm " + (job.status === "review" ? "btn-primary" : "btn-secondary");
-    button.onclick = () => open(job);
+    button.onclick = () => job.summary ? studioHistory.open(job, button, open) : open(job);
     if (job.status === "review") {
       button.textContent = `审核第 ${job.segment_index + 1} 段`;
     } else if (job.status === "done") {
@@ -589,7 +590,7 @@
     } else if (job.retry_stage === "review") {
       button.textContent = "恢复审核";
       button.onclick = () => changeJob(job, button, "retry");
-    } else if (["error", "cancelled"].includes(job.status) && !part.file && part.versions?.length) {
+    } else if (["error", "cancelled"].includes(job.status) && part && !part.file && (part.has_versions || part.versions?.length)) {
       button.textContent = "找回旧版";
     } else {
       return;
@@ -599,7 +600,7 @@
       const sheet = document.createElement("button");
       sheet.className = "btn btn-sm btn-secondary";
       sheet.textContent = "衔接总览";
-      sheet.onclick = () => showSheet(job);
+      sheet.onclick = () => job.summary ? studioHistory.open(job, sheet, showSheet) : showSheet(job);
       actions.appendChild(sheet);
     }
   }

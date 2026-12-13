@@ -118,6 +118,47 @@ class BrowserWorkflow(unittest.TestCase):
         self.assertFalse(self.worker.prompts)
         self.assertFalse(self.errors + self.outside)
 
+    def test_history_on_mobile_loads_details_only_on_request(self):
+        rows = [dict(id=f"clip_{i}", status="done", mode="text", task="T2VA", engine="enhanced",
+                     prompt="旅人 " + str(i), seconds=30, segmented=True, segment_index=2, worker_seconds=4,
+                     segments=[dict(seconds=10, frames=240, prompt=f"第 {i} 条的动作 {n}", seed=n) for n in range(3)])
+                for i in range(53)]
+        rows[-1]["character_name"] = "小岚"
+        self.clip(1)
+        for i, row in enumerate(rows[:50]):
+            row.update(local_file=f"preview_{i}.mp4", width=240, height=240)
+            (config.OUTPUTS_DIR / row["local_file"]).write_bytes(self.worker.video)
+        config.save_json(config.JOBS_PATH, rows)
+        page = self.open(390)
+        get = page.locator
+        page.locator('button[data-pane="jobs"]').click()
+        expect(get("#jobsCount")).to_have_text("53 条记录")
+        expect(get("#usageNotes")).to_contain_text("53/53")
+        self.assertFalse(get(".history-controls").evaluate("el => el.scrollWidth > el.clientWidth + 2"))
+        expect(get(".job-card")).to_have_count(50)
+        expect(get("video.job-media").first).to_have_attribute("preload", "metadata")
+        expect(get("video.job-media").last).to_have_attribute("preload", "none")
+        calls = []
+        page.on("request", lambda req: calls.append(urlparse(req.url).path))
+        get("video.job-media").last.scroll_into_view_if_needed()
+        expect(get("video.job-media").last).to_have_attribute("preload", "metadata")
+        self.assertNotIn("/media/outputs/preview_27.mp4", calls)
+        get("#historyNext").click()
+        expect(get(".job-card")).to_have_count(3)
+        expect(get("#historyPage")).to_have_text("2 / 2")
+        self.assertNotIn("/api/jobs/details", calls)
+        get(".job-card").last.get_by_text("查看分镜").click()
+        expect(get("#promptModalBody")).to_contain_text("第 52 条的动作 2")
+        self.assertEqual(calls.count("/api/jobs/details"), 1)
+        get("#btnOkPromptModal").click()
+        get("#historySearch").fill("小岚")
+        expect(get(".job-card")).to_have_count(1)
+        expect(get(".job-card").first).to_contain_text("旅人 52")
+        get("#historyReset").click()
+        expect(get(".job-card")).to_have_count(50)
+        self.assertNotIn("/api/jobs", calls)
+        self.assertFalse(self.errors + self.outside)
+
     def test_recovery_across_tabs(self):
         first = self.open(390)
         first.locator('[data-start="story"]').click()
@@ -253,6 +294,36 @@ class BrowserWorkflow(unittest.TestCase):
         self.assertEqual(len(self.worker.prompts), 7)
         output = next(job for job in jobs.list_jobs() if job["mode"] == "edit")
         self.assertEqual(media.validate_video_output(config.OUTPUTS_DIR / output["local_file"], 720, exact=True), 720)
+        music = config.DATA_DIR / "tone.wav"
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=f=440:d=0.5",
+                        str(music)], check=True, timeout=5)
+        track = jobs.add_asset_file(music)
+        get(".job-card").first.get_by_text("后期成片", exact=True).click()
+        get("#post-music").select_option(track["id"])
+        get("#post-start").fill("11.125")
+        get("#post-listen").click()
+        expect(get("#post-mix")).to_be_visible()
+        page.wait_for_function("document.querySelector('#post-mix').duration === 5")
+        expect(get("#post-mix-result")).to_contain_text("11.125 至 16.125")
+        get("#post-music-volume").press("ArrowRight")
+        expect(get("#post-mix")).to_be_hidden()
+        get("#post-span").select_option("10")
+        get("#post-listen").click()
+        page.wait_for_function("document.querySelector('#post-mix').duration === 10")
+        self.assertFalse(get(".post-dialog").evaluate("el => el.scrollWidth > el.clientWidth + 2"))
+        with page.expect_request("**/post/queue") as req:
+            get("#post-render").click()
+        self.assertEqual(len(req.value.post_data_json["preview_stamp"]), 64)
+        expect(get(".post-dialog")).not_to_be_visible()
+        expect(get("#editQueueList .edit-task").first).to_contain_text("后期 · 离线测试")
+        expect(get("#editQueueList .edit-task").first).to_contain_text("已完成", timeout=45000)
+        finished = next(j for j in jobs.list_jobs() if j["mode"] == "post")
+        self.assertEqual(finished["source_job_id"], output["id"])
+        self.assertEqual(finished["postprocess"]["music_volume"], 21)
+        path = config.OUTPUTS_DIR / finished["local_file"]
+        self.assertTrue(media.probe_media(path, "video")["has_audio"])
+        self.assertEqual(media.validate_video_output(path, 720, exact=True), 720)
+        self.assertEqual(len(self.worker.prompts), 7)
         self.assertFalse(self.errors + self.outside)
 
     def test_desktop(self):

@@ -53,6 +53,7 @@ globalThis.studioProjects = (() => {
     for (const key of ["copyProject", "removeProject", "projectScope"]) $(key).classList.toggle("hidden", !id);
     if (!id) $("projectOnly").checked = false;
     renderJobs();
+    if (globalThis.studioHistory && !studioHistory.info()) void studioHistory.select();
   }
 
   function restore({id, name, revision: rev, draft}, dirty = false, recovery = null) {
@@ -213,12 +214,14 @@ globalThis.studioProjects = (() => {
     const rows = state.projectId && $("projectOnly").checked
       ? state.jobs.filter(job => job.project_id === state.projectId) : state.jobs;
     const timed = rows.filter(job => Number.isFinite(job.worker_seconds));
-    const total = timed.reduce((sum, job) => sum + job.worker_seconds, 0);
+    const history = globalThis.studioHistory?.info();
+    const total = history?.worker_seconds ?? timed.reduce((sum, job) => sum + job.worker_seconds, 0);
+    const measured = history?.timed ?? timed.length;
     const rate = $("hourRate").value;
     const price = rate && Number.isFinite(Number(rate)) && Number(rate) >= 0
       ? " · 约 ¥" + (total * Number(rate) / 3600).toFixed(2) : "";
-    $("usageLabel").textContent = timed.length ? "执行用时 " + fmtTime(total) + price : "执行用时与费用估算";
-    $("usageNotes").textContent = `当前列表 ${timed.length}/${rows.length} 个任务有计时。只累计算力端返回的执行时段，不含排队、传输、人工审核和空闲。费用仅供估算。`;
+    $("usageLabel").textContent = measured ? "执行用时 " + fmtTime(total) + price : "执行用时与费用估算";
+    $("usageNotes").textContent = `当前列表 ${measured}/${history?.total ?? rows.length} 个任务有计时。只累计算力端返回的执行时段，不含排队、传输、人工审核和空闲。费用仅供估算。`;
     return rows;
   }
 
@@ -247,6 +250,7 @@ globalThis.studioProjects = (() => {
       submitting = true;
       status("正在逐条提交，请勿重复操作…");
       const result = await api("/api/generate/videos", {method: "POST", body});
+      globalThis.studioHistory?.latest();
       status(result.batch_error || `已提交 ${result.jobs.length} 条独立视频，请在任务区查看。`);
     } catch (e) {
       status(e.message + (submitting ? " 请核对任务和远端队列后再试。" : " 本次未提交。"));
@@ -282,7 +286,7 @@ globalThis.studioProjects = (() => {
     $("copyProject").onclick = () => operate(() => save(true));
     $("newProject").onclick = () => { if (allowSwitch()) restore({draft: blank}); };
     $("removeProject").onclick = () => operate(remove);
-    $("projectOnly").onchange = renderJobs;
+    $("projectOnly").onchange = () => globalThis.studioHistory ? studioHistory.select() : renderJobs();
     $("hourRate").oninput = visibleJobs;
     $("queueVideos").onclick = queue;
     globalThis.studioPackages?.init({

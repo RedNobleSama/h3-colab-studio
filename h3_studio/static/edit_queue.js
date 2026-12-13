@@ -74,7 +74,7 @@ globalThis.studioEditQueue = (() => {
       tasks = data.tasks;
       render();
       for (const t of completed) {
-        if (t.status === "done") toast("「" + t.title + "」导出完成，可继续做后期。", "ok");
+        if (t.status === "done") toast("「" + t.title + "」导出完成，已保存为新视频。", "ok");
         if (t.status === "error") toast("「" + t.title + "」导出失败，请展开本地导出查看。", "err");
       }
       if (completed.some(t => t.status === "done")) await loadJobs();
@@ -99,7 +99,7 @@ globalThis.studioEditQueue = (() => {
   async function change(task) {
     if (pending.has(task.id)) return;
     const cancel = active(task);
-    if (cancel && !confirm("取消「" + task.title + "」的本地导出？原片和剪辑草稿会保留。")) return;
+    if (cancel && !confirm("取消「" + task.title + "」的本地导出？原片和草稿会保留。")) return;
     pending.add(task.id);
     render();
     try { await post(url + "/" + encodeURIComponent(task.id) + (cancel ? "/cancel" : "/retry"), {}); }
@@ -112,5 +112,9 @@ globalThis.studioEditQueue = (() => {
     return refresh();
   }
 
-  return {init, render, submit: data => post(url, data)};
+  function submitPost(id, data) {
+    return post("/api/jobs/" + encodeURIComponent(id) + "/post/queue", data);
+  }
+
+  return {init, render, submit: data => post(url, data), submitPost};
 })();

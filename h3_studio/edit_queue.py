@@ -6,11 +6,11 @@ import threading
 import time
 import uuid
 
-from . import config, editing, jobs
+from . import config, editing, jobs, postprocess
 
 _LOG = logging.getLogger(__name__)
 _ACTIVE = ("queued", "running")
-_PUBLIC = ("id", "title", "project_id", "created", "status", "percent", "cancel_requested", "error", "job_id")
+_PUBLIC = ("id", "kind", "title", "project_id", "created", "status", "percent", "cancel_requested", "error", "job_id")
 _LOCK = threading.Lock()
 _WAKE = threading.Event()
 _STOP = threading.Event()
@@ -48,12 +48,20 @@ def list_tasks() -> list[dict]:
 
 
 def submit(req: dict) -> dict:
-    recipe = editing.validate_request(req)
+    return _enqueue("edit", editing.validate_request(req))
+
+
+def submit_post(job_id: str, req: dict) -> dict:
+    return _enqueue("post", postprocess.queued_recipe(job_id, req))
+
+
+def _enqueue(kind: str, recipe: dict) -> dict:
     with config.storage_transaction():
         tasks = _load()
-        task = next((t for t in tasks if t["status"] in _ACTIVE and t["recipe"] == recipe), None)
+        task = next((t for t in tasks if t["status"] in _ACTIVE and t.get("kind", "edit") == kind
+                     and t["recipe"] == recipe), None)
         if task is None:
-            task = dict(id=uuid.uuid4().hex, created=time.time(), title=recipe["title"],
+            task = dict(id=uuid.uuid4().hex, kind=kind, created=time.time(), title=recipe["title"],
                         recipe=recipe, status="queued", percent=0)
             if recipe.get("project_id"):
                 task["project_id"] = recipe["project_id"]
@@ -84,7 +92,7 @@ def retry(task_id: str) -> dict:
         if task["status"] not in ("error", "cancelled"):
             raise ValueError("只能重试失败或已取消的本地导出。")
         if any(t["status"] in _ACTIVE and task["recipe"] == t["recipe"] for t in tasks):
-            raise ValueError("相同剪辑已在导出队列中。")
+            raise ValueError("相同任务已在导出队列中。")
         tasks.remove(task)
         task.update(status="queued", percent=0, created=time.time())
         task.pop("error", None)
@@ -115,12 +123,13 @@ def _claim() -> dict | None:
         for t in tasks:
             if t["status"] == "running":
                 done = next((j["id"] for j in jobs._read_jobs()
-                             if j["id"] == t.get("output_id") and j.get("mode") == "edit"), None)
+                             if j["id"] == t.get("output_id") and j.get("mode") == t.get("kind", "edit")), None)
                 _finish(t, job_id=done)
                 changed = True
         task = next((t for t in reversed(tasks) if t["status"] == "queued"), None)
         if task:
-            task.update(status="running", output_id=f"edit_{uuid.uuid4().hex}")
+            prefix = "post" if task.get("kind") == "post" else "edit"
+            task.update(status="running", output_id=f"{prefix}_{uuid.uuid4().hex}")
         if changed or task:
             _write(tasks)
         return task
@@ -140,15 +149,20 @@ def _progress(task_id: str, percent: int) -> None:
 def _run(task: dict) -> None:
     job_id, error = None, ""
     try:
-        job = editing.export_video(task["recipe"], output_id=task["output_id"],
-                                   progress=lambda n: _progress(task["id"], n))
+        recipe = task["recipe"]
+        options = dict(output_id=task["output_id"], progress=lambda n: _progress(task["id"], n))
+        if task.get("kind") == "post":
+            job = postprocess.export_video(recipe["source_id"], recipe["settings"],
+                                           expected_stamp=recipe["stamp"], **options)
+        else:
+            job = editing.export_video(recipe, **options)
         job_id = job["id"]
     except _Cancelled:
         pass
     except ValueError as exc:
         error = str(exc)
     except Exception:
-        _LOG.exception("本地剪辑后台导出失败")
+        _LOG.exception("本地后台导出失败")
         error = "本地导出失败，请检查 FFmpeg 和可用磁盘空间后重试。"
     with config.storage_transaction():
         tasks = _load()

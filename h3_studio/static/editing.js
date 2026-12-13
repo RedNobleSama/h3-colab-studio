@@ -13,6 +13,7 @@ globalThis.studioEditing = (() => {
   let invalid = false;
   const undo = [], redo = [];
   let clips = [], selected = 0, choices = [];
+  let details = [], shotRequest = null;
   let playing = "", tick, playback = 0;
 
   function message(text, error = false) {
@@ -187,7 +188,7 @@ globalThis.studioEditing = (() => {
   // Never infer a shot from its position in the user's current edit.
   function sourceShot(c) {
     if (c?.source !== "job" || c.missing) return null;
-    const job = state.jobs?.find(j => j.id === c.id);
+    const job = (globalThis.studioHistory ? details : state.jobs)?.find(j => j.id === c.id);
     if (!job?.segmented || job.status !== "done" || !job.segments?.length) return null;
     let end = job.extend?.frames || 0;
     if (c.end <= end) return {job, index: -1};
@@ -211,13 +212,33 @@ globalThis.studioEditing = (() => {
   }
 
   function newTakes({job, index, part}) {
-    return state.jobs.filter(j => j.retake_only && j.parent_id === job.id && j.retake_from === index &&
+    return (globalThis.studioHistory ? details : state.jobs).filter(j => j.retake_only && j.parent_id === job.id && j.retake_from === index &&
       j.status === "done" && j.local_file && j.original_take_file === part.file &&
       j.segments?.[index]?.file && j.segments[index].file !== part.file);
   }
 
   function refreshRetakes() {
     if (!dialog?.open) return;
+    if (globalThis.studioHistory) {
+      const ids = [...new Set(clips.filter(c => c.source === "job" && !c.missing).map(c => c.id))].sort();
+      const stamp = JSON.stringify([studioHistory.info()?.revision, ids]);
+      if (!ids.length) { details = []; shotRequest = null; }
+      else if (shotRequest?.stamp !== stamp) {
+        const request = shotRequest = {stamp};
+        studioHistory.details({ids, retakes:true}).then(records => {
+          if (!dialog.open || request !== shotRequest) return;
+          const changed = details.map(j => j.id).join() !== records.map(j => j.id).join();
+          details = records;
+          if (changed) rows();
+          refreshRetakes();
+        }).catch(e => {
+          if (request === shotRequest) {
+            shotRequest = null;
+            message("分镜暂时无法读取，剪辑草稿仍可使用。" + e.message, true);
+          }
+        });
+      }
+    }
     const shot = sourceShot(clips[selected]);
     field("Shot").hidden = !shot?.part?.file || !globalThis.studioReview?.openSingle;
     if (field("Shot").hidden) return;
@@ -612,6 +633,8 @@ globalThis.studioEditing = (() => {
       return open();
     };
     dialog.onclose = () => {
+      shotRequest = null;
+      details = [];
       stop();
       void globalThis.studioEditDrafts.flush();
       video.removeAttribute("src");
@@ -699,6 +722,7 @@ globalThis.studioEditing = (() => {
         const visible = dialog.open;
         if (visible) dialog.close();
         if (visible && projectId === state.projectId) {
+          globalThis.studioHistory?.latest();
           globalThis.studioUI?.pane("jobs");
           $("jobList").scrollTop = 0;
         }
@@ -713,8 +737,9 @@ globalThis.studioEditing = (() => {
       split.className = "btn btn-sm btn-secondary";
       actions.appendChild(split);
     }
-    if (job.mode !== "edit" || !job.edit_recipe?.clips?.length) return;
-    const reopen = button("重新剪辑", "重新剪辑", () => open(job.edit_recipe));
+    if (job.mode !== "edit" || !(job.edit_count || job.edit_recipe?.clips?.length)) return;
+    const reopen = button("重新剪辑", "重新剪辑", () => job.summary
+      ? studioHistory.open(job, reopen, full => open(full.edit_recipe)) : open(job.edit_recipe));
     reopen.className = "btn btn-sm btn-secondary";
     actions.appendChild(reopen);
   }

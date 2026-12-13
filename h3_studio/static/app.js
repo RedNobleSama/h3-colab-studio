@@ -1265,6 +1265,7 @@ async function doGenerate() {
     btn.textContent = "上传素材并提交中...";
     const endpoint = payload.mode === "image" ? "/api/generate/image" : "/api/generate/video";
     const res = await api(endpoint, { method: "POST", body: JSON.stringify(payload) });
+    globalThis.studioHistory?.latest();
     globalThis.studioFlow?.submitted(res.job);
     if (state.config) state.config.colab_url = res.job.colab_url || topUrl;
     if (payload.count) {
@@ -1485,7 +1486,21 @@ function showBatch(job) {
 
 function renderBatch() {
   if (!comparison) return;
-  const jobs = state.jobs.filter((j) => j.batch_id === comparison.id);
+  let jobs = state.jobs.filter((j) => j.batch_id === comparison.id);
+  if (globalThis.studioHistory && jobs.length < comparison.count) {
+    const owner = comparison, rev = studioHistory.info()?.revision;
+    if (!owner.loading && (!owner.members || owner.revision !== rev)) {
+      owner.loading = true;
+      studioHistory.details({batch: owner.id}).then(items => {
+        if (owner !== comparison) return;
+        owner.members = items;
+        owner.revision = rev;
+        owner.loading = false;
+        renderBatch();
+      }).catch(e => { owner.loading = false; toast(e.message, "err"); });
+    }
+    if (owner.members) jobs = [...owner.members.filter(i => !jobs.some(j => j.id === i.id)), ...jobs];
+  }
   const list = $("batchCandidates");
   const total = comparison.count;
   const finished = jobs.filter((j) => j.status === "done" && j.local_file).length;
@@ -1568,8 +1583,13 @@ function renderJobs() {
   renderBatch();
   const list = $("jobList");
   const visibleJobs = globalThis.studioProjects?.visibleJobs() || state.jobs;
-  $("jobsCount").textContent = `${visibleJobs.length} 条记录`;
+  const history = globalThis.studioHistory?.info();
+  $("jobsCount").textContent = `${history?.total ?? visibleJobs.length} 条记录`;
   if (!visibleJobs.length) {
+    if (history && ($("historyKind").value !== "all" || $("historySearch").value.trim())) {
+      list.innerHTML = '<div class="jobs-empty">没有符合条件的任务。可重置筛选或切换项目。</div>';
+      return;
+    }
     list.innerHTML = `<div class="jobs-empty">
       <div class="film-art" aria-hidden="true"><i></i><b></b></div>
       <strong>还没有生成任务</strong>
@@ -1588,6 +1608,7 @@ function renderJobs() {
     const segments = job.segments || [];
     const key = JSON.stringify([
       job.status, job.local_file, job.clip_file, job.error, job.sync_error, job.sync_error ? null : job.progress,
+      job.summary && job.prompt, job.project_name, job.worker_seconds,
       job.cancel_requested, !!job.remote_output, job.segment_index, segments.map((s) => [s.file, s.continuity?.warning, s.continuity?.available]),
       job.retry_stage, job.submission_uncertain, job.invalid_video, job.colab_url, job.stop_after_segment, job.review_revision,
       job.review_reason, job.review_message, job.auto_direct, job.long_take, job.pause_after_retake,
@@ -1643,7 +1664,7 @@ function renderJobs() {
       imageModel ? `<span class="badge">${imageModel.label}</span>` : "",
       isTraining ? `<span class="badge">${escapeHtml(IMAGE_ENGINES[job.engine]?.label)}</span>` : `<span class="badge">${job.width}×${job.height}</span>`,
       !isImg && job.seconds ? `<span class="badge">${job.seconds}s</span>` : "",
-      job.edit_recipe?.clips?.length ? `<span class="badge">${job.edit_recipe.clips.length} 段</span>` : "",
+      job.edit_count || job.edit_recipe?.clips?.length ? `<span class="badge">${job.edit_count || job.edit_recipe.clips.length} 段</span>` : "",
       segments.length ? `<span class="badge">已保存 ${segments.filter((s) => s.file).length}/${segments.length} 段</span>` : "",
       job.long_take ? '<span class="badge">连续长镜头</span>' : "",
       job.review_on_unchecked ? '<span class="badge">异常或检测未完成时暂停</span>' : job.review_on_warning ? '<span class="badge">异常时暂停</span>' : "",
@@ -1677,7 +1698,7 @@ function renderJobs() {
       const url = `/media/outputs/${encodeURIComponent(job.local_file)}`;
       bodyHtml = isImg
         ? `<a href="${url}" target="_blank"><img class="job-media" src="${url}" loading="lazy" /></a>`
-        : `<video class="job-media" src="${url}" controls playsinline preload="metadata"></video>`;
+        : `<video class="job-media" src="${url}" controls playsinline preload="none"></video>`;
     }
 
     card.innerHTML = `
@@ -1787,7 +1808,8 @@ function renderJobs() {
     const btnPrompt = document.createElement("button");
     btnPrompt.className = "btn btn-sm btn-ghost";
     btnPrompt.textContent = segments.length ? "查看分镜" : sd ? "提示词与参数" : "提示词";
-    btnPrompt.onclick = () => showJobPrompts(job, sd, imageModel);
+    btnPrompt.onclick = () => job.summary ? studioHistory.open(job, btnPrompt, full => showJobPrompts(full, sd, imageModel))
+      : showJobPrompts(job, sd, imageModel);
     if (!isTraining && !isEnhance && !isRestored) actions.appendChild(btnPrompt);
 
     if (disconnected || (!remoteActive && !localActive)) {
@@ -1820,6 +1842,7 @@ let jobsReloadPending = false;
 let jobsEtag = null;
 
 async function loadJobs(poll = false) {
+  if (globalThis.studioHistory) return studioHistory.load(poll);
   if (poll && document.hidden) return;
   if (jobsLoading) {
     if (!poll) jobsReloadPending = true;
@@ -1975,6 +1998,7 @@ async function testLlm(provider, vision = false) {
 // ------------------------------------------------------------------ Wiring
 
 function init() {
+  globalThis.studioHistory?.init();
   globalThis.studioUI?.init();
   globalThis.studioFlow?.init();
   globalThis.studioWriter?.init();

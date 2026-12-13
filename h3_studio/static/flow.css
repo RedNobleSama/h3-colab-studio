@@ -50,3 +50,12 @@
 .shot-risk label { display: flex; align-items: center; gap: 5px; }
 #seamsNotes > div, .plan-edge { font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; margin-block: 6px; color: var(--muted); }
 #planFix[hidden] { display: none; }
+
+.history-controls, #historyPages { display: flex; align-items: center; gap: 6px; }
+.history-controls { padding: 6px 12px; flex-wrap: wrap; border-bottom: 1px solid var(--border); }
+.history-controls input, .history-controls select { width: auto; font-size: 12px; padding: 6px 7px; min-width: 0; }
+.history-controls input { flex: 1 1 100px; }
+.history-controls button { font-size: 12px; }
+#historyPages { font-size: 12px; margin-left: auto; }
+#historyPages button { padding: 3px 6px; }
+#historyPages[hidden], #historyReset[hidden] { display: none; }

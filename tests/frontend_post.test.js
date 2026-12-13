@@ -289,3 +289,45 @@ test("导出失败仍可从源任务草稿继续，迟到的本地文件读取�
   const restored = await edit({drafts});
   assert.equal(restored.$("srt").value, "新输入");
 });
+
+test("混音调整废弃旧试听，关闭释放音频，提交只带当前设置和试听标记", async () => {
+  const {$, ctx, dialog, calls} = await edit();
+  const revoked = [], submitted = [];
+  let release;
+  const body = {ok:true, headers:{get:() => "confirmed"}, blob:async () => new Blob(["pcm"], {type:"audio/wav"})};
+  ctx.AbortController = AbortController;
+  ctx.URL = {createObjectURL:() => "blob:mix", revokeObjectURL:value => revoked.push(value)};
+  ctx.studioEditQueue = {submitPost:async (id, data) => submitted.push([id, JSON.parse(JSON.stringify(data))])};
+  ctx.fetch = () => new Promise(resolve => release = resolve);
+  $("mix").play = async () => {};
+  $("span").value = "5";
+  $("start").valueAsNumber = 0;
+  const stale = $("listen").onclick();
+  assert.equal($("render").disabled, true);
+  replace($, "original-volume", "25", "oninput");
+  release(body);
+  await stale;
+  assert.equal($("mix").hidden, true);
+  assert.equal($("render").disabled, false);
+  ctx.fetch = async (path, request) => {
+    const preview = JSON.parse(request.body);
+    assert.equal(path, "/api/jobs/source/post/preview");
+    assert.equal(preview.settings.original_volume, 25);
+    assert.equal("srt" in preview.settings, false);
+    return body;
+  };
+  await $("listen").onclick();
+  assert.equal($("mix").hidden, false);
+  replace($, "start", "0.25", "oninput");
+  assert.equal($("mix").hidden, true);
+  assert.equal(revoked.length, 1);
+  await $("listen").onclick();
+  await $("render").onclick();
+  assert.equal(dialog.open, false);
+  assert.equal(revoked.length, 2);
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0][0], "source");
+  assert.equal(submitted[0][1].preview_stamp, "confirmed");
+  assert.equal(submitted[0][1].settings.original_volume, 25);
+  assert.equal(calls.some(item => item[0].endsWith("/export")), false);
+});

@@ -59,7 +59,11 @@ def inspect(body: dict) -> dict:
     active_exports = 0
     try:
         for task in edit_queue._load():
-            if task["status"] in ("queued", "running") and _count(task["recipe"], source, item_id):
+            if task["status"] not in ("queued", "running"):
+                continue
+            if task.get("kind") == "post":
+                active_exports += int(source == "job" and task["recipe"]["source_id"] == item_id)
+            elif _count(task["recipe"], source, item_id):
                 active_exports += 1
     except (OSError, ValueError, KeyError, TypeError):
         incomplete = True

@@ -10,7 +10,7 @@ globalThis.studioEnhance = (() => {
   };
   const caps = () => worker() && !$("workerToken").value.trim() &&
     state.colabInfo?.url?.replace(/\/+$/, "") === worker() ? state.colabInfo.capabilities : null;
-  let busy = false;
+  let busy = false, catalog;
 
   function summary(opts = {}) {
     return [
@@ -32,7 +32,7 @@ globalThis.studioEnhance = (() => {
 
   function source() {
     const [kind, id] = $("enhanceSource").value.split(":");
-    if (kind === "job") return state.jobs.find(item => item.id === id && videoJob(item));
+    if (kind === "job") return (catalog || state.jobs).find(item => item.id === id && videoJob(item));
     return state.assets.find(item => item.id === id && item.kind === "video");
   }
 
@@ -142,7 +142,7 @@ globalThis.studioEnhance = (() => {
       if (item.kind === "video") assets.appendChild(new Option(item.name, "video:" + item.id));
       if (item.kind === "audio") audio.add(new Option(item.name, item.id));
     }
-    for (const job of state.jobs.filter(videoJob)) {
+    for (const job of (catalog || state.jobs).filter(videoJob)) {
       const name = [job.task, job.project_name, job.prompt?.slice(0, 26), job.local_file].filter(Boolean);
       jobs.appendChild(new Option(name.join(" · "), "job:" + job.id));
     }
@@ -150,7 +150,12 @@ globalThis.studioEnhance = (() => {
     audio.value = voice;
   }
 
-  function openEditor(selection = "") {
+  async function openEditor(selection = "") {
+    if (globalThis.studioHistory) {
+      try { catalog = await studioHistory.catalog(); }
+      catch (e) { return toast(e.message, "err"); }
+      if ($("enhanceDialog").open) return;
+    }
     for (const video of document.querySelectorAll("video.job-media")) video.pause();
     $("enhanceForm").reset();
     $("enhanceSetup").open = false;
@@ -199,6 +204,7 @@ globalThis.studioEnhance = (() => {
     setBusy(true, "正在检查模型并提交到 Colab，请勿重复操作…");
     try {
       await api("/api/enhance", {method: "POST", body: JSON.stringify(body)});
+      globalThis.studioHistory?.latest();
       $("enhanceDialog").close();
       toast("已提交视频增强，完成后可在任务卡对比原片。", "ok");
     } catch (error) {

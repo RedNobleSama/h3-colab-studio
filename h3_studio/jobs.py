@@ -1059,9 +1059,16 @@ def _jobs_to_sync() -> list[dict[str, Any]]:
 
 def list_jobs() -> list[dict[str, Any]]:
     """Read a local snapshot. A slow remote endpoint must never block the jobs UI."""
-    jobs = _read_jobs()
-    stats = load_json(STATS_PATH, DEFAULT_STATS)
-    for job in jobs:
+    return with_progress(_read_jobs())
+
+
+def with_progress(records: list[dict]) -> list[dict]:
+    """Attach live values to shallow copies, never to a cached or persisted job."""
+    stats = load_json(STATS_PATH, DEFAULT_STATS) if any(j["status"] in ACTIVE_STATES for j in records) else {}
+    jobs = []
+    for record in records:
+        job = dict(record)
+        jobs.append(job)
         if job["status"] in ACTIVE_STATES:
             progress = _progress(job, stats)
             if job["status"] == "downloading" and (transfer := transfers.snapshot(job["id"])):

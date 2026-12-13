@@ -241,6 +241,7 @@ globalThis.studioTraining = (() => {
     status("正在上传所选图片并提交训练，请勿重复提交…");
     try {
       await post("start", request);
+      globalThis.studioHistory?.latest();
       toast("训练已提交，请在任务区查看进度。", "ok");
       dialog.close();
     } catch (e) {

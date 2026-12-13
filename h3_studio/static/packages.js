@@ -130,7 +130,7 @@ globalThis.studioPackages = (() => {
   }
 
   function withPreview(label, video) {
-    const job = state.jobs.find(j => j.id === video.id && j.project_id === current.draft.project_id);
+    const job = (current.catalog || state.jobs).find(j => j.id === video.id && j.project_id === current.draft.project_id);
     const file = job?.local_file;
     if (job?.status !== "done" || typeof file !== "string" || !/^[^/\\]+\.(mp4|mov|webm|avi|mkv)$/i.test(file)) return label;
     // The button must sit outside the checkbox label. Previewing never selects a video.
@@ -311,6 +311,7 @@ globalThis.studioPackages = (() => {
       current.draft.omit_sd_recipes = omit;
       const problem = await editSaveProblem();
       if (current.draft.include_edit && problem) throw new Error(problem + "请先取消勾选，或返回「本地剪辑」保存草稿。");
+      if (current.draft.project_id && globalThis.studioHistory) current.catalog = await studioHistory.catalog();
       render(await post("plan", current.draft), problem);
     } catch (error) {
       $("packageRecipeRow").classList.toggle("hidden", !omit && !state.assets.some(asset => asset.sd_recipe));

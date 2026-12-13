@@ -37,6 +37,12 @@
 .post-track { display: grid; grid-template-columns: 42% 1fr 38px; align-items: center; gap: 10px; min-height: 32px; }
 .post-track input { width: 100%; min-width: 0; }
 .post-track output { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+.post-listen { margin: 10px 0 4px; }
+.post-listen label { display: flex; align-items: center; gap: 5px; }
+#post-start { width: 84px; padding: 7px; }
+#post-span { width: auto; margin: 0; }
+#post-mix { width: 100%; max-width: 100%; height: 40px; }
+#post-mix[hidden] { display: none; }
 #post-status { overflow-wrap: anywhere; }
 .post-error { color: #fca5a5; }
 @media (max-width: 800px) {

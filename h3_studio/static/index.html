@@ -585,6 +585,23 @@
         <summary id="editQueueLabel">本地导出</summary>
         <div id="editQueueList"></div>
       </details>
+      <div class="history-controls" role="search" aria-label="筛选本机任务">
+        <select id="historyKind" aria-label="任务类型或状态">
+          <option value="all">全部任务</option>
+          <option value="active">进行与待审</option>
+          <option value="error">异常或取消</option>
+          <option value="video">视频</option>
+          <option value="image">图片</option>
+          <option value="training">训练</option>
+        </select>
+        <input id="historySearch" type="search" maxlength="80" placeholder="搜索人物、提示词或任务" aria-label="搜索任务" />
+        <button class="btn-link" type="button" id="historyReset" hidden>重置</button>
+        <div id="historyPages" hidden>
+          <button id="historyPrev" type="button" class="btn btn-ghost" aria-label="上一页">上一页</button>
+          <span id="historyPage" aria-live="polite"></span>
+          <button id="historyNext" type="button" class="btn btn-ghost" aria-label="下一页">下一页</button>
+        </div>
+      </div>
       <div class="job-list" id="jobList"></div>
     </section>
   </main>
@@ -1137,6 +1154,7 @@
   <script src="/static/studio.js"></script>
   <script src="/static/writer.js"></script>
   <script src="/static/references.js"></script>
+  <script src="/static/history.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>
