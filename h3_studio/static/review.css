@@ -223,3 +223,29 @@
   #interactionFrames button { font-size: 11px; }
   #interactionVideo { height: clamp(135px, 22dvh, 210px); }
 }
+
+#repairDialog { width: min(650px, 96vw); }
+#repairDialog [hidden], #repairError:empty { display: none !important; }
+#repairDialog .modal-body { line-height: 1.55; }
+#repairDialog .modal-body > * { flex-shrink: 0; min-width: 0; }
+#repairDialog .modal-body > label { color: var(--text); display: block; }
+#repairDialog input[type=text], #repairDialog select { display: block; width: 100%; margin-top: 5px; font-size: 14px; }
+.repair-head { display: flex; align-items: center; justify-content: space-between; }
+#repairList { display: grid; gap: 6px; margin: 8px 0; }
+#repairList label {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 10px; align-items: center;
+  padding: 9px 12px; border: 1px solid var(--border); border-radius: 9px; cursor: pointer;
+}
+#repairList label:has(:checked) { border-color: var(--primary); background: var(--inset); }
+#repairList label input { width: 17px; height: 17px; grid-row: span 2; accent-color: var(--primary); }
+#repairList label span { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  color: var(--muted); font-size: 13px; }
+#repairList b { color: var(--text); font-size: 14px; font-weight: 600; }
+.repair-info { background: var(--inset); border-radius: 9px; padding: 10px 12px; overflow-wrap: anywhere; }
+#repairService { margin: 3px 0; }
+#repairDialog .modal-footer { flex-wrap: wrap; }
+#repairError { flex-basis: 100%; color: #f0c182; overflow-wrap: anywhere; line-height: 1.4; }
+@media (max-width: 550px) {
+  #repairDialog .modal-header, #repairDialog .modal-footer { padding: 10px 12px; }
+  #repairDialog .modal-footer .btn { padding: 10px; font-size: 14px; }
+}

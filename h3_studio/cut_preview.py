@@ -55,7 +55,7 @@ def render(job: dict, index: int, filename: str, slot: str) -> bytes:
                            if a.get("id") == source_id and a.get("kind") == "video"), {})
             path = media.managed_file(config.LIBRARY_DIR, source.get("file"), config.VIDEO_EXT)
     elif slot == "next":
-        if (job.get("retake_only") is not True or index + 1 >= len(parts)
+        if (not (job.get("retake_only") is True or job.get("repair_existing")) or index + 1 >= len(parts)
                 or not isinstance(parts[index + 1], dict)):
             raise ValueError("当前审核没有保留的下一段画面。")
         part = parts[index + 1]

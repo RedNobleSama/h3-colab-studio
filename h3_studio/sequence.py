@@ -132,6 +132,22 @@ def segment_files(job: dict[str, Any]) -> set[str]:
             for take in [part, *part.get("versions", [])] if take.get("file")}
 
 
+def output_files(job: dict) -> set[str]:
+    """A selected original can be an older single job's output, a clip, or a shared cut."""
+    return segment_files(job) | {job[key] for key in ("local_file", "clip_file") if job.get(key)}
+
+
+def fork_plan(job: dict) -> dict:
+    """Copy only rendering fields. Never inherit previous approvals, transfers, stats or outputs."""
+    keys = ("colab_url", "mode", "task", "engine", "prompt", "final_prompt", "aspect", "resolution",
+            "width", "height", "seconds", "seed", "fast", "intensity", "tray", "references", "settings",
+            "segmented", "single_take", "extend", "project_id", "project_name", "character_id", "character_name",
+            "co_star_ids", "cast_guidance", "first_id", "last_id", "long_take", "continuity_notes",
+            "shot_states", "intentional_repeats", "action_logic", "action_notes")
+    return dict({k: job[k] for k in keys if k in job}, id=f"series_{uuid.uuid4().hex}",
+                created=time.time(), parent_id=job["id"], review_revision=0)
+
+
 def _take(part: dict[str, Any]) -> dict[str, Any]:
     keys = ("prompt", "seed", "file", "prompt_id", "take_id", "continuity", "original_prompt", "director_applied",
             "action_note", "action_cue", "action_report", "action_base", "action_fix", "output_frames")
@@ -228,16 +244,7 @@ def retake(job: dict[str, Any], index: int, req: dict[str, Any],
     parts = list(job["segments"])
     fork = job["status"] == "done"
     if fork:
-        # Unchanged files are shared. Only copy plan fields to avoid
-        # carrying over outputs, statistics, transfer state or the old revision.
-        keys = ("colab_url", "mode", "task", "engine", "prompt", "final_prompt", "aspect", "resolution",
-                "width", "height", "seconds", "seed", "fast", "intensity", "tray", "references", "settings",
-                "segmented", "single_take", "extend", "project_id", "project_name", "character_id", "character_name",
-                "co_star_ids", "cast_guidance", "first_id", "last_id", "long_take", "continuity_notes",
-                "shot_states", "intentional_repeats", "action_logic", "action_notes")
-        updated = {k: job[k] for k in keys if k in job}
-        updated.update(id=f"series_{uuid.uuid4().hex}", created=time.time(), parent_id=job["id"],
-                       retake_from=index, review_revision=0)
+        updated = dict(fork_plan(job), retake_from=index)
         if req.get("retake_only") is True:
             _segment_path(original, index)
             updated.update(retake_only=True, match_next=req.get("match_next") is True,
@@ -313,7 +320,7 @@ def _validate_keyframes(job: dict[str, Any], assets: dict[str, dict[str, Any]]) 
 def validate_inputs(job: dict[str, Any], assets: dict[str, dict[str, Any]], *, decode_retained: bool = False) -> None:
     """Check the whole timeline before spending GPU time on a later clip."""
     index = job["segment_index"]
-    single = job.get("retake_only")
+    single = job.get("retake_only") or job.get("repair_existing")
     if job.get("match_next") and (not single or index + 1 >= len(job["segments"])):
         raise ValueError("只能在单段重拍且保留下一段时使用下一段首帧。")
     retained = []
@@ -388,6 +395,9 @@ def build_workflow(job: dict[str, Any], assets: dict[str, dict[str, Any]], clien
     validate_inputs(job, assets, decode_retained=True)
     index = job["segment_index"]
     part = job["segments"][index]
+    if job.get("repair_existing") and (index not in job["repair_existing"] or part.get("file")
+                                       or not part.get("versions") or not job.get("colab_url")):
+        raise ValueError("没有为这段确认重拍，请刷新任务。")
     prompt = _render_prompt(job, index)
     url, cfg = job["colab_url"], job["settings"]
     size = job["width"], job["height"]

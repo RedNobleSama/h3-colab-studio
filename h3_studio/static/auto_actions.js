@@ -30,21 +30,26 @@ globalThis.studioAutoActions = (() => {
     }
     return retries;
   }
-  function approve(payload) {
-    const retries = limit(payload);
-    if (retries === null) return true;
-    const shots = payload.segmented ? segmentCount(payload.seconds) : payload.prompts?.length || 1;
+  function service() {
     const {title, params} = studioWriter.destination({kind:"director"});
     const {expected_provider: provider, expected_model: model, expected_url: url} = params;
     if (!model?.trim()) throw new Error("请在设置里填写看图模型名。");
     const target = {provider, model, ...(provider === "openai" ? {base_url:url} : {})};
+    return {title, target};
+  }
+  function approve(payload, existing) {
+    const retries = existing ? existing.limit : limit(payload);
+    if (retries === null) return true;
+    const shots = existing ? payload.selection.length : payload.segmented ? segmentCount(payload.seconds) : payload.prompts?.length || 1;
+    const {title, target} = service();
     const explanation = retries
       ? "至少两帧显示明确冲突时，AI 会补充本段画面提示，自动重拍这一段并复查。原版保留。"
       : "发现冲突后暂停，由你选择是否重拍。";
-    const notice = "确认对这 " + shots + (payload.prompts ? " 条独立视频" : " 段") + "自动检查动作？\n\n" +
+    const notice = (existing ? existing.range : "确认对这 " + shots + (payload.prompts ? " 条独立视频" : " 段") + "自动检查动作？") + "\n\n" +
       "每次将本段最多 10 帧、采样时间、本段提示词、动作、起止状态和连续性要求发送给\n" + title +
-      "\n不发送完整视频、延伸原片或音频。\n\n" + explanation +
-      (!payload.segmented && retries ? "每条视频都按一个镜头重拍全部新增画面。" : "") +
+      "\n不向看图服务发送完整视频、延伸原片或音频。" + (payload.focus ? "会发送你填写的核对重点。" : "") +
+      "\n\n" + explanation +
+      (existing ? existing.disclosure : !payload.segmented && retries ? "每条视频都按一个镜头重拍全部新增画面。" : "") +
       "证据不足或检查失败也会暂停。抽帧可能漏判或误判。\n\n" +
       budget(shots, retries) + "，可能计费。手动重拍另计。";
     if (!confirm(notice)) return false;
@@ -76,5 +81,5 @@ globalThis.studioAutoActions = (() => {
     $("autoActionMode").onchange = () => { refresh(); studioUI.refresh(); };
     refresh();
   }
-  return {mode, limit, budget, approve, refresh, init, reminder, summary, details};
+  return {mode, limit, budget, service, approve, refresh, init, reminder, summary, details};
 })();

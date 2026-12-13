@@ -80,11 +80,11 @@
               <label><input type="checkbox" data-review="disableDirector">从现在起关闭本任务的 AI 导演</label>
               <p data-review="directorNote" role="status"></p>
             </div>
-            <div class="review-director" data-review="automation" hidden>
-              <label><input type="checkbox" data-review="disableChecks">通过后关闭本任务后续的 AI 动作检查和自动重拍</label>
-              <p data-review="checkNote"></p>
-            </div>
           </section>
+          <div class="review-director" data-review="automation" hidden>
+            <label><input type="checkbox" data-review="disableChecks">通过后关闭本任务后续的 AI 动作检查和自动重拍</label>
+            <p data-review="checkNote"></p>
+          </div>
         </div>
       </div>
       <div class="review-error" role="alert" data-review="error"></div>
@@ -114,7 +114,7 @@
     if (job.segment_index || job.extend) {
       frames.unshift(["previous", job.segment_index ? "上段结尾" : "原片结尾"]);
     }
-    if (job.retake_only && job.segment_index + 1 < job.segments.length) {
+    if ((job.retake_only || job.repair_existing) && job.segment_index + 1 < job.segments.length) {
       frames.push(["next", "下段开头"]);
     }
     let enlarged = null;
@@ -202,6 +202,8 @@
     const fork = job.status === "done";
     const fromEditor = fixedIndex !== undefined && suggestion === undefined;
     const singleReview = !fork && job.retake_only === true;
+    const scan = !fork && job.repair_existing;
+    const remaining = scan ? scan.filter(i => i > job.segment_index) : [];
     const restore = !fork && job.status !== "review";
     const segment = field("segment"), version = field("version"), video = field("video");
     const onward = field("onward"), only = field("only"), match = field("match");
@@ -235,28 +237,32 @@
     only.checked = fixedIndex !== undefined || !!job.single_take;
     onward.checked = !only.checked;
     match.checked = false;
-    const single = () => fork ? fromEditor || only.checked : singleReview;
+    const single = () => fork ? fromEditor || only.checked : singleReview || !!scan;
     const hasNext = () => Number(segment.value) + 1 < job.segments.length;
     const matchNext = () => single() && hasNext() && (fork ? match.checked : !!job.match_next);
     prompt.readOnly = restore;
     writeRetake.hidden = restore;
     field("seedBox").hidden = field("urlBox").hidden = retake.hidden = restore;
     approve.hidden = fork;
-    url.value = job.colab_url;
-    const joins = singleReview || job.segment_index === job.segments.length - 1;
+    url.value = job.colab_url || (job.repair_existing && $("colabUrlInput").value.trim()) || "";
+    const joins = scan ? !remaining.length : singleReview || job.segment_index === job.segments.length - 1;
     const autoContinue = job.review === false;
     approve.textContent = restore ? "恢复此版到待审核" : job.single_take ? "通过并保存此版"
+      : scan ? (joins ? "通过并保存成片" : "通过并继续检查")
       : singleReview ? "通过并本地拼接" : joins ? "通过并拼接成片"
       : autoContinue ? "通过并恢复自动生成" : "通过并生成下一段";
 
-    const canEditNext = !restore && !fork && !joins;
+    const canEditNext = !restore && !fork && !joins && !scan;
     const continuity = [job.long_take && "连续镜头设置", job.continuity_notes && "连续性要点",
       job.shot_states && "分镜起止状态", job.action_logic !== false && "已填动作要求"].filter(Boolean);
     const extra = continuity.length ? "、" + continuity.join("、") : "";
     const direct = canEditNext && job.auto_direct;
-    const automatic = canEditNext && job.action_review && !job.action_review.disabled;
+    const automatic = !restore && !fork && !joins && job.action_review && !job.action_review.disabled;
     const disableChecks = field("disableChecks");
     disableChecks.checked = false;
+    disableChecks.onchange = () => {
+      if (scan) approve.textContent = disableChecks.checked ? "通过并结束检查" : "通过并继续检查";
+    };
     field("automation").hidden = !automatic;
     field("checkNote").textContent = automatic ? globalThis.studioAutoActions?.reminder(job) || "" : "";
     const skip = field("skip"), disableDirector = field("disableDirector");
@@ -433,6 +439,9 @@
         note.textContent = "恢复后仍需审核，不会自动提交生成任务。";
       } else if (job.single_take) {
         note.textContent = "通过会保留当前预览版本。手动重拍后会再次暂停，等你选择。";
+      } else if (scan) {
+        note.textContent = "通过会采用当前预览版本。手动重拍只影响本段，完成后再次暂停。" +
+          (remaining.length ? "待检查第 " + remaining.map(i => i + 1).join("、") + " 段。" : "其余镜头保持不变。");
       } else if (singleReview) {
         note.textContent = "切换版本核对衔接。通过会采用当前预览版本，其余分镜保留，无需连接 Colab。" +
           (matchNext() ? "再次重拍仍会上传下一段首帧。" : "");
@@ -447,7 +456,8 @@
       const part = job.segments[index];
       takes = [...(part.versions || [])].reverse();
       if (part.file) takes.unshift(part);
-      choices(version, takes.map((v, i) => singleReview && v.file === job.original_take_file
+      choices(version, takes.map((v, i) => (singleReview && v.file === job.original_take_file) ||
+          (job.repair_existing && v.file === job.original_take_files?.[index])
         ? "原成片版本" : part.file && i === 0 ? "当前版本" : `旧版 ${takes.length - i}`));
       version.disabled = takes.length === 1;
       updateScope();
@@ -542,6 +552,19 @@
         }
         if (!restore && (prompt.value !== take.prompt || seed.value !== "-1" || interaction.value !== (take.action_note || "")) &&
             !confirm("已改动的提示词、动作要求或种子仅用于重拍。放弃编辑并通过当前预览版本吗？")) return;
+      }
+      if (action === "approve" && scan && automatic && !payload.disable_action_review) {
+        let text = "保留所选版本，继续检查第 " + remaining.map(i => i + 1).join("、") + " 段。" +
+          studioAutoActions.reminder(job);
+        if (job.action_review.limit) {
+          payload.colab_url = url.value.trim();
+          if (!payload.colab_url) {
+            error.textContent = "请填写重拍使用的 Colab 地址，或关闭后续检查。";
+            return;
+          }
+          text += "\n若需重拍，使用以下 Colab 地址\n" + payload.colab_url;
+        }
+        if (!confirm(text)) return;
       }
       if (action === "retake" || (action === "approve" && canEditNext)) {
         payload.colab_url = url.value.trim();
@@ -640,7 +663,8 @@
     if (job.parent_id) {
       const badge = document.createElement("span");
       badge.className = "badge";
-      badge.textContent = job.retake_only ? `仅重拍第 ${job.retake_from + 1} 段` : `重拍版 · 第 ${job.retake_from + 1} 段起`;
+      badge.textContent = job.repair_existing ? (job.reused_output ? "成片检查 · 沿用原片" : "成片检查")
+        : job.retake_only ? `仅重拍第 ${job.retake_from + 1} 段` : `重拍版 · 第 ${job.retake_from + 1} 段起`;
       actions.appendChild(badge);
     }
     const part = job.segments[job.segment_index];

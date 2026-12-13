@@ -44,6 +44,7 @@ from .jobs import (
     refresh_jobs,
     remove_character_profile,
     locate_job,
+    repair_existing,
     retry_job,
     review_segment,
     suggest_segment,
@@ -585,6 +586,12 @@ class StudioHandler(BaseHTTPRequestHandler):
             if m:
                 handler = action_review.preview if m.group(2) == "action-frames" else action_review.check
                 self._send_json({"ok": True, **handler(urllib.parse.unquote(m.group(1)), body)})
+                return
+
+            m = re.fullmatch(r"/api/jobs/([^/]+)/action-repair", path)
+            if m:
+                job = repair_existing(urllib.parse.unquote(m.group(1)), body)
+                self._send_json({"ok": True, "job": job})
                 return
 
             m = re.fullmatch(r"/api/jobs/([^/]+)/suggest-next", path)

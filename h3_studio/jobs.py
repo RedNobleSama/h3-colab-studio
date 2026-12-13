@@ -1236,10 +1236,23 @@ def _check_series_worker(job: dict, audio: bool) -> None:
             COMFY.ensure_video_support(job["colab_url"], job["settings"], audio=audio, intensity=job["intensity"])
         return
     first_task = storyboard.clip_task(job["task"], job["segment_index"])
-    reaches_end = not job.get("retake_only") or job["segment_index"] + 1 == len(job["segments"])
+    replacing = job.get("retake_only") or job.get("repair_existing")
+    reaches_end = not replacing or job["segment_index"] + 1 == len(job["segments"])
     COMFY.ensure_video_support(job["colab_url"], job["settings"], initial_task=first_task,
                                end_guide=bool((reaches_end and job.get("last_id")) or job.get("match_next")),
                                audio=audio, intensity=job["intensity"])
+
+
+def _next_existing(job: dict, parts: list[dict]) -> dict:
+    """Only advance to another authorised review or local assembly, never a new render."""
+    index = job["segment_index"]
+    if parts[index]["file"] != job["original_take_files"][index]:
+        sequence.clear_replaced_checks(parts, index)
+    if action_repair.enabled(job):
+        for following in job["repair_existing"]:
+            if following > index:
+                return dict(status="checking_actions", segment_index=following)
+    return dict(status="joining")
 
 
 def _after_clip(job: dict, parts: list[dict]) -> dict:
@@ -1261,6 +1274,8 @@ def _after_clip(job: dict, parts: list[dict]) -> dict:
                        review_message="本段画面检测未完成，请手动核对后再继续。已保留原片。")
     elif job.get("review"):
         updates.update(status="review")
+    elif job.get("repair_existing"):
+        updates.update(_next_existing(job, parts))
     elif final:
         updates.update(status="joining")
     elif job.get("auto_direct"):
@@ -1419,13 +1434,38 @@ def _inspect_cut(job: dict, parts: list[dict], output: Path) -> dict:
 def _inspect_following_cut(job: dict, parts: list[dict], output: Path) -> None:
     """Check the other end of a replacement without discarding the incoming check."""
     idx = job["segment_index"]
-    if not job.get("retake_only") or idx + 1 >= len(parts):
+    if not (job.get("retake_only") or job.get("repair_existing")) or idx + 1 >= len(parts):
         return
     current, following = parts[idx:idx+2]
     path = media.managed_file(OUTPUTS_DIR, following["file"], media.VIDEO_EXT)
     result = continuity.inspect_following(output, current["frames"], path, following["frames"],
                                           long_take=bool(job.get("long_take")))
     current["continuity"] = sequence.cut_checks(current.get("continuity"), result)
+
+
+def _reuse_cut(job: dict) -> bool:
+    """No changes means no extra encode. Acquire the shared file before its owner can be removed."""
+    if not job.get("repair_existing") or [p["file"] for p in job["segments"]] != job["original_take_files"]:
+        return False
+    with storage_transaction():
+        records = load_json(JOBS_PATH, [])
+        current = next((r for r in records if r["id"] == job["id"]), None)
+        if current != job:
+            return True  # Stop this obsolete worker.
+        parent = next((r for r in records if r["id"] == job["parent_id"]), None)
+        if not parent:
+            return False
+        try:
+            path = media.managed_file(OUTPUTS_DIR, parent["local_file"], media.VIDEO_EXT)
+            if not path.stat().st_size:
+                return False
+        except (OSError, ValueError):
+            return False
+        current.update(status="done", finished=time.time(), local_file=path.name, reused_output=True)
+        if job.get("single_take") and job.get("extend"):
+            current["clip_file"] = job["segments"][0]["file"]
+        save_json(JOBS_PATH, records)
+    return True
 
 
 def _run_sequence(job: dict[str, Any], *, checked: bool = False) -> None:
@@ -1471,7 +1511,7 @@ def _run_sequence(job: dict[str, Any], *, checked: bool = False) -> None:
             job = advanced
             idx = job["segment_index"]
 
-        if job["status"] == "checking_actions":
+        while job["status"] == "checking_actions":
             advanced = _check_actions(job)
             if not advanced or advanced["status"] in ("cancelled", "review"):
                 return
@@ -1487,6 +1527,8 @@ def _run_sequence(job: dict[str, Any], *, checked: bool = False) -> None:
             idx = job["segment_index"]
             checked = True
         if job["status"] == "joining":
+            if _reuse_cut(job):
+                return
             full = sequence.assemble(job, assets)
             fields = {}
             if job.get("single_take"):
@@ -1497,10 +1539,12 @@ def _run_sequence(job: dict[str, Any], *, checked: bool = False) -> None:
             _transition(job, status="done", local_file=full.name, finished=time.time(), **fields)
             return
 
+        if job.get("repair_existing") and job["status"] != "preparing":
+            raise ValueError("当前阶段不允许重拍，请刷新。")
         if not checked:
             _check_series_worker(job, any(assets.get(r["id"], {}).get("kind") == "audio" for r in job["references"]))
         workflow, _, steps, low = sequence.build_workflow(job, assets, COMFY)
-        if idx == 0:
+        if idx == 0 or job.get("repair_existing"):
             _prepare_gpu(load_config(), job["colab_url"], job.get("engine", "enhanced"))
         request_id = str(uuid.uuid4())
         parts = [dict(part) for part in job["segments"]]
@@ -1609,7 +1653,7 @@ def suggest_segment(job_id: str, req: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("请先确认发送本段末尾画面和分镜文字。")
     job = _get_job(job_id)
     index, revision = req.get("segment_index"), req.get("revision")
-    if (not job.get("segmented") or job.get("retake_only") or job.get("status") != "review"
+    if (not job.get("segmented") or job.get("retake_only") or job.get("repair_existing") or job.get("status") != "review"
             or type(index) is not int or index != job["segment_index"]
             or type(revision) is not int or revision != job.get("review_revision", 0)
             or not 0 <= index < len(job["segments"]) - 1):
@@ -1628,6 +1672,76 @@ def suggest_segment(job_id: str, req: dict[str, Any]) -> dict[str, Any]:
     result = direction.suggest_next(job, config)
     result["prompt"] = sequence.validate_part_prompt(job, index+1, result["prompt"], assets)
     return result
+
+
+def _adopt_single(parent: dict, cfg: dict, url: str, assets: dict) -> dict:
+    """Reconstruct an older native H3 take from the exact prompt, seed and ordered references."""
+    if (not parent.get("final_prompt") or type(parent.get("seed")) is not int or parent["seed"] < 0
+            or any(type(parent.get(key)) is not int or parent[key] <= 0 for key in ("width", "height"))
+            or type(parent.get("seconds")) not in (int, float)
+            or not MIN_VIDEO_SECONDS <= parent["seconds"] <= MAX_VIDEO_SECONDS):
+        raise ValueError("旧任务缺少原始拍摄参数，请使用「复核动作」查看画面。")
+    tagged, chosen, task, source = resolve_video_inputs(parent, include_tail=False, index=assets)
+    extension = parent.get("extend") or {}
+    if (task != parent.get("task") or (source or {}).get("id") != extension.get("source_id")
+            or (extension and (not source or parent["engine"] == "lite"
+                               or parent.get("clip_file") == parent["local_file"]))):
+        raise ValueError("无法确认原始素材或新增片段，未发送画面。")
+    if extension.get("context_length") is not None:
+        cfg = dict(cfg, extend=dict(cfg["extend"], context_length=extension["context_length"]))
+    job = sequence.create_job(parent, cfg, url, tagged, chosen, task, source, parent["seconds"],
+                              (parent["width"], parent["height"]), single_prompt=parent["final_prompt"])
+    job.update(cast.job_metadata(chosen))
+    for key in ("project_id", "project_name"):
+        if key in parent:
+            job[key] = parent[key]
+    name = parent.get("clip_file") if extension else parent["local_file"]
+    path = media.managed_file(OUTPUTS_DIR, name, media.VIDEO_EXT)
+    part = job["segments"][0]
+    count = media.validate_video_output(path, part["frames"])
+    if not 1 <= count <= MAX_VIDEO_SECONDS * FPS:
+        raise ValueError("新增片段的实际长度超出自动检查范围。")
+    part.update(file=name, frames=count, seconds=count / FPS, output_frames=count)
+    job.update(parent_id=parent["id"], adopted_single=True)
+    return job
+
+
+def repair_existing(job_id: str, req: dict) -> dict:
+    """Start a separate, bounded pass over selected, already-rendered H3 takes."""
+    parent = _get_job(job_id)
+    cfg = load_config()
+    indices, policy = action_repair.selection(parent, req, cfg)
+    # Never silently reuse an old tunnel, even when it was the last known default.
+    url = _target_url(req, {}) if policy["limit"] else ""
+    assets = {a["id"]: a for a in list_assets()}
+    if parent.get("segmented"):
+        if not parent.get("settings") or "references" not in parent:
+            raise ValueError("原分段任务缺少拍摄设置，请使用「复核动作」查看画面。")
+        job = sequence.fork_plan(parent)
+        job["segments"] = [dict(s) for s in parent["segments"]]
+    else:
+        job = _adopt_single(parent, cfg, url, assets)
+    parts = job["segments"]
+    stamps = []
+    for index, part in enumerate(parts):
+        path = sequence._segment_path(part, index)
+        stamps.append(action_repair.fingerprint(path))
+        if index in indices:
+            part.pop("action_report", None)
+    job.update(colab_url=url, status="checking_actions", segment_index=indices[0], repair_existing=indices,
+               original_take_files=[s["file"] for s in parts], repair_stamps=stamps, force_reupload=True,
+               review=False, action_logic=True, action_review=policy)
+    with storage_transaction():
+        records = load_json(JOBS_PATH, [])
+        current = next((r for r in records if r["id"] == job_id), None)
+        if current != parent or assets != {a["id"]: a for a in load_json(ASSETS_PATH, [])}:
+            raise ValueError("原任务或素材已变化，请刷新后重新确认。")
+        sequence.validate_inputs(job, assets)
+        current["review_revision"] = req["revision"] + 1
+        records.insert(0, job)
+        save_json(JOBS_PATH, records)
+    _start_transfer(job)
+    return job
 
 
 def review_segment(job_id: str, req: dict[str, Any]) -> dict[str, Any]:
@@ -1655,7 +1769,10 @@ def review_segment(job_id: str, req: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("只能审核当前等待确认的分段，或从已完成的任务重拍。")
         assets = {a["id"]: a for a in load_json(ASSETS_PATH, [])}
         current = job["segments"][index]
-        final = index == len(job["segments"]) - 1 or bool(job.get("retake_only"))
+        scan = job.get("repair_existing")
+        final = index == (scan[-1] if scan else len(job["segments"]) - 1) or bool(job.get("retake_only"))
+        if scan and ("next_action_note" in req or "next_prompt" in req):
+            raise ValueError("检查成片时会保留下一段，不能修改其分镜。")
         if "disable_action_review" in req:
             if (req["disable_action_review"] is not True or action != "approve" or final
                     or not action_repair.enabled(job)):
@@ -1698,6 +1815,8 @@ def review_segment(job_id: str, req: dict[str, Any]) -> dict[str, Any]:
                             "pause_after_retake"):
                     job.pop(key, None)
                 job["status"] = "review"
+            elif scan:
+                job.update(_next_existing(job, job["segments"]))
             elif final:
                 if job.get("retake_only"):
                     sequence.validate_inputs(job, assets)
@@ -1713,10 +1832,12 @@ def review_segment(job_id: str, req: dict[str, Any]) -> dict[str, Any]:
             updated = job
         for key in ("review_reason", "review_message", "director_started"):
             updated.pop(key, None)
-        if "colab_url" in req and updated["status"] in ("preparing", "directing"):
+        if "colab_url" in req and updated["status"] in ("preparing", "directing", "checking_actions"):
             url = _target_url(req, {})
             if url != updated["colab_url"]:
                 updated.update(colab_url=url, force_reupload=True)
+        if updated["status"] == "preparing" and not updated.get("colab_url"):
+            raise ValueError("请先填写重拍使用的 Colab 算力地址。")
         if fork:
             # Invalidate duplicate clicks from the same snapshot, even across processes.
             job["review_revision"] = revision + 1
@@ -2037,19 +2158,15 @@ def delete_job(job_id: str, *, forget: bool = False) -> None:
             enhance.check_delete(jobs, "source_job_id", job_id)
         remaining = [j for j in jobs if j["id"] != job_id]
         # Another cut may still use any of these segments or alternate takes.
-        files = sequence.segment_files(target)
-        shared_files = {name for name in (target.get("local_file"), target.get("clip_file")) if name in files}
+        files = sequence.output_files(target)
         for other in remaining:
-            files.difference_update(sequence.segment_files(other))
+            files.difference_update(sequence.output_files(other))
         save_json(JOBS_PATH, remaining)
         post_drafts.remove(job_id)
     transfers.discard(TMP_DIR, job_id)
     if not forget:
         for filename in files:
             (OUTPUTS_DIR / filename).unlink(missing_ok=True)
-        for key in ("local_file", "clip_file"):
-            if target.get(key) and target[key] not in shared_files:
-                (OUTPUTS_DIR / target[key]).unlink(missing_ok=True)
 
 
 def _existing_image_asset(job_id: str, label: str, src: Path) -> dict[str, Any] | None:

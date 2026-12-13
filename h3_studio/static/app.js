@@ -1358,7 +1358,8 @@ function directorName(target) {
 }
 
 function automaticRemaining(job) {
-  if (!job.segments?.length || job.review || job.retake_only || job.stop_after_segment || job.pause_after_retake) return 0;
+  if (!job.segments?.length || job.review || job.retake_only || job.repair_existing ||
+      job.stop_after_segment || job.pause_after_retake) return 0;
   return job.segments.length - job.segment_index - 1;
 }
 
@@ -1439,7 +1440,8 @@ function appendRetry(actions, job, disconnected) {
       : regenerate ? "切换地址会重新生成当前段。如果原地址仍可用，可先重试下载。\n"
       : disconnected ? "原任务可能仍在运行。切换地址会重新生成当前段。\n"
       : job.submission_uncertain ? "无法确认上次是否已提交，重试可能导致重复生成。\n" : "";
-    const operation = job.retake_only ? `只重拍第 ${job.segment_index + 1} 段` : `从第 ${job.segment_index + 1} 段继续`;
+    const operation = job.retake_only || job.repair_existing ? `只重拍第 ${job.segment_index + 1} 段`
+      : `从第 ${job.segment_index + 1} 段继续`;
     const guide = job.match_next ? "将上传下一段的首帧作为结尾参考。" : "";
     const checks = globalThis.studioAutoActions?.reminder(job) || "";
     if (!confirm(`${warning}${operation}将消耗 GPU 算力。${guide}${directorReminder(job)}${checks}\n确定使用以下地址吗？\n${url || job.colab_url}`)) return;
@@ -1803,6 +1805,7 @@ function renderJobs() {
     }
 
     globalThis.studioReview?.addActions(job, actions);
+    globalThis.studioRepairExisting?.addButton(job, actions);
     globalThis.studioActionReview?.addButton(job, actions);
     globalThis.studioEnhance?.addActions(job, actions);
     if (isTraining) globalThis.studioTraining?.addActions(job, actions);

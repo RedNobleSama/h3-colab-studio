@@ -389,6 +389,102 @@ class BrowserWorkflow(unittest.TestCase):
         self.assertEqual(len(self.worker.prompts), 4)
         self.assertFalse(self.errors + self.outside)
 
+    def saved_action_films(self):
+        config.save_config({"rewriter": {"gemini": {"api_key": "offline-only"}}})
+        self.clip(10.25)
+        for name in ("left","center","right","old"):
+            (config.OUTPUTS_DIR / (name + ".mp4")).write_bytes(self.worker.video)
+        cfg = config.load_config()
+        job = dict(id="old", status="done", created=1234, mode="text", engine="enhanced", width=240,
+                   height=240, seconds=10, task="T2VA", local_file="old.mp4", prompt="稳稳接球",
+                   final_prompt="稳稳接球", seed=2, colab_url="https://old.invalid")
+        parts = [dict(file=name + ".mp4", frames=240, seconds=10, seed=i+1, prompt=prompt) for i,(name,prompt)
+                 in enumerate(zip(("left","center","right"), ("拿起包裹","递给同伴","同伴放进箱子")))]
+        media.join_segments([config.OUTPUTS_DIR / part["file"] for part in parts],[240]*3,
+                            config.OUTPUTS_DIR / "whole.mp4",240,240)
+        series = dict(job, id="long", created=1220, segmented=True, review_revision=1, segment_index=2,
+                      seconds=30, local_file="whole.mp4", settings={key:cfg[key] for key in
+                      ("steps","loras","extend","intensity_multipliers")}, fast=True, intensity="off",
+                      segments=parts, references=[], action_logic=False)
+        config.save_json(config.JOBS_PATH, [job,series])
+        return series
+
+    def test_existing_film_auto_repairs_selected_middle_without_replaying_neighbors(self):
+        original = self.saved_action_films()
+        old = (config.OUTPUTS_DIR / "whole.mp4").read_bytes()
+        page = self.open(360)
+        get = page.locator
+        get('.compact-nav [data-pane="jobs"]').click()
+        card = get('[data-job-id="long"]')
+        button = card.get_by_role("button", name="AI 检查与修复")
+        button.click()
+        get("#repairBack").click()
+        self.assertEqual(jobs._get_job("long"), original)
+        button.click()
+        expect(get("#repairBudget")).to_contain_text("最多新增 3 次 GPU")
+        get("#repairToggle").click()
+        expect(get("#repairStart")).to_be_disabled()
+        page.get_by_label("检查第 2 段").check()
+        get("#repairFocus").fill("核对盒子被接稳。")
+        expect(get("#repairBudget")).to_contain_text("最多新增 1 次 GPU")
+        self.assertFalse(get("#repairDialog").evaluate("el => el.scrollWidth > el.clientWidth + 2"))
+        issue = dict(verdict="mismatch", evidence="包裹掉在地上。", fix="接过盒子的人先用双手托稳盒底。", frames=[5,8])
+        good = dict(verdict="no_conflict", evidence="物品留在手里。", fix="", frames=[6,10])
+        with patch.object(rewriter, "_call_gemini", side_effect=[json.dumps(r) for r in (issue,good)]) as ai:
+            with page.expect_request("**/long/action-repair") as submitted:
+                get("#repairStart").click()
+            payload = submitted.value.post_data_json
+            self.assertEqual(payload["revision"],1)
+            self.assertIn("127.0.0.1",payload["colab_url"])
+            self.assertEqual(payload["selection"],[{"index":1,"file":"center.mp4"}])
+            self.assertEqual(payload["action_review_consent"]["shots"],1)
+            expect(get("#repairDialog")).not_to_be_visible()
+            expect(page.get_by_role("button", name="衔接总览")).to_have_count(2, timeout=40000)
+            expect(get(".job-card").first).to_contain_text("AI 动作检查 2 次 · 自动重拍 1 次")
+            self.assertEqual(ai.call_count,2)
+            for call in ai.call_args_list:
+                plan = json.loads(call.args[3][0][1])["plan"]
+                self.assertIn("递给同伴",plan["prompt"])
+                self.assertEqual(plan["review_focus"],"核对盒子被接稳。")
+        self.assertEqual(len(self.worker.prompts),1)
+        done = jobs.list_jobs()[0]
+        self.assertEqual(media.validate_video_output(config.OUTPUTS_DIR / done["local_file"],720,exact=True),720)
+        self.assertEqual(done["segments"][0]["file"],"left.mp4")
+        self.assertEqual(done["segments"][2]["file"],"right.mp4")
+        self.assertEqual(done["segments"][1]["versions"][0]["file"],"center.mp4")
+        self.assertEqual((config.OUTPUTS_DIR / "whole.mp4").read_bytes(),old)
+        self.assertFalse(self.errors + self.outside)
+
+    def test_existing_check_only_review_skip_remaining_and_old_unsegmented(self):
+        self.saved_action_films()
+        page = self.open()
+        get = page.locator
+        get('[data-job-id="long"]').get_by_role("button",name="AI 检查与修复").click()
+        get("#repairLimit").select_option("0")
+        expect(get("#repairWorker")).not_to_be_visible()
+        uncertain = dict(verdict="uncertain", evidence="手部被遮挡。", fix="", frames=[])
+        good = dict(verdict="no_conflict", evidence="动作一致。", fix="", frames=[7,10])
+        with patch.object(rewriter, "_call_gemini", side_effect=[json.dumps(r) for r in (uncertain,good)]) as ai:
+            with page.expect_request("**/long/action-repair") as submitted:
+                get("#repairStart").click()
+            self.assertNotIn("colab_url", submitted.value.post_data_json)
+            page.get_by_role("button",name="审核第 1 段").click()
+            expect(get('[data-review="nextBox"]')).not_to_be_visible()
+            get('[data-review="disableChecks"]').check()
+            expect(get('[data-review="approve"]')).to_have_text("通过并结束检查")
+            get('[data-review="approve"]').click()
+            expect(get(".job-card").first).to_contain_text("成片检查 · 沿用原片")
+            ai.assert_called_once()
+            get('[data-job-id="old"]').get_by_role("button",name="AI 检查与修复").click()
+            expect(get("#repairScope")).to_contain_text("整个镜头")
+            expect(get("#repairScope")).to_contain_text("当前生成配置")
+            get("#repairLimit").select_option("0")
+            get("#repairStart").click()
+            expect(page.get_by_text("成片检查 · 沿用原片",exact=True)).to_have_count(2)
+            self.assertEqual(ai.call_count,2)
+        self.assertFalse(self.worker.prompts)
+        self.assertFalse(self.errors + self.outside)
+
     def test_review_selected_frames_suggestions_and_old_takes_without_submitting(self):
         config.save_config({"rewriter": {"gemini": {"api_key": "offline-only"}}})
         self.clip(4.25)

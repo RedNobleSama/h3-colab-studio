@@ -805,6 +805,46 @@
     <div class="dialog-toasts" role="status"></div>
   </dialog>
 
+  <dialog id="repairDialog" class="studio-dialog media-dialog" aria-labelledby="repairTitle">
+    <div class="modal-header">
+      <h3 id="repairTitle">AI 检查与修复</h3>
+      <button class="btn-icon" id="repairClose" aria-label="关闭自动检查">×</button>
+    </div>
+    <div class="modal-body">
+      <div>
+        <div class="repair-head">
+          <strong id="repairRange">选择检查范围</strong>
+          <button class="btn-link" id="repairToggle">取消全选</button>
+        </div>
+        <div id="repairList" role="group" aria-labelledby="repairRange"></div>
+        <div id="repairScope" class="muted"></div>
+      </div>
+      <label>重点核对什么 <span class="muted">可选，适用于勾选的镜头</span>
+        <input type="text" id="repairFocus" maxlength="180" placeholder="例如，交接时对方托稳盒底后才能松手">
+      </label>
+      <label>发现明确的动作冲突时
+        <select id="repairLimit">
+          <option value="0">只检查，发现问题时暂停</option>
+          <option value="1" selected>改提示词，每段最多重拍 1 次</option>
+          <option value="2">改提示词，每段最多重拍 2 次</option>
+        </select>
+      </label>
+      <label id="repairWorker">重拍使用的 Colab 地址
+        <input id="repairUrl" type="text" autocomplete="off" spellcheck="false" placeholder="填写当前算力地址">
+      </label>
+      <div class="repair-info">
+        <strong id="repairBudget" aria-live="polite"></strong>
+        <div class="muted" id="repairService"></div>
+        <div class="muted">每次发送本段最多 10 帧和拍摄要求，可能计费。重拍后复查，证据不足时暂停。原成片保留。</div>
+      </div>
+    </div>
+    <div class="modal-footer">
+      <span role="alert" id="repairError"></span>
+      <button class="btn btn-ghost" id="repairBack">取消</button>
+      <button class="btn btn-primary" id="repairStart">确认用量并开始</button>
+    </div>
+  </dialog>
+
   <dialog id="interactionDialog" class="studio-dialog media-dialog" aria-labelledby="interactionTitle">
     <div class="modal-header">
       <h3 id="interactionTitle">复核动作</h3>
@@ -1259,6 +1299,7 @@
   <script src="/static/continuity.js"></script>
   <script src="/static/actions.js"></script>
   <script src="/static/auto_actions.js"></script>
+  <script src="/static/repair_existing.js"></script>
   <script src="/static/action_review.js"></script>
   <script src="/static/flow.js"></script>
   <script src="/static/packages.js"></script>

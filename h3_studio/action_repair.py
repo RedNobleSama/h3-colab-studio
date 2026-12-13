@@ -1,10 +1,12 @@
 """One consented vision check per generated take, with bounded, visual-only corrections."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import unicodedata
 from collections.abc import Callable
+from pathlib import Path
 
 from . import action_logic, action_review, config, direction, media, rewriter
 
@@ -43,6 +45,41 @@ def enabled(job: dict) -> bool:
     return bool(policy and not policy.get("disabled"))
 
 
+def selection(job: dict, req: dict, cfg: dict) -> tuple[list[int], dict]:
+    """Bind an opt-in scan to exactly the current selected takes of a completed film."""
+    if (not isinstance(req, dict) or set(req) - {"revision", "selection", "action_review_consent",
+                                               "colab_url", "focus"}
+            or job.get("status") != "done" or job.get("mode") not in ("ref", "text", "frames")
+            or job.get("trial_for") is not None or job.get("engine") not in ("enhanced", "lite")
+            or not job.get("local_file")):
+        raise ValueError("仅支持已完成的 H3 正式视频，请重新选择。")
+    if type(req.get("revision")) is not int or req["revision"] != job.get("review_revision", 0):
+        raise ValueError("任务已更新，请刷新后重新选择。")
+    files = ([part.get("file") for part in job.get("segments", [])] if job.get("segmented") else
+             [job.get("clip_file") if job.get("extend") else job["local_file"]])
+    choices = req.get("selection")
+    if not isinstance(choices, list) or not 1 <= len(choices) <= len(files):
+        raise ValueError("请勾选要检查的片段。")
+    indices = []
+    for item in choices:
+        if (not isinstance(item, dict) or set(item) != {"index", "file"} or type(item["index"]) is not int
+                or not 0 <= item["index"] < len(files) or (indices and item["index"] <= indices[-1])
+                or not files[item["index"]] or files[item["index"]] != item["file"]):
+            raise ValueError("片段或版本已变化，请刷新后重新选择。")
+        indices.append(item["index"])
+    policy = plan(cfg, req.get("action_review_consent"), len(indices))
+    policy.update(checks=[0] * len(files), retakes=[0] * len(files))
+    if focus := action_logic.note(req.get("focus", "")):
+        policy["focus"] = focus
+    return indices, policy
+
+
+def fingerprint(path: Path) -> str:
+    stat = path.stat()
+    info = stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+    return hashlib.sha256(str(info).encode()).hexdigest()
+
+
 def service(cfg: dict, policy: dict) -> dict:
     try:
         if direction.director_target(cfg) == policy["target"]:
@@ -70,6 +107,8 @@ def _context(job: dict, index: int) -> dict:
             context[key] = job[key]
     if take.get("action_note"):
         context["action_note"] = take["action_note"]
+    if focus := job.get("action_review", {}).get("focus"):
+        context["review_focus"] = focus
     if job.get("shot_states"):
         context["start_state"], context["end_state"] = job["shot_states"][index:index+2]
     return context
@@ -85,14 +124,16 @@ def inspect(job: dict, rw: dict, verify: Callable[[], None]) -> dict:
     if type(count) is not int or not 1 <= count <= max_seconds * config.FPS:
         raise ValueError("分段帧数无效。")
 
-    def identity():
-        stat = path.stat()
-        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
-
-    first = identity()
+    first = fingerprint(path)
+    if job.get("repair_existing"):
+        if index not in job["repair_existing"]:
+            raise ReviewChanged("本段未获检查授权。")
+        if (job["original_take_files"][index] == part["file"]
+                and job["repair_stamps"][index] != first):
+            raise ReviewChanged("原版文件已变化，请重新核对画面。")
 
     def guard():
-        if path.is_symlink() or identity() != first:
+        if path.is_symlink() or fingerprint(path) != first:
             raise ReviewChanged("本段文件已变化，请重新核对画面。")
         verify()
 
