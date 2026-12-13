@@ -14,6 +14,13 @@ from PIL import Image, ImageOps
 
 from .config import AUDIO_EXT, FPS, IMAGE_EXT, VIDEO_EXT
 
+# Allow a small discrepancy at the cut, never a long synthetic still.
+_MAX_PAD_FRAMES = FPS // 4
+
+
+class InvalidVideoOutput(ValueError):
+    """The received file could not supply the planned footage."""
+
 
 def ffmpeg_exe() -> str:
     exe = shutil.which("ffmpeg")
@@ -69,6 +76,40 @@ def _rate(value: str | None) -> float:
         return 0.0
 
 
+def _video_duration(path: Path, stream: dict[str, Any]) -> float | None:
+    if seconds := _duration(stream):
+        return seconds
+    # Matroska often stores the end timestamp as a per-track tag instead
+    # of stream.duration. Container duration may include a long audio tail.
+    end = (stream.get("tags") or {}).get("DURATION", "")
+    try:
+        h, m, s = end.split(":")
+        seconds = 3600 * int(h) + 60 * int(m) + float(s) - float(stream.get("start_time", 0))
+        if math.isfinite(seconds) and seconds > 0:
+            return seconds
+    except (AttributeError, TypeError, ValueError):
+        pass
+
+    # Untagged WebM/MKV: inspect presentation times without decoding the film
+    # or keeping every packet in memory. B-frames can arrive out of order.
+    rate = _rate(stream.get("avg_frame_rate")) or _rate(stream.get("r_frame_rate"))
+    first, last = math.inf, -math.inf
+    cmd = [ffprobe_exe(), "-v", "error", "-select_streams", "V:0", "-show_entries",
+           "packet=pts_time,duration_time", "-of", "csv=p=0", str(path)]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as proc:
+        for line in proc.stdout:
+            try:
+                timestamp, length, *_ = line.strip().split(",")
+                start = float(timestamp)
+                duration = float(length) if length != "N/A" else (1 / rate if rate else 0)
+            except ValueError:
+                continue
+            first, last = min(start, first), max(start + duration, last)
+        if proc.wait() == 0 and math.isfinite(last - first) and last > first:
+            return last - first
+    return None
+
+
 def probe_media(path: Path, kind: str, *, timing: bool = False) -> dict[str, Any]:
     info: dict[str, Any] = {"width": None, "height": None, "duration": None, "has_audio": False}
     if kind == "image":
@@ -95,7 +136,7 @@ def probe_media(path: Path, kind: str, *, timing: bool = False) -> dict[str, Any
             info["height"] = stream.get("height")
             if kind == "video":
                 # A longer audio track should not turn into frozen frames at the cut.
-                info["duration"] = _duration(stream) or info["duration"]
+                info["duration"] = _video_duration(path, stream)
                 if timing:
                     nominal = _rate(stream.get("r_frame_rate"))
                     avg = _rate(stream.get("avg_frame_rate"))
@@ -104,6 +145,45 @@ def probe_media(path: Path, kind: str, *, timing: bool = False) -> dict[str, Any
         elif ctype == "audio":
             info["has_audio"] = True
     return info
+
+
+def source_video_frames(path: Path) -> int:
+    """Length at the timeline frame rate, independent of stale asset metadata."""
+    if not path.is_file():
+        return 0
+    try:
+        seconds = probe_media(path, "video").get("duration")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+    return round((seconds or 0) * FPS)
+
+
+def validate_video_output(path: Path, target_frames: int | None = None, *, exact: bool = False) -> int:
+    """Decode a worker result before publication, including on crash recovery."""
+    cmd = [
+        ffmpeg_exe(), "-nostdin", "-v", "error", "-xerror", "-nostats", "-progress", "pipe:1",
+        "-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm,avi",
+        "-threads", "2", "-filter_threads", "1", "-i", str(path),
+        "-map", "0:V:0", "-map", "0:a:0?", "-vf", f"setpts=PTS-STARTPTS,fps={FPS}:eof_action=pass",
+        "-f", "null", "-",
+    ]
+    try:
+        result = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                text=True, timeout=600)
+        actual = int(result.stdout.rpartition("frame=")[2].splitlines()[0])
+    except (subprocess.SubprocessError, ValueError, IndexError) as exc:
+        raise InvalidVideoOutput("视频成品损坏、缺少视频轨道或无法解码，请重试下载。") from exc
+    if actual < 1:
+        raise InvalidVideoOutput("视频成品没有可解码的画面，请重试下载。")
+    if target_frames is not None:
+        if exact and actual != target_frames:
+            raise ValueError(f"成片实际 {actual} 帧，目标 {target_frames} 帧，请重新拼接。")
+        if actual + _MAX_PAD_FRAMES < target_frames:
+            raise InvalidVideoOutput(
+                f"视频实际 {actual} 帧（{actual / FPS:.2f} 秒），目标 {target_frames} 帧"
+                f"（{target_frames / FPS:.2f} 秒）。请先重试下载，若仍不完整请重新生成。"
+            )
+    return actual
 
 
 def make_thumbnail(src_path: Path, kind: str, dest_path: Path, max_side: int = 360) -> bool:
@@ -267,6 +347,16 @@ def make_segment_tail(
     )
 
 
+def segment_video_filter(start: int, end: int, width: int, height: int) -> str:
+    """The timeline's half-open frame range and center crop, shared with cut previews."""
+    return (
+        f"setpts=PTS-STARTPTS,fps={FPS}:eof_action=pass,"
+        f"tpad=stop_mode=clone:stop={_MAX_PAD_FRAMES},trim=start_frame={start}:end_frame={end},setpts=PTS-STARTPTS,"
+        f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+        f"crop={width}:{height},setsar=1,format=yuv420p"
+    )
+
+
 def _encode_segments(
     paths: list[Path], frames: list[int], dest_path: Path, width: int, height: int, *, tail_frames: int | None = None
 ) -> Path:
@@ -295,12 +385,7 @@ def _encode_segments(
         cmd += ["-threads", "1", "-i", str(path)]
         start = max(0, count - tail_frames) if tail_frames else 0
         total_frames += count - start
-        filters.append(
-            f"[{i}:v:0]setpts=PTS-STARTPTS,fps={FPS}:eof_action=pass,"
-            f"tpad=stop_mode=clone:stop={count},trim=start_frame={start}:end_frame={count},setpts=PTS-STARTPTS,"
-            f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-            f"crop={width}:{height},setsar=1,format=yuv420p[v{i}]"
-        )
+        filters.append(f"[{i}:v:0]{segment_video_filter(start, count, width, height)}[v{i}]")
         start_sample = start * 48000 // FPS
         samples = count * 48000 // FPS
         if info["has_audio"]:

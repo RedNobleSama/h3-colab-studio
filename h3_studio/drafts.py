@@ -34,9 +34,13 @@ def _text(value: Any, limit: int = 32000) -> str:
     return value.strip()
 
 
-def _call(rw: dict, instructions: str, data: dict, refs: dict | None = None) -> str:
+def _call(rw: dict, instructions: str, data: dict, refs: dict | None = None,
+          *, frame_task: str | None = None) -> str:
     message = json.dumps(data, ensure_ascii=False) + "\n"
-    parts = rewriter.video_reference_parts(rw, message, refs, h3_sections=False) if refs else [("text", message)]
+    if frame_task and refs:
+        parts = storyboard.frame_parts(rw, message, refs, frame_task)
+    else:
+        parts = rewriter.video_reference_parts(rw, message, refs, h3_sections=False) if refs else [("text", message)]
     provider = rw["provider"]
     call = rewriter._call_openai if provider == "openai" else rewriter._call_gemini
     raw = call(rw[provider], rw, _BASE + "\n" + instructions, parts, max_tokens=3072)
@@ -102,7 +106,9 @@ def _retake(rw: dict, req: dict) -> dict:
     seconds = req.get("seconds")
     if not current or type(seconds) not in (float, int) or not 0 < seconds <= 150:
         raise ValueError("没有可用的重拍提示词或时长。")
-    raw = _call(rw, _REVISE, {"original": original, "draft": current, "seconds": seconds})
+    options = storyboard.continuity_options(req)
+    raw = _call(rw, _REVISE + storyboard.continuity_instructions(options),
+                {"original": original, "draft": current, "seconds": seconds, **options})
     return {"prompt": direction._validate(raw, current)}
 
 
@@ -139,6 +145,15 @@ def _creative(rw: dict, req: dict) -> dict:
     framing = ("For I2VA picture 1 starts the film. For L2VA picture 1 ends it. "
                "For FL2VA picture 1 starts and picture 2 ends it. In extensions, "
                "continue from the last supplied picture without repeating prior action. ")
+    frame_task = task if plan and task in storyboard.FRAME_TASKS else None
+    if frame_task:
+        framing = storyboard.FRAME_RULES + "The preceding cut is added at render time and is not attached. "
+        if kind != "segment":
+            data["schedule"] = [storyboard.frame_roles(task, n, len(plan)) for n in range(len(plan))]
+    if plan:
+        options = storyboard.continuity_options(req)
+        data.update(options)
+        framing += storyboard.continuity_instructions(options)
     if kind in ("segment", "shared"):
         counts = storyboard.numbered_references(
             task, {label: len(refs.get(k, [])) for k, label in rewriter.LABEL.items()})
@@ -151,6 +166,9 @@ def _creative(rw: dict, req: dict) -> dict:
                 raise ValueError("分镜序号无效，请重新分镜。")
             data.update(shot=index + 1, total=len(plan), shot_seconds=plan[index] / config.FPS,
                         previous=_text(req.get("previous", "")), following=_text(req.get("following", "")))
+            if frame_task:
+                data.update(storyboard.frame_roles(task, index, len(plan)))
+            storyboard.validate_references(data["draft"], index + 1, counts, continuing=extending or index > 0)
             instructions = (_REVISE + "\n" if data["draft"] else "Write just this shot in Simplified Chinese. ")
             instructions += ("Bridge the preceding and following actions without repeating them. "
                              "Conclude only on the last shot. Never introduce any new labels. ")
@@ -159,7 +177,7 @@ def _creative(rw: dict, req: dict) -> dict:
             instructions = ("Write one compact Simplified Chinese shared prompt for the entire film, "
                             "anchoring its subject, wardrobe, setting, lighting, camera and continuous "
                             "action arc. Avoid prescribing repeated actions. Never add media labels. ")
-        raw = _call(rw, framing + instructions + "No @ tags. Plain text only.", data, refs)
+        raw = _call(rw, framing + instructions + "No @ tags. Plain text only.", data, refs, frame_task=frame_task)
         if data["draft"]:
             raw = direction._validate(raw, data["draft"])
         elif _LABEL.search(raw) or raw.startswith("{"):
@@ -190,7 +208,7 @@ def _creative(rw: dict, req: dict) -> dict:
         instructions += "Return one line of plain text."
     else:
         instructions += f'Return JSON with one key "lines" containing exactly {count} distinct single-line strings.'
-    raw = _call(rw, framing + instructions, data, refs)
+    raw = _call(rw, framing + instructions, data, refs, frame_task=frame_task)
     lines = _parse(raw).get("lines") if count > 1 else [raw]
     if not isinstance(lines, list) or len(lines) != count:
         raise ValueError(f"AI 没有返回所需的 {count} 条描述，请重试。")

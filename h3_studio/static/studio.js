@@ -35,13 +35,23 @@ globalThis.studioUI = (() => {
     $("workerOpen").title = info?.gpu || error || "设置算力地址和口令";
   }
 
+  function promptSource() {
+    const source = activePrompt();
+    const label = source === "storyboard" ? "分镜" : source === "promptInput" ? "主描述"
+      : state.segmented ? "共用提示词" : "最终提示词";
+    const button = $("promptSource");
+    button.textContent = source === "promptInput" && !$("promptInput").value.trim() ? "填写主描述" : "使用" + label + " · 编辑";
+    button.title = source === "finalPromptInput" ? "清空" + label + "后改用主描述" : "前往编辑" + label;
+  }
+
   function storyHint() {
+    promptSource();
     const hint = $("beatHint");
     hint.classList.toggle("hidden", !state.segmented);
     if (!state.segmented) return;
     const count = segmentCount(clampSeconds($("secondsNumberInput").value || $("secondsInput").value));
     const segments = state.storyboard?.segments;
-    const shared = !state.rewriteSource && $("finalPromptInput").value.trim();
+    const shared = activePrompt() === "finalPromptInput";
     const beats = segments ? segments.map(s => s.prompt.trim()) : shared ? [] : storyBeats($("promptInput").value, count);
     const duplicate = beats.some((s, i) => s && s === beats[i - 1]);
     const missing = beats.filter(Boolean).length < count;
@@ -66,9 +76,22 @@ globalThis.studioUI = (() => {
     const aspect = $(img ? "imgAspectInput" : "aspectInput").value;
     const format = aspect === "auto" ? "自动画幅" : aspect;
     const count = segmentCount(seconds);
+    const review = $("reviewInput").checked ? "逐段审核" : $("reviewWarningInput").checked ? "异常时暂停" : "";
+    const shot = $("longTakeInput").checked && "长镜头";
+    const director = $("autoDirectInput").checked && "AI 导演";
+    const options = state.segmented ? [review, shot, director] : [];
     $("submitSummary").textContent = img
       ? [IMAGE_ENGINES[imageEngine()].label, format, usingSD() ? `${$("sdCountInput").value || 1} 张` : $("imgSizeInput").value].join(" · ")
-      : [`${seconds} 秒`, format, $("resInput").value, state.segmented && $("reviewInput").checked ? "逐段审核" : ""].filter(Boolean).join(" · ");
+      : [`${seconds} 秒`, format, $("resInput").value, ...options].filter(Boolean).join(" · ");
+    if (state.segmented) {
+      $("reviewHint").textContent = $("reviewInput").checked ? "每段完成后暂停，可核对画面、重拍或确认继续。"
+        : $("reviewWarningInput").checked ? "本地检测到疑似卡帧、循环或跨段重复时暂停，等你核对后再继续。"
+        : "各段自动接续。疑似卡帧或重复时只提醒，不会自动重拍。";
+      $("directorCalls").textContent = `最多额外调用 ${count - 1} 次 AI`;
+      $("continuitySummary").textContent = [
+        shot, $("continuityNotes").value.trim() && "已填要求", director
+      ].filter(Boolean).join(" · ");
+    }
     document.querySelectorAll("[data-duration]").forEach(button => {
       const active = +button.dataset.duration === seconds;
       button.classList.toggle("active", active);
@@ -164,6 +187,13 @@ globalThis.studioUI = (() => {
   }
 
   function init() {
+    $("promptSource").onclick = () => {
+      const source = activePrompt();
+      if (source === "finalPromptInput") $("finalPromptDetails").open = true;
+      const target = source === "storyboard" ? $("storyboardList").children[0]?.querySelector("textarea") : $(source);
+      target?.focus();
+      target?.scrollIntoView?.({block: "center"});
+    };
     for (const id of ["project", "guide"]) $(id + "Open").onclick = () => $(id + "Dialog").showModal();
     $("projectName").oninput = project;
     $("workerOpen").onclick = () => connect();
@@ -210,5 +240,5 @@ globalThis.studioUI = (() => {
     };
     pane("composer");
   }
-  return {init, refresh, connection, project, settings, pane, connect, storyHint};
+  return {init, refresh, connection, project, settings, pane, connect, storyHint, promptSource};
 })();

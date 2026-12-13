@@ -14,6 +14,7 @@ from typing import Any
 
 from PIL import Image, ImageOps
 
+from . import USER_AGENT
 from .config import (DEFAULT_STATS, GUIDES_CACHE_DIR, GUIDES_DIR, STATS_PATH, load_json,
                      openai_binding, save_json, storage_transaction)
 from .media import extract_sparse_frames, pad_square
@@ -113,7 +114,7 @@ def sync_official_guides(force: bool = False) -> dict[str, Any]:
             continue
         url = f"{HF_GUIDE_BASE}/{filename}"
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "H3-Colab-Studio/0.1"})
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
             with urllib.request.urlopen(req, timeout=30) as resp:
                 data = resp.read()
             dest.write_bytes(data)
@@ -195,31 +196,61 @@ CHARACTER_DIRECTION = (
 )
 
 
-def _character_direction(item: dict[str, Any]) -> str:
-    # The name is a local library label. Only appearance notes go to the models.
-    detail = item.get("character_profile", {}).get("description")
-    n = item.get("subject", 1)
-    direction = CHARACTER_DIRECTION if n == 1 else (
+def _identity_line(n: int) -> str:
+    return CHARACTER_DIRECTION if n == 1 else (
         f"Match <Subject {n}> to <Picture {n}>. Keep this person's identity distinct from the other subjects."
     )
+
+
+_LEAD_LABEL = " This is <Subject 1>."
+_DETAILS = " Key appearance details to retain: "
+_IDENTITIES = tuple(_identity_line(n) for n in (1, 2, 3))
+
+
+def _character_direction(item: dict[str, Any], n: int, *, multiple: bool = False) -> str:
+    # The name is a local library label. Only appearance notes go to the models.
+    detail = item.get("character_profile", {}).get("description")
+    direction = _identity_line(n)
     if item.get("supplements"):
         direction += f" For <Subject {n}> use " + ", ".join(item["supplements"]) + "."
-    return direction + (f" Key appearance details to retain: {detail}" if detail else "")
+    elif multiple and n == 1:
+        direction += _LEAD_LABEL
+    return direction + (_DETAILS + detail if detail else "")
+
+
+def _remove_identity(line: str, current: list[str]) -> str:
+    content = line.lstrip()
+    if not content.startswith(_IDENTITIES):
+        return line
+    # An edit can move the dialogue onto the same line as a frozen identity
+    # instruction. Strip that exact instruction, preserving the appended text.
+    for cue in current:
+        if content.startswith(cue):
+            tail = content[len(cue):]
+            # A shorter current profile can itself be a prefix of a stale one.
+            if _DETAILS in cue and not re.search(r'<d>|[“「"]', tail, re.I):
+                break
+            if tail.strip() and not tail.startswith((_DETAILS, _LEAD_LABEL, " For <Subject ")):
+                return tail.lstrip()
+    # A previous cast or profile can leave behind stale picture/voice labels.
+    identity = next(prefix for prefix in _IDENTITIES if content.startswith(prefix))
+    tail = content[len(identity):].removeprefix(_LEAD_LABEL)
+    return "" if tail.startswith((_DETAILS, " For <Subject ")) else tail.lstrip()
 
 
 def with_character_reference(text: str, chosen: dict[str, list[dict[str, Any]]]) -> str:
     """Apply the same identity guidance to plain prompts and edited H3 sections."""
     if not chosen.get("image") or not chosen["image"][0].get("character"):
         return text
-    direction = "\n".join(_character_direction(item) for item in chosen["image"] if item.get("character"))
-    # Replace only generated guidance lines, keeping the user's shot descriptions.
-    text = re.sub(r"(?m)^" + re.escape(CHARACTER_DIRECTION) +
-                  r"(?: For <Subject 1> use [^\r\n]*| Key appearance details to retain: [^\r\n]*)?\r?\n?"
-                  r"(?:Match <Subject [23]> to <Picture [23]>\. Keep this person's identity distinct[^\r\n]*\r?\n?)*",
-                  "", text, count=1)
-    section = re.search(r"(?im)^retention_analysis:[ \t]*\r?\n", text)
+    people = [(i, item) for i, item in enumerate(chosen["image"], 1) if item.get("character")]
+    directions = [_character_direction(item, i, multiple=len(people) > 1) for i, item in people]
+    # Older drafts and repeated edits may contain several separate generated
+    # lines, including co-stars after a blank line or a user-written sentence.
+    text = re.sub(r"(?im)^([ \t]*retention_analysis:)[ \t]*(?=\S)", r"\1\n", text, count=1)
+    text = "".join(_remove_identity(line, directions) for line in text.splitlines(keepends=True))
+    section = re.search(r"(?im)^[ \t]*retention_analysis:[ \t]*\r?\n", text)
     pos = section.end() if section else 0
-    return text[:pos] + direction + "\n" + text[pos:]
+    return text[:pos] + "\n".join(directions) + "\n" + text[pos:]
 
 
 def continuation_prompt(text: str, frame_number: int) -> str:
@@ -283,7 +314,7 @@ def _http_json(url: str, payload: dict[str, Any] | None = None, headers: dict[st
         url,
         data=data,
         method="POST" if data is not None else "GET",
-        headers={"Content-Type": "application/json", "User-Agent": "H3-Colab-Studio/0.1"},
+        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
     )
     for name, value in (headers or {}).items():
         req.add_unredirected_header(name, value)
@@ -327,7 +358,8 @@ def _openai_endpoint(base_url: str) -> str:
     return base if base.endswith("/chat/completions") else base + "/chat/completions"
 
 
-def _call_gemini(gm: dict[str, Any], rw: dict[str, Any], system: str, parts: list[tuple[str, Any]], max_tokens: int | None = None) -> str:
+def _call_gemini(gm: dict[str, Any], rw: dict[str, Any], system: str, parts: list[tuple[str, Any]],
+                 max_tokens: int | None = None, *, automatic: bool = False) -> str:
     if not gm.get("api_key"):
         raise ValueError("尚未配置 Gemini API Key，请在「设置」中填写。")
     model = (gm.get("model") or "gemini-2.5-flash").strip()
@@ -349,8 +381,11 @@ def _call_gemini(gm: dict[str, Any], rw: dict[str, Any], system: str, parts: lis
         f"{GEMINI_BASE}/models/{urllib.parse.quote(model)}:generateContent",
         payload,
         {"x-goog-api-key": gm["api_key"]},
+        **({"retries": 0} if automatic else {}),
     )
     try:
+        if automatic and out["candidates"][0].get("finishReason", "STOP") != "STOP":
+            raise ValueError("AI 导演未返回完整分镜。")
         return "".join(
             p.get("text", "") for p in out["candidates"][0]["content"]["parts"] if not p.get("thought")
         ).strip()
@@ -358,7 +393,8 @@ def _call_gemini(gm: dict[str, Any], rw: dict[str, Any], system: str, parts: lis
         raise RuntimeError("Gemini 未返回文本：" + json.dumps(out, ensure_ascii=False)[:400]) from exc
 
 
-def _call_openai(oa: dict[str, Any], rw: dict[str, Any], system: str, parts: list[tuple[str, Any]], max_tokens: int | None = None) -> str:
+def _call_openai(oa: dict[str, Any], rw: dict[str, Any], system: str, parts: list[tuple[str, Any]],
+                 max_tokens: int | None = None, *, automatic: bool = False) -> str:
     endpoint = _openai_endpoint(oa.get("base_url", ""))
     url = urllib.parse.urlsplit(endpoint)
     deepseek = url.scheme == "https" and url.netloc.lower() in ("api.deepseek.com", "api.deepseek.com:443")
@@ -387,8 +423,10 @@ def _call_openai(oa: dict[str, Any], rw: dict[str, Any], system: str, parts: lis
     if deepseek and model in _DEEPSEEK_FLASH:
         payload["thinking"] = {"type": "disabled"}
     headers = {"Authorization": "Bearer " + oa["api_key"]} if oa.get("api_key") else {}
-    out = _http_json(endpoint, payload, headers)
+    out = _http_json(endpoint, payload, headers, **({"retries": 0} if automatic else {}))
     try:
+        if automatic and out["choices"][0].get("finish_reason", "stop") != "stop":
+            raise ValueError("AI 导演未返回完整分镜。")
         text = out["choices"][0]["message"]["content"]
     except (KeyError, IndexError, TypeError) as exc:
         raise RuntimeError("OpenAI 接口未返回内容：" + json.dumps(out, ensure_ascii=False)[:400]) from exc
@@ -412,7 +450,7 @@ def video_reference_parts(
             label = f"<{LABEL[kind]} {idx}>"
             text += f"{CHINESE_NAME[kind]}{idx} / reference {kind} {idx}: {label}."
             if kind == "image" and item.get("character"):
-                text += f" {_character_direction(item)}\n"
+                text += f" {_character_direction(item, idx)}\n"
                 if h3_sections:
                     text += (f"Define this person as <Subject {idx}> in subject_definitions "
                              f"and link them to <Picture {idx}> in retention_analysis for every clip. ")

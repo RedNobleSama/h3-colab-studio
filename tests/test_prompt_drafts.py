@@ -85,6 +85,49 @@ class TestDrafts(StudioTestCase):
                 self.write("batch", count=count)
         self.http.assert_not_called()
 
+    def test_keyframed_shot_uses_rendered_slots_and_unnumbered_endpoint(self):
+        assets = {}
+        for key, color in (("first_id", "red"), ("last_id", "blue")):
+            path = self.data_dir / (key + ".png")
+            Image.new("RGB", (32, 32), color).save(path)
+            assets[key] = jobs.add_asset_file(path)["id"]
+        req = dict(mode="frames", seconds=30, segmented=True, **assets)
+        with self.assertRaisesRegex(ValueError, "不存在的素材"):
+            self.write("segment", index=0, text="Open with <Picture 2>.", **req)
+        self.http.assert_not_called()
+        for i in range(3):
+            with self.subTest(index=i):
+                line = "Match <Picture 2>." if i else "Match <Picture 1>."
+                self.answer(line)
+                self.write("segment", index=i, text=line, **req)
+                payload = self.http.call_args.args[1]
+                parts = payload["contents"][0]["parts"]
+                instructions = payload["system_instruction"]["parts"][0]["text"]
+                self.assertIn("actual preceding cut", instructions)
+                self.assertNotIn("picture 2 ends it", instructions)
+                shot = json.loads(parts[0]["text"].splitlines()[0])
+                self.assertEqual(shot["task"], "Ref2VA" if i else "I2VA")
+                self.assertEqual(shot["first_frame"], None if i else "<Picture 1>")
+                self.assertEqual(shot["continuation_frame"], "<Picture 2>" if i else None)
+                self.assertEqual(shot["last_frame"], "ending image" if i == 2 else None)
+                self.assertIn("reference image 1: <Picture 1>", parts[0]["text"])
+                self.assertIn("unnumbered", parts[2]["text"])
+                self.assertEqual(sum("inline_data" in part for part in parts), 2)
+        self.answer("Move towards the ending.")
+        for key in assets:
+            self.write("segment", index=2, **dict(req, **{key: None}))
+            parts = self.http.call_args.args[1]["contents"][0]["parts"]
+            shot = json.loads(parts[0]["text"].splitlines()[0])
+            self.assertEqual(shot["last_frame"], "<Picture 1>" if key == "first_id" else None)
+            self.assertEqual(shot["continuation_frame"], "<Picture 2>")
+            self.assertEqual(sum("inline_data" in part for part in parts), 1)
+        self.answer("从桥的一端走向另一端。")
+        self.write("shared", **req)
+        parts = self.http.call_args.args[1]["contents"][0]["parts"]
+        schedule = json.loads(parts[0]["text"].splitlines()[0])["schedule"]
+        self.assertEqual([s["last_frame"] for s in schedule], [None, None, "ending image"])
+        self.assertIn("unnumbered", parts[2]["text"])
+
     def test_sd_description_can_be_used_as_a_positive_prompt(self):
         photo = self.data_dir / "flower.png"
         Image.new("RGB", (64, 48), "green").save(photo)

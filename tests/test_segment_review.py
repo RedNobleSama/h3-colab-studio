@@ -28,6 +28,7 @@ class TestSegmentReview(StudioTestCase):
         self.remote.upload_file.side_effect = lambda url, path, remote_name, **kw: remote_name
         self.remote.download_view.side_effect = lambda url, info, dest: dest.write_bytes(dest.name.encode())
         mock(jobs, "probe_media", return_value={"width": 480})
+        mock(media, "validate_video_output")
         mock(media, "ffmpeg_exe")
         mock(media, "ffprobe_exe")
         mock(media, "extract_last_frame")

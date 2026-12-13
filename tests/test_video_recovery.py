@@ -13,13 +13,13 @@ from tests.studio_test_case import StudioTestCase
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires ffmpeg and ffprobe")
 class TestVideoRecovery(StudioTestCase):
     @staticmethod
-    def _make_clip(path: Path, color: str, size: int, *, audio: bool) -> None:
+    def _make_clip(path: Path, color: str, size: int, *, audio: bool, seconds: int = 1) -> None:
         command = [
             "ffmpeg", "-nostdin", "-loglevel", "error",
-            "-f", "lavfi", "-i", f"color=c={color}:s={size}x{size}:r=24:d=1",
+            "-f", "lavfi", "-i", f"color=c={color}:s={size}x{size}:r=24:d={seconds}",
         ]
         if audio:
-            command += ["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1", "-c:a", "aac"]
+            command += ["-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=48000:duration={seconds}", "-c:a", "aac"]
         command += ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(path)]
         subprocess.run(command, check=True, timeout=10)
 
@@ -27,7 +27,7 @@ class TestVideoRecovery(StudioTestCase):
         source = self.data_dir / "source.mp4"
         extension = self.data_dir / "extension.mp4"
         self._make_clip(source, "blue", 96, audio=False)
-        self._make_clip(extension, "green", 480, audio=True)
+        self._make_clip(extension, "green", 480, audio=True, seconds=4)
         asset = jobs.add_asset_file(source)
         self.assertFalse(asset["has_audio"])
 
@@ -49,6 +49,7 @@ class TestVideoRecovery(StudioTestCase):
                 "colab_url": "https://worker.invalid",
                 "mode": "ref",
                 "prompt": "Continue the scene.",
+                "seconds": 4,
                 "tray": [{"id": asset["id"], "extend": True}],
                 "aspect": "auto",
                 "resolution": "480p",
@@ -72,7 +73,7 @@ class TestVideoRecovery(StudioTestCase):
         full = jobs.OUTPUTS_DIR / result["local_file"]
         self.assertNotEqual(full, clip)
         self.assertEqual(clip.read_bytes(), extension.read_bytes())
-        for path, expected_seconds in ((clip, 1.0), (full, 2.0)):
+        for path, expected_seconds in ((clip, 4.0), (full, 5.0)):
             with self.subTest(output=path.name):
                 metadata = media.probe_media(path, "video")
                 self.assertEqual((metadata["width"], metadata["height"]), (480, 480))

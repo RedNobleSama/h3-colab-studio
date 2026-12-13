@@ -127,7 +127,7 @@ def _video(path: Path, params: dict, folder: Path) -> tuple[Path, dict]:
     return path, info
 
 
-def _submit(url: str, cfg: dict, params: dict, video: Path, audio: Path | None) -> str:
+def _prepare_workflow(url: str, cfg: dict, params: dict, video: Path, audio: Path | None) -> dict:
     from . import enhance_graph, jobs
     if (urlsplit(url).hostname or "").endswith(".trycloudflare.com"):
         if any(p and p.stat().st_size > 95 * 1024**2 for p in (video, audio)):
@@ -151,13 +151,7 @@ def _submit(url: str, cfg: dict, params: dict, video: Path, audio: Path | None) 
         if path and COMFY.upload_file(url, path, remote_name=name, force=True) != name:
             raise ComfyError("算力端返回的素材名不一致，已停止提交。")
     jobs._prepare_gpu(cfg, url, "ai_enhance")
-    try:
-        pid = COMFY.queue_prompt(url, graph, MONITOR.client_id)
-        if not re.fullmatch("[A-Za-z0-9_-]{1,128}", pid):
-            raise ValueError("无法识别远程任务编号。")
-        return pid
-    except Exception as exc:
-        raise ComfyError(f"视频增强提交未确认，请先核对远端队列，勿重复提交。{exc}") from exc
+    return graph
 
 
 def submit(req: dict) -> dict:
@@ -193,15 +187,11 @@ def submit(req: dict) -> dict:
                                       "srt": "" if audio else previous.get("srt", "")}
         if not job.get("prompt") and not job.get("final_prompt"):
             job["prompt"] = params["source_name"]
-        pid = _submit(url, cfg, params, video, audio)
-        job.update(id=pid, colab_url=url, created=time.time(), mode="enhance", kind="video", engine="ai_enhance",
-                   task="AI 视频增强", enhancement=params, status="queued", width=w, height=h,
+        graph = _prepare_workflow(url, cfg, params, video, audio)
+        job.update(colab_url=url, created=time.time(), mode="enhance", kind="video", engine="ai_enhance",
+                   task="AI 视频增强", enhancement=params, width=w, height=h,
                    seconds=round(info["duration"], 6), fps=info["fps"] * (2 if params["rife"] else 1))
-        try:
-            jobs._record_job(job)
-        except Exception as exc:
-            raise ComfyError(f"增强已提交（{pid}），本地记录失败，请先核对远端队列。") from exc
-        return job
+        return jobs._queue_single(job, graph, COMFY)
 
 
 def progress(job: dict, snapshot: dict | None) -> dict:

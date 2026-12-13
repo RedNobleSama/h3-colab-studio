@@ -52,7 +52,8 @@ class TestSegmentFrames(StudioTestCase):
 
     def test_submission_checks_end_guide_and_protects_both_assets(self):
         job = jobs.submit_video_job(self.req)
-        self.client.ensure_end_guide.assert_called_once_with(URL)
+        self.client.ensure_video_support.assert_called_once_with(
+            URL, job["settings"], initial_task="I2VA", end_guide=True, audio=False, intensity="off")
         self.assertEqual(job["task"], "FL2VA")
         self.assertEqual((job["first_id"], job["last_id"]), ("start", "end"))
         self.client.upload_file.assert_called_once()

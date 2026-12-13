@@ -165,6 +165,7 @@ test("续写前列明端点、发送内容及费用，可取消；调用只指�
   assert.equal(dialog.open, true);
   assert.deepEqual(calls, [{
     url: "/api/jobs/sample/suggest-next", provider: "openai", base_url: "http://localhost:8000/v1/",
+    expected_model: "vision-test",
     consent: true, file: "旧版 1.mp4", segment_index: 0, revision: 7, next_prompt: "keep the light low",
   }]);
   assert.equal(field("next").value, suggestion);
@@ -339,4 +340,149 @@ test("写重拍词失败或取消时保留手稿，找回旧版时不可改写",
   restore.button.onclick();
   assert.equal(restore.field("writeRetake").hidden, true);
   await restore.field("writeRetake").onclick();
+});
+
+test("待审核时按剪辑点显示衔接画面，换版本、读图失败和关闭不会串图", () => {
+  const { button, field, calls, dialog } = setup({ id: "clip-1", segment_index: 1, segments: [
+    { seconds: 8, file: "a.mp4", prompt: "enter" },
+    { seconds: 7, file: "b.mp4", prompt: "exit", versions: [{ file: "旧版 &1.mp4", prompt: "old" }] },
+  ] });
+  button.onclick();
+  const strip = field("cuts");
+  assert.equal(strip.hidden, false);
+  const root = "/api/jobs/clip-1/cut-preview?index=1&file=";
+  const sources = () => strip.children.map(el => el.children[0].src);
+  assert.deepEqual(sources(), ["previous", "start", "end"].map(k => root + "b.mp4&slot=" + k));
+  const [previous, start, end] = strip.children;
+  start.children[0].onload();
+  start.onclick();
+  assert.equal(field("video").hidden, true);
+  assert.match(start.children[1].textContent, /返回视频/);
+  start.onclick();
+  assert.equal(field("video").hidden, false);
+  previous.children[0].onerror();
+  assert.equal(previous.disabled, true);
+  assert.match(previous.children[1].textContent, /不可用/);
+  start.onclick();
+  field("version").value = "1";
+  field("version").onchange();
+  assert.equal(field("video").hidden, false);
+  assert.deepEqual(sources(), ["previous", "start", "end"].map(k =>
+    root + encodeURIComponent("旧版 &1.mp4") + "&slot=" + k));
+  end.children[0].onerror();
+  assert.equal(strip.children[2].children[1].textContent, "本段结尾");
+  assert.equal(calls.length, 0);
+  dialog.close();
+  assert.equal(strip.children.length, 0);
+});
+
+test("首段仅延伸时展示原片结尾，已完成或待恢复的任务不请求对照图", () => {
+  for (const [job, count] of [[{}, 2], [{ extend: { source_id: "asset" } }, 3], [{ status: "done" }, 0],
+    [{ status: "error", segments: [{ seconds: 8, versions: [{ file: "take.mp4", prompt: "old" }] }] }, 0]]) {
+    const { button, field } = setup(job);
+    button.onclick();
+    assert.equal(field("cuts").hidden, count === 0);
+    assert.equal(field("cuts").children.length, count);
+    if (job.extend) assert.equal(field("cuts").children[0].children[1].textContent, "原片结尾");
+  }
+});
+
+const director = {
+  auto_direct: true, review: false, review_on_warning: true, review_reason: "warning",
+  director_target: {provider: "openai", model: "scene-test", base_url: "https://vision.invalid/v1"},
+  long_take: true, continuity_notes: "Red coat",
+};
+
+test("异常暂停后明确说明余下段数、算力与 AI 发送内容，重拍只重做本段", async () => {
+  const { button, field, calls, ctx } = setup({ ...director, review_message: "<b>疑似循环</b>", segments: [
+    { seconds: 8, file: "a.mp4", prompt: "enter" }, { seconds: 8, prompt: "wave" }, { seconds: 8, prompt: "exit" },
+  ] });
+  button.onclick();
+  assert.equal(field("reason").textContent, "<b>疑似循环</b>");
+  assert.equal(field("reason").innerHTML, undefined);
+  assert.equal(field("director").hidden, false);
+  assert.equal(field("skip").checked, false);
+  assert.match(field("approve").textContent, /恢复自动/);
+  let message;
+  ctx.confirm = text => { message = text; return false; };
+  await field("approve").onclick();
+  for (const info of ["剩余 2 段", "GPU", "最多调用 2 次", "scene-test", "https://vision.invalid/v1",
+    "3 帧", "可能收费", "连续镜头设置", "连续性要点"]) assert.ok(message.includes(info), info);
+  await field("retake").onclick();
+  assert.match(message, /重拍第 1 段.*暂停等待审核/);
+  assert.doesNotMatch(message, /剩余|AI 导演/);
+  assert.equal(calls.length, 0);
+  ctx.confirm = () => true;
+  await field("approve").onclick();
+  assert.equal(calls[0].keep_next_prompt, undefined);
+  assert.equal(calls[0].disable_director, undefined);
+});
+
+test("导演失败默认保留原稿，明确取消跳过才重试，也能关闭后续自动续写", async () => {
+  for (const action of ["keep", "retry", "disable"]) {
+    const { button, field, ctx, calls } = setup({ ...director, review_reason: "director_error" });
+    let message;
+    ctx.confirm = text => { message = text; return true; };
+    button.onclick();
+    assert.equal(field("skip").checked, true);
+    if (action === "retry") {
+      field("skip").checked = false;
+      field("skip").onchange();
+    }
+    if (action === "disable") {
+      field("disableDirector").checked = true;
+      field("disableDirector").onchange();
+      assert.equal(field("skip").disabled, true);
+    }
+    await field("approve").onclick();
+    assert.equal(calls[0].keep_next_prompt, action !== "retry");
+    assert.equal(calls[0].disable_director, action === "disable" ? true : undefined);
+    assert.equal(message.includes("可能收费"), action === "retry");
+    assert.equal(calls[0].director_target, undefined);
+  }
+});
+
+test("手改或手动 AI 续写会保护草稿并跳过本次自动导演，即使返回内容等同原稿", async () => {
+  for (const mode of ["edit", "manual"]) {
+    const { button, field, ctx, calls } = setup(director);
+    configure(ctx);
+    button.onclick();
+    if (mode === "edit") {
+      field("next").value = "pink sky";
+      field("next").oninput();
+      assert.equal(field("skip").checked, true);
+      field("reset").onclick();
+      assert.equal(field("skip").checked, false);
+      field("next").value = "pink sky";
+      field("next").oninput();
+    } else {
+      const api = ctx.api;
+      ctx.api = async (url, opts) => { await api(url, opts); return { prompt: "sunset" }; };
+      ctx.confirm = message => { assert.match(message, /连续镜头设置、连续性要点/); return true; };
+      await field("suggest").onclick();
+    }
+    assert.equal(field("skip").checked, true);
+    assert.equal(field("skip").disabled, true);
+    ctx.confirm = message => { assert.match(message, /跳过本次/); return true; };
+    await field("approve").onclick();
+    assert.equal(calls.at(-1).keep_next_prompt, true);
+    assert.equal(calls.at(-1).next_prompt, mode === "edit" ? "pink sky" : undefined);
+  }
+});
+
+test("连续性设置随重拍词传给改写服务，末段通过只做本地拼接", async () => {
+  const { button, field, ctx, calls } = setup({ ...director, segment_index: 1 });
+  ctx.studioWriter = { request({ read, disclosure }) {
+    assert.equal(read().long_take, true);
+    assert.equal(read().continuity_notes, director.continuity_notes);
+    assert.match(disclosure, /连续镜头设置、连续性要点/);
+  } };
+  button.onclick();
+  assert.equal(field("director").hidden, true);
+  await field("writeRetake").onclick();
+  ctx.confirm = () => assert.fail("No external calls after last clip");
+  await field("approve").onclick();
+  assert.equal(calls[0].keep_next_prompt, undefined);
+  assert.equal(calls[0].disable_director, undefined);
+  assert.equal(calls[0].colab_url, undefined);
 });

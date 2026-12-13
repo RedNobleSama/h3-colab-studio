@@ -106,6 +106,35 @@ class TestGPUPreparation(StudioTestCase):
 
 
 class TestGenerateSmoke(StudioTestCase):
+    def test_long_take_checks_capabilities_and_explicit_vision_consent_before_generation(self):
+        caps = dict(sd15=True, sdxl=True, lite=True, enhanced=True, motion_context=False,
+                    sd_checkpoints=MODELS, sd_loras=[])
+        info = dict(url=URL, gpu="fake", vram_total_gb=24, comfyui_version="", queue={"running": 0},
+                    advice=[], capabilities=caps)
+        with (patch.object(COMFY, "check_connection", return_value=info) as check, patch.object(smoke_worker, "WebSocketMonitor"),
+              patch.object(COMFY, "get_queue", return_value={"queue_running": [], "queue_pending": []}),
+              patch.object(jobs, "submit_image_job", return_value={"engine": "sd15", "id": "sd"}) as image,
+              patch.object(jobs, "submit_video_job", return_value={"engine": "enhanced", "id": "h3"}) as video,
+              patch.object(jobs, "save_output_to_library", return_value={"id": "face"}),
+              patch.object(smoke_worker, "_wait_job", side_effect=lambda pid, **kw: {"id": pid, "local_file": "ok"}),
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+            self.assertEqual(smoke_worker.main(["--long-take"]), 1)
+            self.assertEqual(smoke_worker.main(["--generate", "--auto-direct"]), 1)
+            check.assert_not_called()
+            flags = ["--generate", "--long-take", "--url", URL]
+            self.assertEqual(smoke_worker.main(flags), 1)
+            caps["motion_context"] = True
+            self.assertEqual(smoke_worker.main(flags + ["--auto-direct"]), 1)
+            image.assert_not_called()
+            self.assertEqual(smoke_worker.main(flags), 0)
+            req = video.call_args.args[0]
+            self.assertEqual((req["seconds"], req["engine"], len(req["segment_prompts"])), (30, "enhanced", 3))
+            self.assertTrue(req["review_on_warning"])
+            self.assertNotIn("auto_direct", req)
+            config.save_config({"rewriter": {"gemini": {"api_key": "offline", "model": "vision"}}})
+            self.assertEqual(smoke_worker.main(flags + ["--auto-direct"]), 0)
+            self.assertEqual(video.call_args.args[0]["director_consent"], dict(provider="gemini", model="vision"))
+
     def test_two_explicit_jobs_use_one_ephemeral_token_and_same_worker(self):
         info = {"url": URL, "gpu": "fake", "vram_total_gb": 24, "comfyui_version": "", "queue": {"running": 0},
                 "advice": [], "capabilities": {"sd15": True, "sdxl": True, "lite": True, "enhanced": True,

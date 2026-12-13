@@ -248,7 +248,7 @@ class TestColabAuth(StudioTestCase):
             else:
                 self.assertEqual(kw["env"]["H3_AUTH_SHA256"], hashlib.sha256(SECRET.encode()).hexdigest())
                 self.assertNotIn(SECRET, str(cmd) + str(kw["env"]))
-            return Mock()
+            return Mock(**{"poll.return_value": None})
 
         for protected in (True, False):
             stats = io.BytesIO(b'{"devices":[{"name":"Test","vram_total":1}]}')

@@ -7,6 +7,7 @@ import hashlib
 import json
 import mimetypes
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -20,7 +21,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import enhance_graph, sd
+from . import USER_AGENT, enhance_graph, sd
 from .config import checked_worker_token, load_config, normalize_url, worker_token
 from .workflows import (
     N_IMG_SAMPLER, build_enhanced_video_workflow, build_lite_video_workflow,
@@ -32,6 +33,24 @@ SAMPLER_NODES = {"397", "54", N_IMG_SAMPLER, "train", "enhance"}
 
 class ComfyError(RuntimeError):
     """Raised when ComfyUI rejects a request or cannot be reached."""
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class PromptRejected(ComfyError):
+    """The worker explicitly declined a prompt, rather than losing its reply."""
+
+
+def verify_prompt_row(row, prompt_id: str, marker: str | None) -> None:
+    """Older versions omit metadata. When present it must agree with the local run."""
+    if row is None:
+        return
+    if not isinstance(row, (tuple, list)) or len(row) < 2 or row[1] != prompt_id:
+        raise ComfyError("算力端返回的任务编号与原任务不符。")
+    if marker and len(row) > 3 and isinstance(row[3], dict) and row[3].get("h3_request_id", marker) != marker:
+        raise ComfyError("算力端的请求标记与原任务不符，请核对地址。")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -50,11 +69,11 @@ def _open_worker(base: str, req: urllib.request.Request, timeout: int, token: st
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
             exc.close()
-            raise ComfyError("Colab 拒绝访问，请核对当前地址对应的访问令牌并重新连接。") from None
+            raise ComfyError("Colab 拒绝访问，请核对当前地址对应的访问令牌并重新连接。", status=exc.code) from None
         if token:
             # Untrusted error pages can echo inbound credentials.
             exc.close()
-            raise ComfyError(f"ComfyUI HTTP {exc.code}，请检查算力地址、模型与节点依赖及 Colab 日志。") from None
+            raise ComfyError(f"ComfyUI HTTP {exc.code}，请检查算力地址、模型与节点依赖及 Colab 日志。", status=exc.code) from None
         raise
 
 
@@ -96,6 +115,34 @@ def _sd_checkpoints(catalog: dict[str, Any]) -> list[str]:
     return sorted({name for name in choices if sd.valid_checkpoint(name)}, key=str.casefold)
 
 
+def _missing_items(catalog: dict[str, Any], graph: dict[str, Any]) -> list[str]:
+    missing = set()
+    for node in graph.values():
+        name = node["class_type"]
+        if not isinstance(catalog.get(name), dict):
+            missing.add(name)
+            continue
+        if name == "CheckpointLoaderSimple":
+            if not _sd_checkpoints(catalog):
+                missing.add("models/checkpoints/*.safetensors")
+            continue
+        if name in ("MiniMaxH3MotionContext", "MiniMaxH3MotionContextTrim", "MiniMaxH3AddGuide"):
+            required = (catalog[name].get("input") or {}).get("required") or {}
+            for key in required.keys() - node["inputs"].keys():
+                missing.add(f"{name}.{key}")
+            if name == "MiniMaxH3MotionContext":
+                for field in ("hold", "context_length"):
+                    choices = _model_choices(catalog[name], field)
+                    value = str(node["inputs"][field])
+                    if choices and value not in map(str, choices):
+                        missing.add(f"{name}.{field}={value}")
+        for field, value in node["inputs"].items():
+            if isinstance(value, str) and value.endswith(".safetensors"):
+                if value not in _model_choices(catalog[name], field):
+                    missing.add(value)
+    return sorted(missing)
+
+
 def _capabilities(catalog: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     """Compare the default workflows against ComfyUI's installed nodes and model choices."""
     size = (960, 544)
@@ -111,36 +158,11 @@ def _capabilities(catalog: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any
     sd_graph, _ = build_sd_image_workflow("", (1024, 1024), options, source_image="frame.png", seed=0)
     sd_graph["empty"] = {"class_type": "EmptyLatentImage", "inputs": {}}
 
-    def missing_items(graph: dict[str, Any]) -> list[str]:
-        missing = set()
-        for node in graph.values():
-            name = node["class_type"]
-            if name not in catalog:
-                missing.add(name)
-                continue
-            if name == "CheckpointLoaderSimple":
-                if not checkpoints:
-                    missing.add("models/checkpoints/*.safetensors")
-                continue
-            if name in ("MiniMaxH3MotionContext", "MiniMaxH3MotionContextTrim"):
-                required = (catalog[name].get("input") or {}).get("required") or {}
-                for key in required.keys() - node["inputs"].keys():
-                    missing.add(f"{name}.{key}")
-                if name == "MiniMaxH3MotionContext":
-                    choices = _model_choices(catalog[name], "hold")
-                    if choices and node["inputs"]["hold"] not in choices:
-                        missing.add(f"{name}.hold=pinned")
-            for field, value in node["inputs"].items():
-                if isinstance(value, str) and value.endswith(".safetensors"):
-                    if value not in _model_choices(catalog[name], field):
-                        missing.add(value)
-        return sorted(missing)
-
     # The core badge represents shared video weights, not Lite-only sampler nodes.
     core = {key: node for key, node in lite.items() if node["class_type"] in {"UNETLoader", "VAELoader", "CLIPLoader"}}
     graphs = {"core_h3": core, "lite": lite, "enhanced": enhanced, "motion_context": motion,
               "ph3_image": ph3, "sd_image": sd_graph}
-    missing = {name: missing_items(graph) for name, graph in graphs.items()}
+    missing = {name: _missing_items(catalog, graph) for name, graph in graphs.items()}
     missing["end_guide"] = [] if "MiniMaxH3AddGuide" in catalog else ["MiniMaxH3AddGuide"]
     missing.update(enhance_graph.missing_features(catalog))
     for engine, filename in sd.DEFAULT_CHECKPOINTS.items():
@@ -176,7 +198,7 @@ class ComfyClient:
             base + path,
             data=data,
             method="POST" if data is not None else "GET",
-            headers={"Content-Type": "application/json", "User-Agent": "H3-Colab-Studio/0.1"},
+            headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
         )
         try:
             with _open_worker(base, req, timeout, token) as resp:
@@ -186,7 +208,7 @@ class ComfyClient:
                 return json.loads(raw.decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")[:2000]
-            raise ComfyError(f"ComfyUI HTTP {exc.code}: {detail}") from exc
+            raise ComfyError(f"ComfyUI HTTP {exc.code}: {detail}", status=exc.code) from exc
         except urllib.error.URLError as exc:
             raise ComfyError(f"无法连接 Colab ComfyUI（{base}）：{exc.reason}") from exc
 
@@ -231,10 +253,27 @@ class ComfyClient:
             "capabilities": capabilities,
         }
 
-    def ensure_end_guide(self, url: str) -> None:
-        spec = self.request_json(url, "/object_info/MiniMaxH3AddGuide", timeout=20)
-        if not isinstance(spec, dict) or not isinstance(spec.get("MiniMaxH3AddGuide"), dict):
-            raise ComfyError("该算力端缺少长视频尾帧节点 MiniMaxH3AddGuide。请更新 ComfyUI，或移除尾图后生成。")
+    def ensure_video_support(self, url: str, cfg: dict, *, initial_task: str = "Ref2VA",
+                             end_guide: bool = False, audio: bool = False, intensity: str = "off") -> None:
+        """Check every distinct graph used by this run before uploading or spending GPU time."""
+        catalog = self.request_json(url, "/object_info", timeout=30)
+        if not isinstance(catalog, dict) or not catalog:
+            raise ComfyError("无法读取算力端的节点清单，尚未提交本段。请重新检测连接。")
+        ref = {"remote_name": "frame.png"}
+        inputs = {"image": [ref], "audio": [{"remote_name": "voice.wav"}] if audio else []}
+        motion, *_ = build_enhanced_video_workflow(
+            cfg, "", "Ref2VA", inputs, seconds=10, size=(960, 544), seed=0, intensity=intensity,
+            extend_tail_remote="tail.mp4", last_frame_remote="end.png" if end_guide else None,
+        )
+        missing = set(_missing_items(catalog, motion))
+        if initial_task != "Ref2VA":
+            first, *_ = build_enhanced_video_workflow(
+                cfg, "", initial_task, {"image": [ref]}, seconds=10, size=(960, 544), seed=0, intensity=intensity,
+            )
+            missing.update(_missing_items(catalog, first))
+        if missing:
+            raise ComfyError("分段或续拍所需的节点或模型未就绪，尚未提交本段。请检查 Colab 增强套件。缺少 "
+                             + "、".join(sorted(missing)[:10]))
 
     def ensure_sd_checkpoint(self, url: str, checkpoint: str) -> None:
         """Check the selected worker before transmitting an img2img source."""
@@ -261,58 +300,88 @@ class ComfyClient:
         st = local_path.stat()
         cache_key = (base, target_name)
 
-        if not force:
-            with self._lock:
-                cached = self._upload_cache.get(cache_key)
-                if cached and cached[0] == st.st_size and cached[1] == int(st.st_mtime):
-                    return cached[2]
+        with self._lock:
+            cached = self._upload_cache.get(cache_key)
+            if not force and cached and cached[:2] == (st.st_size, st.st_mtime_ns):
+                return cached[2]
+            self._upload_cache.pop(cache_key, None)
 
         boundary = "----H3ColabStudio" + uuid.uuid4().hex
         mime = mimetypes.guess_type(target_name)[0] or "application/octet-stream"
-        file_bytes = local_path.read_bytes()
-
-        body = bytearray()
-        body.extend(f"--{boundary}\r\n".encode("utf-8"))
-        body.extend(b'Content-Disposition: form-data; name="overwrite"\r\n\r\ntrue\r\n')
-        body.extend(f"--{boundary}\r\n".encode("utf-8"))
-        body.extend(
+        prefix = (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="overwrite"\r\n\r\ntrue\r\n'
+            f"--{boundary}\r\n"
             f'Content-Disposition: form-data; name="image"; filename="{target_name}"\r\n'
-            f"Content-Type: {mime}\r\n\r\n".encode("utf-8")
-        )
-        body.extend(file_bytes)
-        body.extend(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+            f"Content-Type: {mime}\r\n\r\n"
+        ).encode("utf-8")
+        suffix = f"\r\n--{boundary}--\r\n".encode("ascii")
 
-        req = urllib.request.Request(
-            base + "/upload/image",
-            data=bytes(body),
-            method="POST",
-            headers={
-                "Content-Type": f"multipart/form-data; boundary={boundary}",
-                "User-Agent": "H3-Colab-Studio/0.1",
-            },
-        )
+        def multipart(stream):
+            # An explicit byte length keeps urllib from switching the wire format
+            # to chunked transfer. Never send more file data than advertised.
+            yield prefix
+            remaining = st.st_size
+            while remaining:
+                block = stream.read(min(remaining, 256 * 1024))
+                if not block:
+                    raise ComfyError(f"上传过程中本地文件被截断，请重试：{target_name}")
+                remaining -= len(block)
+                yield block
+            if stream.read(1):
+                raise ComfyError(f"上传过程中本地文件变大，请重试：{target_name}")
+            yield suffix
+
         try:
-            with _open_worker(base, req, 300) as resp:
-                up = json.loads(resp.read().decode("utf-8"))
+            with local_path.open("rb") as source:
+                req = urllib.request.Request(
+                    base + "/upload/image",
+                    data=multipart(source),
+                    method="POST",
+                    headers={
+                        "Content-Type": f"multipart/form-data; boundary={boundary}",
+                        "Content-Length": str(len(prefix) + st.st_size + len(suffix)),
+                        "User-Agent": USER_AGENT,
+                    },
+                )
+                with _open_worker(base, req, 300) as resp:
+                    up = json.loads(resp.read().decode("utf-8"))
+            current = local_path.stat()
+            if (not os.path.samestat(st, current) or st.st_size != current.st_size
+                    or st.st_mtime_ns != current.st_mtime_ns):
+                raise ComfyError(f"上传过程中本地文件已变更，请重试：{target_name}")
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")[:1000]
             raise ComfyError(f"上传素材 {target_name} 失败（HTTP {exc.code}）：{detail}") from exc
         except urllib.error.URLError as exc:
             raise ComfyError(f"上传素材 {target_name} 网络失败：{exc.reason}") from exc
+        except OSError as exc:
+            raise ComfyError(f"上传素材 {target_name} 失败：{exc}") from exc
 
         sub = up.get("subfolder") or ""
         name = up.get("name") or target_name
         remote_ref = f"{sub}/{name}" if sub else name
         with self._lock:
-            self._upload_cache[cache_key] = (st.st_size, int(st.st_mtime), remote_ref)
+            self._upload_cache[cache_key] = (st.st_size, st.st_mtime_ns, remote_ref)
         return remote_ref
 
-    def queue_prompt(self, url: str, workflow: dict[str, Any], client_id: str) -> str:
-        res = self.request_json(url, "/prompt", {"prompt": workflow, "client_id": client_id}, timeout=60)
-        pid = res.get("prompt_id")
-        if not pid:
-            raise ComfyError(f"ComfyUI 未返回 prompt_id：{res}")
-        return str(pid)
+    def queue_prompt(self, url: str, workflow: dict[str, Any], client_id: str,
+                     request_id: str | None = None) -> str:
+        payload = {"prompt": workflow, "client_id": client_id}
+        if request_id:
+            # New workers accept a client UUID. Older versions may mint another ID
+            # but retain extra_data on the queue and in history.
+            payload.update(prompt_id=request_id, extra_data={"h3_request_id": request_id})
+        try:
+            res = self.request_json(url, "/prompt", payload, timeout=60)
+        except ComfyError as exc:
+            if exc.status in (400, 401, 403, 404, 405, 413, 422, 429):
+                raise PromptRejected(str(exc), status=exc.status) from exc
+            raise
+        pid = res.get("prompt_id") if isinstance(res, dict) else None
+        if not isinstance(pid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", pid):
+            raise ComfyError("ComfyUI 未返回有效的任务编号。")
+        return pid
 
     def get_queue(self, url: str) -> dict[str, Any]:
         return self.request_json(url, "/queue", timeout=20)
@@ -320,6 +389,48 @@ class ComfyClient:
     def get_history(self, url: str, prompt_id: str) -> dict[str, Any] | None:
         res = self.request_json(url, f"/history/{urllib.parse.quote(prompt_id)}", timeout=30)
         return res.get(prompt_id)
+
+    def find_prompt(self, url: str, prompt_id: str, *, unconfirmed: bool = False,
+                    request_marker: str | None = None) -> str:
+        """Explicit recovery only. Never associate jobs by filename, prompt text or seed."""
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", prompt_id):
+            raise ValueError("原任务编号无效，无法核对。")
+        queue = self.get_queue(url)
+        if not isinstance(queue, dict) or not all(isinstance(queue.get(k), list)
+                                                 for k in ("queue_running", "queue_pending")):
+            raise ComfyError("无法核对算力端队列。")
+
+        def marked(row) -> str | None:
+            if (isinstance(row, (list, tuple)) and len(row) > 3 and isinstance(row[3], dict)
+                    and row[3].get("h3_request_id") == prompt_id and isinstance(row[1], str)
+                    and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", row[1])):
+                return row[1]
+            return None
+
+        rows = queue["queue_running"] + queue["queue_pending"]
+        expected = prompt_id if unconfirmed else request_marker
+        direct = [row for row in rows if isinstance(row, (list, tuple)) and len(row) > 1 and row[1] == prompt_id]
+        if direct:
+            for row in direct:
+                verify_prompt_row(row, prompt_id, expected)
+            return prompt_id
+        entry = self.get_history(url, prompt_id)
+        if entry:
+            verify_prompt_row(entry.get("prompt"), prompt_id, expected)
+            return prompt_id
+        if unconfirmed:
+            # Legacy servers may assign a different UUID. Only on a manual
+            # lookup, check their bounded recent history for our exact marker.
+            matches = {pid for row in rows if (pid := marked(row))}
+            recent = self.request_json(url, "/history?max_items=20", timeout=30)
+            if isinstance(recent, dict):
+                matches.update(pid for pid, item in recent.items() if isinstance(item, dict)
+                               and marked(item.get("prompt")) == pid)
+            if len(matches) == 1:
+                return matches.pop()
+            if matches:
+                raise ComfyError("发现多个相同请求标记，请人工核对算力端。")
+        raise ComfyError("没有找到匹配的原任务。已保留本地记录，未重新提交。")
 
     def delete_queued(self, url: str, prompt_id: str) -> None:
         if not prompt_id:
@@ -380,7 +491,7 @@ class ComfyClient:
                 "type": fileinfo.get("type", "output"),
             }
         )
-        req = urllib.request.Request(base + "/view?" + q, headers={"User-Agent": "H3-Colab-Studio/0.1"})
+        req = urllib.request.Request(base + "/view?" + q, headers={"User-Agent": USER_AGENT})
         try:
             with _open_worker(base, req, 600) as resp, open(dest_path, "wb") as fh:
                 if max_bytes is None:
@@ -509,7 +620,7 @@ class WebSocketMonitor(threading.Thread):
             f"Sec-WebSocket-Key: {key}\r\n"
             f"Sec-WebSocket-Version: 13\r\n"
             f"{authorization}"
-            f"User-Agent: H3-Colab-Studio/0.1\r\n\r\n"
+            f"User-Agent: {USER_AGENT}\r\n\r\n"
         )
         sock.sendall(handshake.encode("ascii"))
 

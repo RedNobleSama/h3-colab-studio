@@ -138,7 +138,9 @@ class TestProjectAPI(StudioTestCase):
         job = jobs.submit_video_job(dict(mode="text", colab_url=self.url, prompt="walk"))
         history = dict(SUCCESS, status={"messages": [
             ["execution_start", {"timestamp": 15000}], ["execution_success", {"timestamp": 21890}]]})
-        with patch.object(COMFY, "get_history", return_value=history), patch.object(
+        with patch.object(media, "validate_video_output", return_value=240), patch.object(
+            COMFY, "get_history", return_value=history
+        ), patch.object(
             COMFY, "download_view", side_effect=lambda url, info, dest: dest.write_bytes(b"clip")
         ):
             jobs.refresh_jobs(job["id"])
@@ -180,10 +182,24 @@ class TestProjectAPI(StudioTestCase):
                 batch.submit_videos(dict(self.batch, **params))
         self.assertFalse(self.worker.prompts or self.worker.uploads or jobs.list_jobs())
 
+    def test_locate_requires_existing_job_and_returns_a_reconnected_record(self):
+        old = jobs.submit_video_job(dict(mode="text", colab_url=self.url, prompt="walk"))
+        jobs._transition(old, sync_error="offline")
+        path = f"/api/jobs/{old['id']}/locate"
+        self.request(path, {"colab_url": ""}, expected=400)
+        self.request(path, {"colab_url": None}, expected=400)
+        found = self.request(path, {"colab_url": self.url})["job"]
+        self.assertEqual(found["id"], old["id"])
+        self.assertNotIn("sync_error", found)
+        self.request(path, {}, expected=400)
+        self.assertEqual(len(self.worker.prompts), 1)
+
     def test_failure_preserves_confirmed_only_and_never_replays_uncertain_video(self):
         with patch.object(COMFY, "queue_prompt", side_effect=ComfyError("offline")):
             self.request("/api/generate/videos", self.batch, expected=502)
-        self.assertFalse(jobs.list_jobs())
+        waiting, = jobs.list_jobs()
+        self.assertEqual(waiting["status"], "unconfirmed")
+        jobs.delete_job(waiting["id"], forget=True)
         queue = COMFY.queue_prompt
 
         def lose_second_response(*args):
@@ -198,4 +214,7 @@ class TestProjectAPI(StudioTestCase):
         self.assertEqual(len(self.worker.prompts), 2)
         self.assertIn("第 2 条", body["batch_error"])
         self.assertNotIn("private-diagnostic", json.dumps(body))
-        self.assertEqual(config.load_json(config.JOBS_PATH, []), body["jobs"])
+        pending, *confirmed = config.load_json(config.JOBS_PATH, [])
+        self.assertEqual(confirmed, body["jobs"])
+        self.assertEqual(pending["status"], "unconfirmed")
+        self.assertEqual(pending["id"], self.worker.prompts["test-1"]["prompt_id"])

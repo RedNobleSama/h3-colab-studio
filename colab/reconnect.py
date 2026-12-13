@@ -1,70 +1,41 @@
 """Safe reuse of the worker running in the current Colab kernel."""
 
 
-def reuse_worker(scope: dict, signature: str, *, restart: bool = False) -> bool:
-    """Check the previous worker before replacing any of its settings or credentials."""
+def _alive(proc):
+    try:
+        return proc is not None and proc.poll() is None
+    except Exception:
+        raise RuntimeError("无法确认原进程状态，未重启。请检查 Colab 日志后重试。") from None
+
+
+def _stop(proc):
+    if _alive(proc):
+        proc.terminate()
+        proc.wait(timeout=30)
+
+
+def _local_json(scope, path, *, anonymous=False):
     import json
-    import re
     import urllib.request
-
-    def alive(key):
-        proc = scope.get(key)
-        try:
-            return proc is not None and proc.poll() is None
-        except Exception:
-            raise RuntimeError("无法确认原进程状态，未重启。请检查 Colab 日志后重试。") from None
-
-    if not alive("comfy_proc"):
-        return False
 
     class LocalOnly(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args, **kwargs):
             return None
 
-    def read(path):
-        # Use the existing kernel's credentials. Never probe the public link or
-        # send the request through an environment proxy or HTTP redirect.
-        request = scope["local_request"](path)
-        address = request if isinstance(request, str) else request.full_url
-        if address != "http://127.0.0.1:8188" + path:
-            raise ValueError("算力端地址不是原本的本机服务。")
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), LocalOnly())
-        with opener.open(request, timeout=5) as response:
-            return json.load(response)
+    # Only the original loopback endpoint can receive the old credentials.
+    url = "http://127.0.0.1:8188" + path
+    request = url if anonymous else scope["local_request"](path)
+    address = request if isinstance(request, str) else request.full_url
+    if address != url:
+        raise ValueError("算力端地址不是原本的本机服务。")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), LocalOnly())
+    with opener.open(request, timeout=5) as response:
+        return json.load(response)
 
-    url = scope.get("tunnel_url")
-    if restart:
-        reason = "已选择重启算力端"
-    elif not signature or scope.get("_h3_start_signature") != signature:
-        reason = "启动配置已变化"
-    elif not alive("tunnel_proc"):
-        reason = "公网隧道已关闭"
-    elif not isinstance(url, str) or not re.fullmatch(
-        r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com/?", url
-    ):
-        reason = "原隧道地址无效"
-    else:
-        try:
-            stats = read("/system_stats")
-            healthy = isinstance(stats, dict) and isinstance(stats.get("devices"), list) and bool(stats["devices"])
-        except Exception:
-            healthy = False
-        if healthy:
-            print("已复用当前 ComfyUI 和隧道，原任务继续运行。请在本地工作台检测连接。")
-            print(url.rstrip("/"))
-            if not scope.get("ENABLE_TOKEN", True):
-                print("访问保护已关闭，请勿公开地址。")
-            elif scope.get("USE_CUSTOM_TOKEN"):
-                print("请继续使用 Colab 密钥 H3_COLAB_TOKEN。")
-            else:
-                print("如需再次复制原访问口令，在本运行时执行 show_colab_token()。")
-            return True
-        reason = "未能确认原 ComfyUI 的运行状态"
 
-    # Falling through to startup replaces both processes. Even an explicit
-    # restart must not interrupt work or treat missing queue data as idle.
+def _require_idle(scope, reason):
     try:
-        queue = read("/queue")
+        queue = _local_json(scope, "/queue")
         running, pending = queue["queue_running"], queue["queue_pending"]
         if not isinstance(running, list) or not isinstance(pending, list):
             raise ValueError
@@ -75,7 +46,157 @@ def reuse_worker(scope: dict, signature: str, *, restart: bool = False) -> bool:
     if running or pending:
         raise RuntimeError(
             f"{reason}，原队列仍有 {len(running)} 个运行中、{len(pending)} 个排队任务，未重启。"
-            "请等待任务结束并下载成品后再运行。"
+            "请等待任务结束并下载成品后再运行。若只需换地址，请恢复原配置并勾选 RECONNECT_TUNNEL。"
         )
+
+
+def _tunnel_url(url):
+    import re
+    return isinstance(url, str) and bool(re.fullmatch(
+        r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com/?", url
+    ))
+
+
+def start_tunnel(scope):
+    """Bring up the replacement before retiring the old tunnel. Never restart ComfyUI here."""
+    import os
+    import re
+    import subprocess
+    import tempfile
+    import time
+    from pathlib import Path
+
+    binary = Path(scope.get("_H3_TUNNEL_BIN", "/content/cloudflared"))
+    if not binary.exists():
+        with tempfile.TemporaryDirectory(dir=binary.parent) as folder:
+            part = Path(folder) / "cloudflared"
+            subprocess.run(["wget", "-q", "-O", str(part),
+                            "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"],
+                           check=True)
+            part.chmod(0o755)
+            part.replace(binary)
+
+    # Each process must write to its own log, or stale lines can identify the old tunnel.
+    previous = scope.get("tunnel_proc")
+    candidate = None
+    with tempfile.NamedTemporaryFile(mode="w", dir="/content", delete=False, prefix="h3-tunnel-") as log:
+        logfile = Path(log.name)
+    try:
+        with logfile.open("a") as out:
+            candidate = subprocess.Popen(
+                [str(binary), "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:8188"],
+                env={k: v for k, v in os.environ.items() if k not in ("HF_TOKEN", "H3_COLAB_TOKEN", "H3_AUTH_SHA256")},
+                stdout=out, stderr=subprocess.STDOUT,
+            )
+        for _ in range(60):
+            time.sleep(1)
+            if not _alive(candidate):
+                break
+            text = logfile.read_text(encoding="utf-8", errors="ignore")
+            match = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com(?=[\s/|]|$)", text)
+            if match and _tunnel_url(match.group()):
+                logfile.replace("/content/cloudflared.log")
+                scope.update(tunnel_proc=candidate, tunnel_url=match.group())
+                candidate = None  # The new address is ready even if retiring the old tunnel times out.
+                try:
+                    _stop(previous)
+                except Exception:
+                    print("⚠️ 旧隧道未确认关闭，旧地址可能仍可访问，请勿分享。")
+                return
+        logfile.replace("/content/cloudflared-failed.log")
+        raise RuntimeError("未能获取新的 Cloudflare 地址。已保留原后端，请检查 /content/cloudflared-failed.log 后重试。")
+    except BaseException:
+        _stop(candidate)
+        raise
+    finally:
+        logfile.unlink(missing_ok=True)
+
+
+def _restore_tunnel(scope):
+    import urllib.error
+
+    # A working authenticated request alone is insufficient: an unprotected
+    # or partially started ComfyUI may also respond to it.
+    if scope.get("ENABLE_TOKEN", True):
+        denied = False
+        try:
+            _local_json(scope, "/system_stats", anonymous=True)
+        except urllib.error.HTTPError as exc:
+            denied = exc.code == 401
+            exc.close()
+        except Exception:
+            pass
+        if not denied:
+            raise RuntimeError("无法验证原服务的访问保护，未创建新隧道。请检查节点日志。")
+    start_tunnel(scope)
+    print("已重建公网隧道。原 ComfyUI、访问令牌、队列和成品均已保留。")
+    print("请用新地址和原令牌完成连接检测。已断线的任务可在任务卡点击「查找原任务」，无需重新生成。")
+
+
+def reuse_worker(scope: dict, signature: str, *, restart: bool = False, reconnect: bool = False) -> bool:
+    """Return True on reuse. False permits a new worker only after an idle queue check."""
+    if reconnect and restart:
+        raise RuntimeError("仅重连隧道时请取消 RESTART_WORKER、REBUILD_ENV 和 VERIFY_DRIVE_MODELS。")
+    if not _alive(scope.get("comfy_proc")):
+        if reconnect:
+            raise RuntimeError("本内核没有运行中的 ComfyUI，请取消 RECONNECT_TUNNEL 后正常启动。")
+        return False
+
+    if restart:
+        reason = "已选择重启算力端"
+    elif not signature or scope.get("_h3_start_signature") != signature:
+        if reconnect:
+            raise RuntimeError("启动配置已变化。仅重连隧道时请恢复原配置，或取消 RECONNECT_TUNNEL 后正常启动。")
+        reason = "启动配置已变化"
+    else:
+        try:
+            stats = _local_json(scope, "/system_stats")
+            healthy = isinstance(stats, dict) and isinstance(stats.get("devices"), list) and bool(stats["devices"])
+        except Exception:
+            healthy = False
+        if not healthy:
+            raise RuntimeError("无法确认原 ComfyUI 的运行状态，未重启。请检查日志，确认队列空闲后可用 RESTART_WORKER。")
+        if reconnect or not _alive(scope.get("tunnel_proc")) or not _tunnel_url(scope.get("tunnel_url")):
+            _restore_tunnel(scope)
+        else:
+            print("已复用当前 ComfyUI 和隧道，原任务继续运行。请在本地工作台检测连接。")
+        print(scope["tunnel_url"].rstrip("/"))
+        if not scope.get("ENABLE_TOKEN", True):
+            print("访问保护已关闭，请勿公开地址。")
+        elif scope.get("USE_CUSTOM_TOKEN"):
+            print("请继续使用 Colab 密钥 H3_COLAB_TOKEN。")
+        else:
+            print("如需再次复制原访问口令，在本运行时执行 show_colab_token()。")
+        return True
+
+    _require_idle(scope, reason)
     print(f"{reason}，已确认原队列空闲，可以重新启动。")
     return False
+
+
+def prepare_worker(scope, enabled, custom):
+    """Validate replacement credentials before changing the original live worker."""
+    import secrets
+
+    token = ""
+    if enabled:
+        if custom:
+            from google.colab import userdata
+            try:
+                token = userdata.get("H3_COLAB_TOKEN").strip()
+            except Exception:
+                raise RuntimeError("无法读取 H3_COLAB_TOKEN，请检查 Colab 密钥和笔记本存取权限。") from None
+            if not 16 <= len(token) <= 512 or any(not 33 <= ord(c) <= 126 for c in token):
+                raise ValueError("请为 H3_COLAB_TOKEN 设置 16–512 个非空格可打印 ASCII 字符。")
+            # Reading Colab secrets can wait for an interactive permission prompt.
+            if _alive(scope.get("comfy_proc")):
+                _require_idle(scope, "已读取 Colab 密钥")
+        else:
+            token = secrets.token_urlsafe(32)
+    _stop(scope.get("tunnel_proc"))
+    if _alive(scope.get("comfy_proc")):
+        # An in-flight submission may have landed while the tunnel drained.
+        _require_idle(scope, "原隧道已关闭")
+    _stop(scope.get("comfy_proc"))
+    scope.pop("_h3_start_signature", None)
+    return token

@@ -50,12 +50,52 @@
 .review-dialog video {
   display: block;
   width: 100%;
-  height: clamp(180px, 38vh, 410px);
+  height: clamp(180px, 33vh, 380px);
   object-fit: contain;
   background: #030509;
   border-radius: 9px;
   margin: 10px 0;
 }
+
+.review-cuts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin: 10px 0;
+}
+.review-cuts button {
+  flex: 1 1 0;
+  min-width: 0;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 5px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 4px 4px 6px;
+  color: var(--text);
+  background: var(--bg);
+  cursor: zoom-in;
+  font: inherit;
+  font-size: 12px;
+}
+.review-cuts button:disabled { color: var(--muted); cursor: default; }
+.review-cuts button:is(:hover, :focus-visible):enabled { border-color: var(--review-mint); }
+.review-cuts img {
+  width: 100%;
+  min-width: 0;
+  height: clamp(52px, 10vh, 92px);
+  border-radius: 5px;
+  background: #030509;
+  object-fit: contain;
+}
+.review-cuts button[aria-pressed="true"] {
+  flex-basis: 100%;
+  order: -1;
+  cursor: zoom-out;
+  color: var(--review-mint);
+}
+.review-cuts button[aria-pressed="true"] img { height: clamp(180px, 33vh, 380px); }
 
 .review-meta,
 .review-raw-note,
@@ -78,6 +118,7 @@
   font-size: 13px;
   overflow-wrap: anywhere;
 }
+.review-reason { margin: 14px 18px 0; }
 .review-next {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -89,6 +130,31 @@
 .review-next label {
   font-weight: 600;
   color: var(--review-mint);
+}
+.review-director {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.review-director label {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  color: var(--text);
+  cursor: pointer;
+  font-weight: 400;
+  line-height: 1.5;
+}
+.review-director input[type="checkbox"] {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+  accent-color: var(--review-mint);
 }
 .review-assist { justify-content: flex-start; }
 .review-assist .btn:not(.btn-ghost) {

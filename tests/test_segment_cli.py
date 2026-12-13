@@ -39,6 +39,28 @@ class TestSegmentCLI(StudioTestCase):
         self.assertEqual(status, expected, errors.getvalue())
         return output.getvalue() if status == 0 else errors.getvalue()
 
+    def test_director_options_require_explicit_segmented_input_and_pin_configured_service(self):
+        for flag in ("--long-take", "--auto-direct", "--review-on-warning", "--review"):
+            self.invoke("video", "--prompt", "walk", "--image", "one.png", flag, expected=1)
+        self.submit_video_job.assert_not_called()
+        self.add_asset_file.assert_not_called()
+        config.save_config({"rewriter": {"gemini": {"model": "local-fixture", "api_key": "test-secret"}}})
+        self.file.write_text(json.dumps(self.prompts), encoding="utf-8")
+        text = self.invoke("video", "--segment-prompts", str(self.file), "--seconds", "30", "--mode", "text",
+                           "--long-take", "--continuity-notes", "蓝色雨伞", "--auto-direct", "--review-on-warning")
+        req = self.submit_video_job.call_args.args[0]
+        self.assertEqual(req["director_consent"], {"provider": "gemini", "model": "local-fixture"})
+        self.assertTrue(req["review_on_warning"] and req["auto_direct"] and req["long_take"])
+        self.assertEqual(req["continuity_notes"], "蓝色雨伞")
+        self.assertIn("最多另调用 2 次", text)
+        self.assertNotIn("test-secret", text + str(req))
+        self.invoke("rewrite", "--mode", "text", "--segmented", "--seconds", "30", "--prompt", "walk",
+                    "--long-take", "--continuity-notes", "blue")
+        draft = self.run_rewrite.call_args.args[0]
+        self.assertTrue(draft["long_take"])
+        self.assertEqual(draft["continuity_notes"], "blue")
+        self.assertNotIn("director_consent", draft)
+
     def test_without_rewrite_uses_local_segments_and_time_budget(self):
         self.invoke("video", "--mode", "text", "--seconds", "30", "--segmented", "--prompt", "daybreak")
         req = self.submit_video_job.call_args.args[0]
@@ -144,6 +166,16 @@ class TestSegmentCLI(StudioTestCase):
             self.assertIn("--retry", self.invoke("resume", "local", expected=1))
             retry.assert_not_called()
         self.submit_video_job.assert_not_called()
+
+    def test_locate_follows_original_without_retry(self):
+        url = "https://reconnected.invalid"
+        config.save_json(config.JOBS_PATH, [dict(self.job, sync_error="offline")])
+        found = dict(self.job, colab_url=url)
+        with patch.object(jobs, "locate_job", return_value=found) as locate, patch.object(jobs, "retry_job") as retry:
+            self.invoke("resume", "local", "--locate", "--url", url)
+            locate.assert_called_once_with("local", colab_url=url)
+            self._monitor.assert_called_once_with(found)
+            retry.assert_not_called()
 
     def test_retry_is_explicit_and_follows_the_updated_worker(self):
         new = "https://new.invalid"

@@ -241,10 +241,34 @@
               <span id="extendDurationHint" class="hidden">勾选延伸后，所选时长为新增时长，成片包含原片。</span>
             </div>
             <div id="timeline" class="timeline"></div>
-            <label id="reviewOption" class="segment-toggle hidden">
-              <input id="reviewInput" type="checkbox" />
-              <strong>逐段审核</strong> 每段完成后暂停，可预览、重拍或确认继续
-            </label>
+            <div id="reviewOption" class="hidden">
+              <fieldset class="review-policy" aria-describedby="reviewHint">
+                <legend>审核方式</legend>
+                <label><input type="radio" name="reviewMode" id="autoReviewInput" checked />自动完成</label>
+                <label><input type="radio" name="reviewMode" id="reviewWarningInput" />异常时暂停</label>
+                <label><input type="radio" name="reviewMode" id="reviewInput" />逐段审核</label>
+              </fieldset>
+              <div class="muted" id="reviewHint" role="status"></div>
+              <details class="continuity-options" id="continuityOptions">
+                <summary>连续镜头与 AI 导演<span id="continuitySummary"></span></summary>
+                <div class="continuity-fields">
+                  <label class="segment-toggle">
+                    <input id="longTakeInput" type="checkbox" aria-describedby="longTakeHint" />
+                    <strong>连续长镜头</strong>
+                  </label>
+                  <div class="muted" id="longTakeHint">让各段提示词延续人物动作和运镜，尽量减少跳切。仍会分段生成并拼接。</div>
+                  <label for="continuityNotes">连续性要求 <span class="muted">可单独填写，最多 500 字</span></label>
+                  <textarea id="continuityNotes" rows="2" maxlength="500" aria-describedby="continuityHint"
+                    placeholder="例如，主角始终穿墨绿围裙，右手端白瓷杯，阳光从左侧照入。"></textarea>
+                  <div class="muted" id="continuityHint">每段都会使用。请用自然语言描述，素材编号和台词写在分镜里。</div>
+                  <label class="segment-toggle">
+                    <input id="autoDirectInput" type="checkbox" aria-describedby="directorHint" />
+                    <strong>AI 导演</strong><span id="directorCalls"></span>
+                  </label>
+                  <div class="muted" id="directorHint">开启后，将上一段结尾的 3 帧发给看图模型，自动调整下一段分镜。可能计费，失败时会暂停审核。</div>
+                </div>
+              </details>
+            </div>
           </div>
           <div class="muted hidden" id="beatHint" role="status"></div>
           <div class="param-warn hidden" id="secondsWarn">
@@ -326,8 +350,8 @@
             <button class="btn-link" id="btnClearStoryboard">清除分镜</button>
           </div>
           <div id="storyboardRefs" class="muted">分镜内请用 &lt;Picture 1&gt;、&lt;Video 1&gt;、&lt;Audio 1&gt; 引用素材。选定的人物固定为 &lt;Picture 1&gt;，其余素材按描述中 @ 首次出现的顺序编号，无 @ 时按素材槽顺序编号。</div>
-          <div class="param-warn hidden" id="storyboardWarning" role="status">描述、时长或素材已变化，请先核对分镜。时长改变后需要重新分镜。
-            <button id="keepStoryboard" class="btn-link">保留这些分镜并更新素材</button>
+          <div class="param-warn hidden" id="storyboardWarning" role="status">描述、素材、时长或连续镜头设置已变化，请先核对分镜。时长改变后需要重新分镜。
+            <button id="keepStoryboard" class="btn-link">保留分镜并应用当前设置</button>
           </div>
           <div id="storyboardList" class="storyboard-list"></div>
         </div>
@@ -393,7 +417,7 @@
         </details>
         <details class="batch-video" id="videoBatch">
           <summary>批量生成独立视频</summary>
-          <p class="muted">沿用当前素材、画幅、时长与引擎。每行一条视频描述，单独排队和计费。提交时只使用下方各行文字。</p>
+          <p class="muted">只使用下方各行描述，每行独立排队和计费。沿用当前素材、画幅、时长与引擎。</p>
           <div class="writer-actions takes-writer">
             <label>生成条数 <select id="takesCount" aria-label="AI 生成独立视频描述条数">
               <option>2</option><option selected>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option>
@@ -401,12 +425,19 @@
             <button class="btn-link" id="writeTakes">AI 写多条描述</button>
           </div>
           <textarea id="videoTakes" aria-label="独立视频描述，每行一条" rows="4" placeholder="她面向镜头微笑&#10;她走进花店，拿起一束花"></textarea>
+          <div id="takesWarning" role="status" class="hidden">
+            <span id="takesIssue"></span>
+            <button class="btn-link" id="relinkTakes">按当前编号重新关联</button>
+          </div>
           <button class="btn btn-secondary btn-sm" id="queueVideos">按行提交 2–8 条视频</button>
           <div id="videoBatchStatus" role="status" class="muted"></div>
         </details>
       </div>
       <div class="submit-row">
-        <div class="summary-line" id="submitSummary"></div>
+        <div class="summary-line">
+          <div id="submitSummary"></div>
+          <button class="btn-link" id="promptSource"></button>
+        </div>
         <button class="btn btn-primary btn-lg" id="btnGenerate">生成视频</button>
       </div>
     </section>
@@ -713,6 +744,7 @@
       <div class="modal-body">
         <p class="muted" id="promptJobId"></p>
         <div class="job-model-details hidden" id="promptJobParams"></div>
+        <button type="button" class="btn-link hidden" id="comparePrompts" aria-controls="promptModalBody">对照调整前后</button>
         <pre class="prompt-pre" id="promptModalBody"></pre>
       </div>
       <div class="modal-footer">

@@ -114,6 +114,25 @@ textarea::placeholder, input::placeholder { color: #8396a4; }
 .storyboard-list label { font-size: 13px; color: var(--primary); }
 .segment-toggle { flex-wrap: wrap; cursor: pointer; }
 .segment-toggle input { margin: 0; }
+.review-policy { border: 0; padding: 0; margin: 0 0 5px; min-width: 0; display: flex; gap: 5px; flex-wrap: wrap; }
+.review-policy legend { padding: 0; margin-bottom: 6px; color: var(--muted); font-size: 12px; }
+.review-policy label {
+  display: flex; gap: 5px; align-items: center; justify-content: center; flex: 1 0 auto;
+  padding: 7px 4px; color: var(--muted); background: var(--panel); border: 1px solid var(--border);
+  border-radius: 7px; cursor: pointer;
+}
+.review-policy input { margin: 0; }
+.review-policy label:has(:checked) { color: var(--primary); background: var(--tint); border-color: #418271; }
+.review-policy label:focus-within { outline: 2px solid var(--primary); outline-offset: 1px; }
+.continuity-options { margin-top: 9px; border-top: 1px solid var(--border); }
+.continuity-options summary { padding-top: 9px; cursor: pointer; color: var(--accent); }
+#continuitySummary { margin-left: 8px; color: var(--primary); font-size: 12px; }
+.continuity-fields { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; padding: 1px 0 3px; }
+.continuity-fields label { margin-top: 9px; }
+.continuity-fields textarea { background: var(--panel); width: 100%; min-height: 68px; font-size: 13px; }
+#directorCalls { color: var(--muted); font-size: 12px; }
+#autoDirectInput:checked ~ #directorCalls { color: #f6c083; }
+#comparePrompts { align-self: flex-start; }
 .panel-drawer, .batch-video, .final-prompt-details, #runSummary {
   background: transparent; padding: 0; border: 0; color: var(--muted); font-size: 13px;
 }
@@ -125,6 +144,8 @@ textarea::placeholder, input::placeholder { color: #8396a4; }
 .panel-drawer[open] summary { margin-bottom: 8px; }
 .submit-row { display: flex; gap: 10px; align-items: center; justify-content: space-between; padding: 14px calc(var(--gap) + 4px); border-top: 1px solid var(--border); background: #172027; }
 .summary-line { font-size: 13px; color: #c0cfd9; font-variant-numeric: tabular-nums; }
+#promptSource { font-size: inherit; text-align: left; margin-top: 3px; }
+#takesWarning { color: #f7c675; margin-bottom: 8px; overflow-wrap: anywhere; }
 #btnGenerate { width: auto; min-width: min(44%,225px); padding: 12px 20px; border-radius: 10px; font-weight: 700; }
 #runSummary { order: 5; border-top: 1px solid var(--border); padding-top: 10px; }
 .job-list { padding: 0; }
@@ -197,6 +218,7 @@ textarea::placeholder, input::placeholder { color: #8396a4; }
   .modal-footer .btn { font-size: 13px; padding: 8px; }
 }
 @media (max-width: 450px) {
+  .review-policy label { font-size: 12px; gap: 3px; }
   .brand-mark { width: 29px; height: 29px; font-size: 15px; }
   #guideOpen span { display: none; }
   .mode-tabs { gap: 0; }

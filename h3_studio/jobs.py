@@ -11,14 +11,15 @@ from typing import Any
 
 from PIL import Image
 
-from . import cast, continuity, direction, enhance, lora_jobs, projects, sd, sequence, storyboard
-from .comfy_client import COMFY, MONITOR
+from . import cast, continuity, direction, enhance, lora_jobs, media, projects, sd, sequence, storyboard
+from .comfy_client import COMFY, MONITOR, ComfyError, PromptRejected, verify_prompt_row
 from .config import (
     ASSETS_PATH,
     DEFAULT_STATS,
     FPS,
     JOBS_PATH,
     LIBRARY_DIR,
+    MAX_VIDEO_FRAMES,
     MAX_VIDEO_SECONDS,
     MIN_VIDEO_SECONDS,
     OUTPUTS_DIR,
@@ -36,7 +37,7 @@ from .config import (
 )
 from .media import conform_video, detect_kind, extract_last_frame, join_clips, make_thumbnail, probe_media
 from .rewriter import (
-    check_destination, raw_video_prompt, replace_mentions, rewrite_image_prompt, rewrite_sd_prompt, rewrite_video_prompt,
+    BILLING_ERROR, check_destination, raw_video_prompt, replace_mentions, rewrite_image_prompt, rewrite_sd_prompt, rewrite_video_prompt,
     strip_sd_references, with_character_reference,
 )
 from .workflows import (
@@ -53,9 +54,9 @@ from .workflows import (
 )
 
 logger = logging.getLogger(__name__)
-REMOTE_STATES = ("queued", "running")
+REMOTE_STATES = ("queued", "running", "unconfirmed")
 TRANSFER_STATES = ("downloading", "joining")
-LOCAL_STATES = TRANSFER_STATES + ("preparing", "submitting")
+LOCAL_STATES = TRANSFER_STATES + ("preparing", "submitting", "directing")
 ACTIVE_STATES = REMOTE_STATES + LOCAL_STATES + ("review",)
 _SYNCING: set[str] = set()
 _TRANSFERRING: set[str] = set()
@@ -375,9 +376,16 @@ def _segmented(req: dict[str, Any]) -> bool:
     value = req.get("segmented", False)
     if not isinstance(value, bool):
         raise ValueError("segmented 必须是布尔值 true 或 false。")
-    review = req.get("review", False)
-    if not isinstance(review, bool) or (review and not value):
-        raise ValueError("逐段审核须为布尔值，且仅支持分段生成。")
+    for key, label in (("review", "逐段审核"), ("review_on_warning", "异常时暂停"), ("auto_direct", "AI 导演")):
+        enabled = req.get(key, False)
+        if not isinstance(enabled, bool) or (enabled and not value):
+            raise ValueError(f"{label}须为布尔值，且仅支持分段生成。")
+    if req.get("review") and req.get("review_on_warning"):
+        raise ValueError("逐段审核和异常时暂停只能选择一种。")
+    if storyboard.continuity_options(req) and not value:
+        raise ValueError("连续镜头与连续性要求仅支持分段生成。")
+    if "director_consent" in req and not req.get("auto_direct"):
+        raise ValueError("请在启用 AI 导演时确认使用的服务。")
     return value
 
 
@@ -398,7 +406,8 @@ def run_rewrite(req: dict[str, Any]) -> dict[str, Any]:
     if _segmented(req):
         seconds = sequence.duration(req)
         tagged, chosen, task, extend_src = resolve_video_inputs(req)
-        return storyboard.rewrite_storyboard(cfg, tagged, chosen, task, seconds, extend_src)
+        return storyboard.rewrite_storyboard(cfg, tagged, chosen, task, seconds, extend_src,
+                                             **storyboard.continuity_options(req))
     if mode == "image":
         tagged, refs = resolve_image_inputs(req)
         if req.get("engine") in sd.SD_ENGINES:
@@ -441,10 +450,42 @@ def _record_job(job: dict[str, Any]) -> None:
             if any(r["id"] not in available for r in job["references"]):
                 raise ValueError("参考素材已删除，请重新选择。")
         jobs = load_json(JOBS_PATH, [])
-        if job.get("mode") == "enhance" and any(j["id"] == job["id"] for j in jobs):
+        if any(j["id"] == job["id"] for j in jobs):
             raise ValueError("算力端返回了重复的任务编号。")
         jobs.insert(0, job)
         save_json(JOBS_PATH, jobs)
+
+
+def _mark_unconfirmed(job: dict[str, Any]) -> None:
+    _transition(job, status="unconfirmed", submission_uncertain=True,
+                sync_error="未收到提交回执，将核对原队列与历史。请勿重复提交。")
+
+
+def _queue_single(job: dict[str, Any], workflow: dict, client) -> dict[str, Any]:
+    """Journal the exact request before POST. A crash can only lead to lookup, never replay."""
+    request_id = str(uuid.uuid4())
+    pending = dict(job, id=request_id, status="submitting", submission_id=request_id, request_marker=request_id)
+    # Use the recovery lock, not the global storage lock, for the network round trip.
+    with file_lock(TMP_DIR / f".transfer-{request_id}.lock"):
+        _record_job(pending)
+        try:
+            remote_id = client.queue_prompt(job["colab_url"], workflow, MONITOR.client_id, request_id)
+            if not isinstance(remote_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", remote_id):
+                raise ComfyError("算力端返回了无效的任务编号。")
+            saved = _transition(pending, id=remote_id, status="queued", submission_id=None)
+            if saved is None:
+                raise ComfyError("提交记录已变化。")
+            return saved
+        except PromptRejected as exc:
+            _transition(pending, status="error", submission_id=None, finished=time.time(), error=str(exc))
+            raise
+        except Exception as exc:
+            try:
+                _mark_unconfirmed(pending)
+            except OSError:
+                # The pre-POST record remains recoverable after a failed disk write.
+                logger.warning("任务 %s 等待恢复提交记录。", request_id)
+            raise ComfyError(f"任务 {request_id} 提交结果待确认。请在任务卡查找原任务，勿重复提交。") from exc
 
 
 def _prepare_gpu(cfg: dict[str, Any], url: str, engine: str, checkpoint: str | None = None) -> None:
@@ -483,6 +524,7 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
 
     mode = req.get("mode", "ref")
     segmented = _segmented(req)
+    target = direction.check_consent(cfg, req.get("director_consent")) if req.get("auto_direct") else None
     if not segmented and "segment_prompts" in req:
         raise ValueError("提供分镜时请启用分段生成。")
     seconds = sequence.duration(req) if segmented else clamp_video_seconds(req.get("seconds", 10))
@@ -509,21 +551,26 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
 
     if segmented:
         job = sequence.create_job(req, cfg, colab_url, tagged, chosen, task, extend_src, seconds, size)
-        if mode == "frames" and req.get("last_id"):
-            COMFY.ensure_end_guide(colab_url)
+        if req.get("review_on_warning"):
+            job["review_on_warning"] = True
+        if target:
+            job.update(auto_direct=True, director_target=target)
+        _check_series_worker(job, bool(chosen["audio"]))
         job.update(cast.job_metadata(chosen))
         job.update(project)
         with file_lock(TMP_DIR / f".transfer-{job['id']}.lock"):
             _record_job(job)
-            _run_sequence(job)
+            _run_sequence(job, checked=True)
             submitted = _get_job(job["id"])
             if submitted["status"] == "cancelled":
                 raise ValueError("分段任务已在准备期间取消，未提交到算力端。")
             if submitted["status"] == "error":
-                hint = "无法确认是否已提交，请先核对远端队列。" if submitted.get("submission_uncertain") else ""
-                raise ValueError(f"分段任务 {job['id']} 已保留。{hint}{submitted['error']}")
+                raise ValueError(f"分段任务 {job['id']} 已保留。{submitted['error']}")
             return submitted
 
+    media.ffmpeg_exe()  # All video results must be decoded before publication.
+    if extend_src:
+        COMFY.ensure_video_support(colab_url, cfg, audio=bool(chosen["audio"]), intensity=req.get("intensity", "off"))
     # Upload referenced media files to Colab ComfyUI
     _upload_chosen_to_colab(colab_url, chosen)
 
@@ -571,13 +618,9 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
         )
 
     _prepare_gpu(cfg, colab_url, engine)
-    prompt_id = COMFY.queue_prompt(colab_url, wf, MONITOR.client_id)
-
     job: dict[str, Any] = {
-        "id": prompt_id,
         "colab_url": colab_url,
         "created": time.time(),
-        "status": "queued",
         "mode": mode,
         "task": task,
         "engine": engine,
@@ -605,11 +648,11 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
         job["extend"] = {
             "source_id": extend_src["id"],
             "source_name": extend_src["name"],
+            "context_length": int(cfg["extend"]["context_length"]),
             "has_audio": bool(extend_src.get("has_audio")),
         }
 
-    _record_job(job)
-    return job
+    return _queue_single(job, wf, COMFY)
 
 
 def submit_image_job(req: dict[str, Any], *, batch: tuple[str, int, int] | None = None) -> dict[str, Any]:
@@ -656,13 +699,9 @@ def submit_image_job(req: dict[str, Any], *, batch: tuple[str, int, int] | None 
         task = "Edit" if refs else "T2I"
         details = {"image_size": req.get("image_size", "1.3K"), "steps": 8}
     _prepare_gpu(cfg, colab_url, engine, details.get("checkpoint"))
-    prompt_id = COMFY.queue_prompt(colab_url, wf, MONITOR.client_id)
-
     job: dict[str, Any] = {
-        "id": prompt_id,
         "colab_url": colab_url,
         "created": time.time(),
-        "status": "queued",
         "mode": "image",
         "task": task,
         "engine": engine,
@@ -685,8 +724,7 @@ def submit_image_job(req: dict[str, Any], *, batch: tuple[str, int, int] | None 
             label = req.get("view_label")
             if isinstance(label, str) and 1 <= len(label) <= 20:
                 job["view_label"] = label
-    _record_job(job)
-    return job
+    return _queue_single(job, wf, COMFY)
 
 
 # ------------------------------------------------------------------ Progress & ETA
@@ -781,10 +819,11 @@ def _get_job(job_id: str) -> dict[str, Any]:
 def _remote_id(job: dict[str, Any]) -> str:
     if job.get("segmented"):
         return job["segments"][job["segment_index"]]["prompt_id"]
-    return job["id"]
+    return job.get("remote_prompt_id") or job["id"]
 
 
-def _transition(job: dict[str, Any], *, after_cancel: bool = False, **changes: Any) -> dict[str, Any] | None:
+def _transition(job: dict[str, Any], *, after_cancel: bool = False, locating: bool = False,
+                **changes: Any) -> dict[str, Any] | None:
     """Reject stale writes. An acknowledged cancellation may supersede a poll, never a result."""
     with storage_transaction():
         jobs = load_json(JOBS_PATH, [])
@@ -795,14 +834,19 @@ def _transition(job: dict[str, Any], *, after_cancel: bool = False, **changes: A
             if current["status"] not in REMOTE_STATES or _remote_id(current) != _remote_id(job):
                 return None
         elif current != job:
-            return None
+            # A failed background poll can increment backoff during a manual lookup.
+            transient = {"sync_failures", "sync_error", "retry_after"}
+            if not locating or any(current.get(k) != job.get(k) for k in (current.keys() | job.keys()) - transient):
+                return None
+        if "id" in changes and any(j is not current and j["id"] == changes["id"] for j in jobs):
+            raise ValueError("算力端返回了重复的任务编号，无法自动关联。")
         if changes.get("status") == "review" and current["status"] == "cancelled":
             # Reacquire the reference protection in the same transaction as validation.
             sequence.validate_inputs(current, {a["id"]: a for a in load_json(ASSETS_PATH, [])})
         if current.get("segmented") and changes.get("status") in ("error", "cancelled"):
             stage = {"downloading": "download", "joining": "join"}.get(current["status"], "generate")
             changes.setdefault("retry_stage", stage)
-            if current["status"] == "submitting":
+            if current["status"] == "submitting" and "submission_uncertain" not in changes:
                 changes["submission_uncertain"] = True
         previous = current.copy()
         for key, value in changes.items():
@@ -810,6 +854,19 @@ def _transition(job: dict[str, Any], *, after_cancel: bool = False, **changes: A
                 current.pop(key, None)
             else:
                 current[key] = value
+        if locating or (current["status"] == "queued" and previous["status"] == "submitting"):
+            # A legacy server can return a different ID. No two job cards should
+            # be able to cancel the same remote prompt through different local IDs.
+            pid = _remote_id(current)
+            for other in jobs:
+                if other is current or other.get("colab_url") != current["colab_url"]:
+                    continue
+                if other.get("segmented"):
+                    bound = any(part.get("prompt_id") == pid for part in other["segments"])
+                else:
+                    bound = _remote_id(other) == pid
+                if bound:
+                    raise ValueError("原任务已关联另一条本地记录，请核对任务列表。")
         if current != previous:
             save_json(JOBS_PATH, jobs)
         return current
@@ -817,6 +874,9 @@ def _transition(job: dict[str, Any], *, after_cancel: bool = False, **changes: A
 
 def _progress(job: dict[str, Any], stats: dict[str, Any]) -> dict[str, Any]:
     status = job["status"]
+    if status == "unconfirmed" or (status == "submitting" and not job.get("segmented")):
+        return {"stage": status, "label": "正在核对提交结果" if status == "unconfirmed" else "正在提交到算力端",
+                "percent": 0, "eta": None, "live": False}
     snapshot = MONITOR.snapshot(_remote_id(job)) if status in REMOTE_STATES else None
     if job.get("mode") == "training":
         return lora_jobs.progress(job, snapshot)
@@ -829,6 +889,9 @@ def _progress(job: dict[str, Any], stats: dict[str, Any]) -> dict[str, Any]:
         return {"stage": status, "label": "本地拼接全部片段", "percent": 98, "eta": None, "live": False}
     if status == "review":
         return {"stage": status, "label": f"第 {idx+1}/{len(parts)} 段 · 等待审核",
+                "percent": round(97 * (idx + 1) / len(parts)), "eta": None, "live": False}
+    if status == "directing":
+        return {"stage": status, "label": f"AI 导演正在衔接第 {idx+1} 段与第 {idx+2} 段",
                 "percent": round(97 * (idx + 1) / len(parts)), "eta": None, "live": False}
     if status in ("preparing", "submitting"):
         label = "准备素材" if status == "preparing" else "提交工作流"
@@ -866,19 +929,27 @@ def _validate_image_output(path: Path) -> None:
         raise ValueError("图片成品损坏或无法解码，请重试下载。") from exc
 
 
-def _download_file(job: dict[str, Any], dest: Path) -> None:
-    is_image = job.get("mode") == "image"
+def _download_file(job: dict[str, Any], dest: Path) -> int | None:
+    def validate(path: Path) -> int | None:
+        if job.get("mode") == "image":
+            _validate_image_output(path)
+            return None
+        target = None
+        if job.get("segmented"):
+            target = job["segments"][job["segment_index"]]["frames"]
+        elif job.get("seconds"):
+            # A single H3 render rounds up to its grid, caps the timeline,
+            # then removes the motion context. Older extensions lack this setting.
+            context = job["extend"].get("context_length") if job.get("extend") else 0
+            if context is not None:
+                target = min(MAX_VIDEO_FRAMES, round(float(job["seconds"]) * FPS)) - int(context)
+        return media.validate_video_output(path, target)
+
     # A restart may have happened after replacing the file, before recording "done".
     if dest.is_file() and dest.stat().st_size:
-        if job.get("atomic_output") and not is_image:
-            return
         try:
-            if is_image:
-                _validate_image_output(dest)
-                return
-            if probe_media(dest, "video").get("width"):
-                return
-        except Exception:
+            return validate(dest)
+        except ValueError:
             logger.warning("任务 %s 的成品不完整，将重新下载", job["id"])
     if not job.get("remote_output") or not job.get("colab_url"):
         raise ValueError("缺少原任务的远程成品信息，无法恢复下载。")
@@ -887,11 +958,9 @@ def _download_file(job: dict[str, Any], dest: Path) -> None:
         COMFY.download_view(job["colab_url"], job["remote_output"], partial)
         if not partial.stat().st_size:
             raise ValueError("下载的成品为空。")
-        if is_image:
-            _validate_image_output(partial)
-        elif job.get("segmented") and not probe_media(partial, "video").get("width"):
-            raise ValueError("下载的分段缺少视频轨道，请重试下载。")
+        actual = validate(partial)
         partial.replace(dest)
+        return actual
     finally:
         partial.unlink(missing_ok=True)
 
@@ -919,23 +988,34 @@ def _finish_transfer(job: dict[str, Any]) -> None:
     # Retain the raw clip even if ffmpeg fails or the Colab runtime goes away.
     clip = OUTPUTS_DIR / f"{job_id}_clip.mp4"
     full = OUTPUTS_DIR / f"{job_id}_full.mp4"
-    if job.get("atomic_output") and all(p.is_file() and p.stat().st_size for p in (clip, full)):
-        _transition(job, status="done", local_file=full.name, clip_file=clip.name, finished=time.time())
-        return
     legacy = TMP_DIR / f"{job_id}_part.mp4"
     if job["status"] == "joining" and legacy.is_file() and not clip.exists():
         legacy.replace(clip)
-    _download_file(job, clip)
+    clip_frames = _download_file(job, clip)
+    src = next((a for a in list_assets() if a["id"] == job["extend"]["source_id"]), None)
+    # A published movie can still be recovered after losing the original.
+    # When available, its picture track must also be present in the movie.
+    full_frames = (clip_frames or 0) + (media.source_video_frames(LIBRARY_DIR / src["file"]) if src else 0)
+    if job.get("atomic_output") and full.is_file() and full.stat().st_size:
+        try:
+            media.validate_video_output(full, full_frames)
+        except ValueError:
+            logger.warning("任务 %s 的续拍成片不完整，将重新拼接", job_id)
+        else:
+            _transition(job, status="done", local_file=full.name, clip_file=clip.name, finished=time.time())
+            return
     joining = _transition(job, status="joining", clip_file=clip.name)
     if not joining:
         return
-    src = get_asset(job["extend"]["source_id"])
+    if not src:
+        raise ValueError("延伸原片已不在素材库中，请先恢复原片。")
     full_src = TMP_DIR / f"{job_id}_src.mp4"
     partial = TMP_DIR / f"{job_id}_joining.mp4"
     try:
         conform_video(LIBRARY_DIR / src["file"], full_src, int(job["width"]), int(job["height"]),
                       bool(src.get("has_audio")))
         join_clips(full_src, clip, partial)
+        media.validate_video_output(partial, full_frames)
         partial.replace(full)
         _transition(joining, status="done", local_file=full.name, finished=time.time())
     finally:
@@ -943,7 +1023,95 @@ def _finish_transfer(job: dict[str, Any]) -> None:
         partial.unlink(missing_ok=True)
 
 
-def _run_sequence(job: dict[str, Any]) -> None:
+def _check_series_worker(job: dict, audio: bool) -> None:
+    first_task = storyboard.clip_task(job["task"], job["segment_index"])
+    COMFY.ensure_video_support(job["colab_url"], job["settings"], initial_task=first_task,
+                               end_guide=bool(job.get("last_id")), audio=audio, intensity=job["intensity"])
+
+
+def _after_clip(job: dict, parts: list[dict]) -> dict:
+    """Decide what to do at a cut before either a GPU or a model call can start."""
+    idx = job["segment_index"]
+    final = idx + 1 == len(parts)
+    warning = (parts[idx].get("continuity") or {}).get("warning")
+    updates = dict(segments=parts, remote_output=None, stop_after_segment=None, pause_after_retake=None,
+                   review_reason=None, review_message=None)
+    if job.get("pause_after_retake"):
+        updates.update(status="review", review_reason="retake", review_message="重拍已完成，请选定要保留的版本。")
+    elif job.get("review_on_warning") and warning:
+        updates.update(status="review", review_reason="warning", review_message="发现疑似重复或卡帧，请核对后再继续。")
+    elif job.get("review"):
+        updates.update(status="review")
+    elif final:
+        updates.update(status="joining")
+    elif job.get("auto_direct"):
+        updates.update(status="directing")
+    else:
+        updates.update(status="preparing", segment_index=idx + 1)
+    if job.get("stop_after_segment") and updates["status"] != "joining":
+        stage = "generate" if updates["status"] == "preparing" else "review"
+        updates.update(status="cancelled", retry_stage=stage, finished=time.time())
+    return updates
+
+
+def _pause_direction(job: dict, message: str) -> None:
+    _transition(job, status="review", director_started=None, review_reason="director_error",
+                review_message=f"{message} 已保留原稿，尚未提交下一段。")
+
+
+def _direct_next(job: dict, assets: dict, *, checked: bool) -> dict | None:
+    """The index stays on the approved take until its successor's prompt is durable."""
+    idx = job["segment_index"]
+    if job.get("director_started") or job.get("auto_direct") is not True:
+        # A prior process died with a potentially billable request in flight.
+        _pause_direction(job, "上次 AI 续写中断，未自动重发。")
+        return None
+    upcoming = dict(job, segment_index=idx + 1)
+    try:
+        cfg = load_config()
+        direction.check_consent(cfg, job.get("director_target"))
+        sequence.validate_inputs(upcoming, assets)
+        if not checked:
+            _check_series_worker(upcoming, any(assets[r["id"]]["kind"] == "audio" for r in job["references"]))
+    except Exception as exc:
+        message = str(exc) if isinstance(exc, ValueError) else "未能确认下一段的素材或算力端，请检查连接。"
+        _pause_direction(job, message)
+        return None
+    started = _transition(job, director_started=True)
+    if not started:
+        return None
+
+    def still_approved() -> None:
+        # FFmpeg may spend several seconds finding the exact cut. A cancellation
+        # or service change in that window must win before the frames leave Studio.
+        latest = load_config()
+        provider = started["director_target"]["provider"]
+        if (_get_job(started["id"]) != started or latest["rewriter"]["provider"] != provider
+                or latest["rewriter"][provider] != cfg["rewriter"][provider]):
+            raise direction.DirectionChanged("任务或改写设置已改变，没有发送剪辑点画面。")
+
+    try:
+        suggestion = direction.suggest_next(started, cfg, before_send=still_approved)
+        prompt = sequence.validate_part_prompt(started, idx + 1, suggestion["prompt"], assets)
+        prompt = direction.validate_directed(prompt, started["segments"][idx + 1]["prompt"])
+    except Exception as exc:
+        # Never persist raw errors from an external service.
+        if str(exc) == BILLING_ERROR:
+            message = BILLING_ERROR
+        elif isinstance(exc, direction.DirectionChanged):
+            message = str(exc)
+        elif isinstance(exc, ValueError):
+            message = "AI 续写未通过画面、分镜、台词或素材检查。"
+        else:
+            message = "AI 续写失败，请检查服务连接和模型的看图能力。"
+        _pause_direction(started, message)
+        return None
+    parts = [dict(s) for s in started["segments"]]
+    parts[idx + 1].update(original_prompt=parts[idx + 1]["prompt"], prompt=prompt, director_applied=True)
+    return _transition(started, status="preparing", segments=parts, segment_index=idx + 1, director_started=None)
+
+
+def _run_sequence(job: dict[str, Any], *, checked: bool = False) -> None:
     """Advance one locked series to its next remote wait, or to completion."""
     idx = job["segment_index"]
     parts = [dict(s) for s in job["segments"]]
@@ -954,6 +1122,9 @@ def _run_sequence(job: dict[str, Any]) -> None:
             raise RuntimeError("上次提交中断，无法确认远端是否已接收，请先核对队列，重试可能重复生成。")
 
         if job["status"] == "downloading":
+            # Automatic continuations reuse the inventory checked for this series.
+            # Recheck when the user moved a download to a recovered tunnel.
+            checked = not job.get("force_reupload")
             suffix = f"_{parts[idx]['take_id']}" if parts[idx].get("take_id") else ""
             output = OUTPUTS_DIR / f"{job['id']}_{idx + 1:02d}{suffix}.mp4"
             _download_file(job, output)
@@ -967,44 +1138,56 @@ def _run_sequence(job: dict[str, Any]) -> None:
                     parts[idx]["continuity"] = check
             except Exception:
                 logger.warning("第 %d 段未能完成画面检查，本次生成继续。", idx + 1)
-            updates = {"segments": parts, "remote_output": None, "stop_after_segment": None}
-            if job.get("review"):
-                updates.update(status="review")
-                if job.get("stop_after_segment"):
-                    updates.update(status="cancelled", retry_stage="review", finished=time.time())
-            elif idx + 1 == len(parts):
-                updates.update(status="joining")
-            elif job.get("stop_after_segment"):
-                updates.update(status="cancelled", segment_index=idx + 1, retry_stage="generate", finished=time.time())
-            else:
-                updates.update(status="preparing", segment_index=idx + 1)
-            advanced = _transition(job, **updates)
+            advanced = _transition(job, **_after_clip(job, parts))
             if not advanced or advanced["status"] in ("cancelled", "review"):
                 return
             job = advanced
             idx = job["segment_index"]
 
         assets = {a["id"]: a for a in list_assets()}
+        if job["status"] == "directing":
+            advanced = _direct_next(job, assets, checked=checked)
+            if not advanced:
+                return
+            job = advanced
+            idx = job["segment_index"]
+            checked = True
         if job["status"] == "joining":
             full = sequence.assemble(job, assets)
             _transition(job, status="done", local_file=full.name, finished=time.time())
             return
 
+        if not checked:
+            _check_series_worker(job, any(assets.get(r["id"], {}).get("kind") == "audio" for r in job["references"]))
         workflow, _, steps, low = sequence.build_workflow(job, assets, COMFY)
         if idx == 0:
             _prepare_gpu(load_config(), job["colab_url"], "enhanced")
-        submitting = _transition(job, status="submitting", steps=steps, transition_step=low, force_reupload=None)
+        request_id = str(uuid.uuid4())
+        submitting = _transition(job, status="submitting", steps=steps, transition_step=low, force_reupload=None,
+                                 submission_id=request_id, request_marker=request_id)
         if not submitting:
             return  # Cancelled during reference preparation.
         job = submitting
-        prompt_id = COMFY.queue_prompt(job["colab_url"], workflow, MONITOR.client_id)
+        prompt_id = COMFY.queue_prompt(job["colab_url"], workflow, MONITOR.client_id, request_id)
         # Never mutate the snapshot used for the compare-and-swap.
         parts = [dict(s) for s in job["segments"]]
         parts[idx]["prompt_id"] = prompt_id
-        _transition(job, status="queued", segments=parts)
+        _transition(job, status="queued", segments=parts, submission_id=None)
+    except PromptRejected as exc:
+        _transition(job, status="error", error=f"第 {idx + 1} 段提交被拒绝：{exc}", finished=time.time(),
+                    submission_id=None, submission_uncertain=None)
     except Exception as exc:
-        logger.warning("分段任务 %s 第 %s 段 %s 失败：%s", job["id"], idx + 1, job["status"], exc)
-        _transition(job, status="error", error=f"第 {idx + 1} 段处理失败：{exc}", finished=time.time())
+        if job["status"] == "directing":
+            _pause_direction(job, "未能安全保存 AI 续写结果，请核对本地存储。")
+            return
+        if job["status"] == "submitting":
+            detail = "提交结果待确认。请先查找原任务，直接重试可能重复生成。"
+        else:
+            detail = f"处理失败：{exc}"
+        logger.warning("分段任务 %s 第 %s 段 %s：%s", job["id"], idx + 1, job["status"], detail)
+        invalid = job["status"] == "downloading" and isinstance(exc, media.InvalidVideoOutput)
+        _transition(job, status="error", error=f"第 {idx + 1} 段{detail}", finished=time.time(),
+                    invalid_video=True if invalid else None)
 
 
 def _download_worker(job_id: str) -> None:
@@ -1017,6 +1200,9 @@ def _download_worker(job_id: str) -> None:
                 return
             if job.get("segmented"):
                 _run_sequence(job)
+                return
+            if job["status"] == "submitting":
+                _mark_unconfirmed(job)
                 return
             try:
                 _finish_transfer(job)
@@ -1068,6 +1254,7 @@ def suggest_segment(job_id: str, req: dict[str, Any]) -> dict[str, Any]:
     config = load_config()
     rw = config["rewriter"]
     if (req.get("provider") != rw["provider"]
+            or ("expected_model" in req and req["expected_model"] != rw[rw["provider"]].get("model"))
             or (rw["provider"] == "openai" and req.get("base_url") != rw["openai"]["base_url"])):
         raise ValueError("改写服务已改变，请刷新页面并重新确认。")
     assets = {a["id"]: a for a in list_assets()}
@@ -1100,11 +1287,23 @@ def review_segment(job_id: str, req: dict[str, Any]) -> dict[str, Any]:
         assets = {a["id"]: a for a in load_json(ASSETS_PATH, [])}
         current = job["segments"][index]
         final = index == len(job["segments"]) - 1
+        for decision in ("keep_next_prompt", "disable_director"):
+            if decision in req and (type(req[decision]) is not bool or not job.get("auto_direct")
+                                    or action != "approve" or final):
+                raise ValueError("仅可在通过当前段时选择是否继续 AI 导演。")
+        skip_director = req.get("keep_next_prompt", job.get("review_reason") == "director_error")
+        if req.get("disable_director"):
+            job.pop("director_target", None)
+            job.pop("auto_direct", None)
         if "next_prompt" in req:
             if action != "approve" or final:
                 raise ValueError("只能在通过当前段时修改下一段。")
-            job["segments"][index+1]["prompt"] = sequence.validate_part_prompt(
-                job, index+1, req["next_prompt"], assets)
+            following = job["segments"][index+1]
+            edited = sequence.validate_part_prompt(job, index+1, req["next_prompt"], assets)
+            if edited != following["prompt"]:
+                # A manual edit or an already approved suggestion always wins.
+                skip_director = True
+                following["prompt"] = edited
         if action == "retake":
             updated = sequence.retake(job, index, req, assets)
         else:
@@ -1117,16 +1316,22 @@ def review_segment(job_id: str, req: dict[str, Any]) -> dict[str, Any]:
             if restore:
                 sequence.validate_inputs(job, assets)
                 for key in ("error", "finished", "retry_stage", "remote_output", "stop_after_segment",
-                            "submission_uncertain"):
+                            "submission_uncertain", "submission_id", "request_marker", "invalid_video",
+                            "pause_after_retake"):
                     job.pop(key, None)
                 job["status"] = "review"
             elif final:
                 job["status"] = "joining"
             else:
-                job.update(segment_index=index + 1, status="preparing")
-                sequence.validate_inputs(job, assets)
+                sequence.validate_inputs(dict(job, segment_index=index + 1), assets)
+                if job.get("auto_direct") and not skip_director:
+                    job["status"] = "directing"
+                else:
+                    job.update(segment_index=index + 1, status="preparing")
             updated = job
-        if "colab_url" in req and updated["status"] == "preparing":
+        for key in ("review_reason", "review_message", "director_started"):
+            updated.pop(key, None)
+        if "colab_url" in req and updated["status"] in ("preparing", "directing"):
             url = _target_url(req, {})
             if url != updated["colab_url"]:
                 updated.update(colab_url=url, force_reupload=True)
@@ -1143,6 +1348,78 @@ def review_segment(job_id: str, req: dict[str, Any]) -> dict[str, Any]:
     return updated
 
 
+def _output_fields(job: dict, entry: dict) -> dict:
+    if job.get("mode") == "training":
+        return lora_jobs.output_fields(job, entry)
+    is_image = job.get("mode") == "image"
+    error = check_image_wiring(entry, job.get("refs") or [], job.get("engine", "ph3")) if is_image else None
+    if job.get("mode") == "enhance":
+        saved = (entry.get("outputs") or {}).get("sv") or {}
+        output = find_saved_video({"outputs": {"sv": saved}})
+        if not output or not output["filename"].lower().endswith(".mp4"):
+            error = "增强任务缺少 MP4 成片，请检查 Colab 视频保存节点。"
+    else:
+        output = find_saved_image(entry) if is_image else find_saved_video(entry)
+    if error or not output:
+        error = error or ("ComfyUI 完成但未找到输出图片。" if is_image else "ComfyUI 完成但未找到输出视频。")
+        raise ValueError(error)
+    return dict(remote_output=output, atomic_output=True)
+
+
+def locate_job(job_id: str, *, colab_url: str | None = None) -> dict[str, Any]:
+    """Find an existing remote run. Never enqueue the segment being located."""
+    job = _get_job(job_id)
+    uncertain = job["status"] == "unconfirmed" or (
+        job["status"] == "error" and job.get("submission_uncertain"))
+    disconnected = job["status"] in ("queued", "running") and job.get("sync_error")
+    download = (job["status"] == "error" and job.get("remote_output")
+                and (not job.get("segmented") or job.get("retry_stage") == "download"))
+    if job.get("cancel_requested") or not (uncertain or disconnected or download):
+        raise ValueError("只能查找待确认、断线或下载失败的原任务。")
+    candidate = job.get("submission_id") if uncertain else _remote_id(job)
+    if not candidate:
+        raise ValueError("缺少原任务的请求编号，请人工核对 Colab 队列。")
+    url = _target_url({"colab_url": colab_url}, {}) if colab_url is not None else job["colab_url"]
+    if download:
+        # Never request a stale filename from another endpoint on the strength
+        # of a queue entry alone. Require the original successful output.
+        pid = candidate
+        entry = COMFY.get_history(url, pid)
+        if not entry:
+            raise ComfyError("未找到原任务的成品记录，已保留原地址。")
+        verify_prompt_row(entry.get("prompt"), pid, job.get("request_marker"))
+        status = entry.get("status") or {}
+        if (status.get("status_str", "success") != "success" or status.get("completed") is False
+                or any(m and m[0] in ("execution_interrupted", "execution_error") for m in status.get("messages", []))):
+            raise ComfyError("原任务没有成功完成的记录，未下载。")
+        fields = _output_fields(job, entry)
+        if any(fields.get(k) != job.get(k) for k in ("remote_output", "sha256")):
+            raise ComfyError("历史成品与原任务不一致，已保留原地址。")
+    elif uncertain:
+        pid = COMFY.find_prompt(url, candidate, unconfirmed=True)
+    else:
+        pid = COMFY.find_prompt(url, candidate, request_marker=job.get("request_marker"))
+    changes = dict(colab_url=url, status="downloading" if download else "queued",
+                   submission_id=None, submission_uncertain=None, error=None, finished=None,
+                   retry_stage=None, sync_error=None, sync_failures=None, retry_after=None, invalid_video=None)
+    if job.get("segmented"):
+        parts = [dict(s) for s in job["segments"]]
+        parts[job["segment_index"]]["prompt_id"] = pid
+        changes.update(segments=parts)
+        if url != job["colab_url"]:
+            changes.update(force_reupload=True)
+    elif pid != job_id:
+        changes.update(remote_prompt_id=pid)
+    if uncertain:
+        changes.update(request_marker=candidate)
+    updated = _transition(job, locating=True, **changes)
+    if not updated:
+        raise ValueError("查找期间任务已更新，请刷新后查看。")
+    if download:
+        _start_transfer(updated)
+    return updated
+
+
 def retry_job(job_id: str, *, colab_url: str | None = None) -> None:
     job = _get_job(job_id)
     if job.get("segmented"):
@@ -1151,10 +1428,11 @@ def retry_job(job_id: str, *, colab_url: str | None = None) -> None:
             raise ValueError("只能继续已失败、中止或无法同步的分段任务。")
         replace_download = job.get("retry_stage") == "download" and colab_url is not None
         stage = "generate" if migrating or replace_download else job.get("retry_stage")
-        changes = {"error": None, "finished": None, "retry_stage": None, "submission_uncertain": None}
+        changes = {"error": None, "finished": None, "retry_stage": None,
+                   "submission_uncertain": None, "submission_id": None, "invalid_video": None}
         if stage == "generate":
             url = _target_url({"colab_url": colab_url}, {}) if colab_url is not None else job["colab_url"]
-            if (migrating or replace_download) and url == job["colab_url"]:
+            if (migrating or (replace_download and not job.get("invalid_video"))) and url == job["colab_url"]:
                 raise ValueError("原任务可能仍在执行，请明确填写不同的 Colab 算力地址。")
             sequence.validate_inputs(job, {a["id"]: a for a in list_assets()})
             parts = [dict(s) for s in job["segments"]]
@@ -1189,17 +1467,18 @@ def retry_job(job_id: str, *, colab_url: str | None = None) -> None:
 # ------------------------------------------------------------------ Remote reconciliation
 
 
-def _queue_ids(queue: dict[str, Any], key: str) -> set[str]:
-    return {str(row[1]) for row in queue.get(key) or [] if len(row) > 1}
+def _queue_rows(queue: dict[str, Any], key: str) -> dict:
+    return {row[1]: row for row in queue.get(key) or []
+            if isinstance(row, (list, tuple)) and len(row) > 1 and isinstance(row[1], str)}
 
 
-def _queue_snapshot(url: str) -> tuple[set[str], set[str]]:
+def _queue_snapshot(url: str) -> tuple[dict, dict]:
     if not url:
         raise ValueError("任务缺少原 Colab 地址，无法同步。")
     queue = COMFY.get_queue(url)
     if not isinstance(queue, dict) or not any(k in queue for k in ("queue_running", "queue_pending")):
         raise ValueError("无法识别远端队列状态。")
-    return _queue_ids(queue, "queue_running"), _queue_ids(queue, "queue_pending")
+    return _queue_rows(queue, "queue_running"), _queue_rows(queue, "queue_pending")
 
 
 def _sync_failed(job: dict[str, Any], reason: str) -> None:
@@ -1208,11 +1487,13 @@ def _sync_failed(job: dict[str, Any], reason: str) -> None:
                 retry_after=time.time() + min(60, 4 * 2 ** (failures - 1)))
 
 
-def _reconcile(job: dict[str, Any], running: set[str], pending: set[str]) -> None:
+def _reconcile(job: dict[str, Any], running: dict, pending: dict) -> None:
     """History wins if the job finished while the user was cancelling it."""
     job_id = _remote_id(job)
-    clear = {"sync_error": None, "sync_failures": None, "retry_after": None}
+    clear = {"sync_error": None, "sync_failures": None, "retry_after": None,
+             "submission_uncertain": None, "submission_id": None}
     if job_id in running or job_id in pending:
+        verify_prompt_row(running.get(job_id) or pending.get(job_id), job_id, job.get("request_marker"))
         status = "running" if job_id in running else "queued"
         if job.get("cancel_requested") and (job["status"] != status or time.time() >= job.get("cancel_until", 0)):
             # A pending job can start before the server processes its removal.
@@ -1226,6 +1507,7 @@ def _reconcile(job: dict[str, Any], running: set[str], pending: set[str]) -> Non
     if not entry and not job.get("cancel_requested"):
         _sync_failed(job, "远端队列和历史记录均未找到此任务，请确认原 Colab 运行时仍在线。")
         return
+    verify_prompt_row((entry or {}).get("prompt"), job_id, job.get("request_marker"))
     status = (entry or {}).get("status") or {}
     clear.update(cancel_requested=None, cancel_until=None)
     clear.update(projects.usage(job, status))
@@ -1237,35 +1519,14 @@ def _reconcile(job: dict[str, Any], running: set[str], pending: set[str]) -> Non
         _transition(job, status="error", error=execution_error(entry), **finished)
         return
 
-    if job.get("mode") == "training":
-        try:
-            trained = lora_jobs.output_fields(job, entry)
-        except ValueError as exc:
-            _transition(job, status="error", error=str(exc), **finished)
-            return
-        transfer = _transition(job, status="downloading", **trained, **clear)
-        if transfer:
-            _start_transfer(transfer)
+    try:
+        fields = _output_fields(job, entry)
+    except ValueError as exc:
+        _transition(job, status="error", error=str(exc), **finished)
         return
-
-    is_image = job.get("mode") == "image"
-    error = check_image_wiring(entry, job.get("refs") or [], job.get("engine", "ph3")) if is_image else None
-    if job.get("mode") == "enhance":
-        saved = (entry.get("outputs") or {}).get("sv") or {}
-        output = find_saved_video({"outputs": {"sv": saved}})
-        if not output or not output["filename"].lower().endswith(".mp4"):
-            error = "增强任务缺少 MP4 成片，请检查 Colab 视频保存节点。"
-    else:
-        output = find_saved_image(entry) if is_image else find_saved_video(entry)
-    if error or not output:
-        error = error or ("ComfyUI 完成但未找到输出图片。" if is_image else "ComfyUI 完成但未找到输出视频。")
-        _transition(job, status="error", error=error, **finished)
-        return
-
     if job.get("segmented") and job.get("cancel_requested"):
         clear["stop_after_segment"] = True
-    transfer = _transition(job, status="downloading", remote_output=output,
-                           atomic_output=True, **clear)
+    transfer = _transition(job, status="downloading", **fields, **clear)
     if transfer:
         _start_transfer(transfer)
 
@@ -1318,6 +1579,12 @@ def refresh_jobs(job_id: str | None = None, *, background: bool = False) -> list
 
 def cancel_job(job_id: str) -> None:
     job = _get_job(job_id)
+    if job["status"] == "directing":
+        if not _transition(job, status="cancelled", finished=time.time(), retry_stage="review",
+                           director_started=None, review_revision=job.get("review_revision", 0) + 1,
+                           review_reason="director_error", review_message="已停止后续生成。已发出的 AI 请求可能计费。"):
+            raise ValueError("任务已进入下一阶段，请刷新后再试。")
+        return
     if job["status"] == "review":
         if not _transition(job, status="cancelled", finished=time.time(), retry_stage="review",
                            review_revision=job.get("review_revision", 0) + 1):
@@ -1327,7 +1594,7 @@ def cancel_job(job_id: str) -> None:
         if not _transition(job, status="cancelled", finished=time.time()):
             raise ValueError("任务已进入下一阶段，请刷新后再试。")
         return
-    if job["status"] not in REMOTE_STATES or not job.get("colab_url"):
+    if job["status"] not in ("queued", "running") or not job.get("colab_url"):
         raise ValueError("只能中止原 Colab 队列中正在等待或执行的任务。")
     if job.get("cancel_requested"):
         return
@@ -1342,6 +1609,7 @@ def cancel_job(job_id: str) -> None:
     url = job["colab_url"]
     job_id = _remote_id(job)
     running, pending = _queue_snapshot(url)
+    verify_prompt_row(running.get(job_id) or pending.get(job_id), job_id, job.get("request_marker"))
     if job_id in pending:
         action = "queued"
         COMFY.delete_queued(url, job_id)

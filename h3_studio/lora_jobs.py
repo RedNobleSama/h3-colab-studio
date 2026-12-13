@@ -13,7 +13,7 @@ from pathlib import Path
 from PIL import Image, ImageFilter, ImageOps
 
 from . import config, projects, training
-from .comfy_client import COMFY, MONITOR, ComfyError
+from .comfy_client import COMFY, ComfyError
 
 MAX_BYTES = 1024**3
 
@@ -103,7 +103,7 @@ def submit(req: dict) -> dict:
             raise ValueError("正在给此算力端提交训练，请勿重复点击。")
         for item in jobs._read_jobs():
             if (item.get("mode") == "training" and item.get("colab_url") == url and
-                    item["status"] in jobs.REMOTE_STATES):
+                    item["status"] in (*jobs.REMOTE_STATES, "submitting")):
                 raise ValueError("该地址已有训练在排队或运行，请先查看任务进度。")
         with tempfile.TemporaryDirectory(dir=config.TMP_DIR, prefix="lora-") as folder:
             directory = Path(folder)
@@ -114,19 +114,12 @@ def submit(req: dict) -> dict:
                 if COMFY.upload_file(url, directory / name, remote_name=name, force=True) != name:
                     raise ComfyError("训练图上传后的文件名不一致，已停止，未提交训练。")
         jobs._prepare_gpu(config.load_config(), url, "training", params["checkpoint"])
-        try:
-            pid = COMFY.queue_prompt(url, graph, MONITOR.client_id)
-            if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", pid):
-                raise ValueError("无法识别训练任务编号")
-            info = {k: params[k] for k in (
-                "engine", "checkpoint", "name", "trigger", "steps", "rank", "learning_rate", "seed", "backup", "images"
-            )}
-            job = dict(info, **project, **character, id=pid, mode="training", task="人物 LoRA 训练",
-                       image_count=len(names), run_id=run, created=time.time(), colab_url=url, status="queued")
-            jobs._record_job(job)
-        except Exception as exc:
-            raise ComfyError(f"训练提交未确认，请先核对远端队列，勿重复提交。{exc}") from exc
-    return job
+        info = {k: params[k] for k in (
+            "engine", "checkpoint", "name", "trigger", "steps", "rank", "learning_rate", "seed", "backup", "images"
+        )}
+        job = dict(info, **project, **character, mode="training", task="人物 LoRA 训练",
+                   image_count=len(names), run_id=run, created=time.time(), colab_url=url)
+        return jobs._queue_single(job, graph, COMFY)
 
 
 def _filename(job: dict) -> str:

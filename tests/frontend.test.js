@@ -221,6 +221,38 @@ test("失联和取消失败有明确提示，移除记录与重试不会重新�
   assert.ok(!calls.some((c) => c.url.includes("/api/generate/")));
 });
 
+test("提交结果待确认时按新地址查找原任务，不重发生成请求或中止未知任务", async () => {
+  const { ctx, $, calls, responses, setUrl } = await studio();
+  setUrl("https://new.invalid");
+  const job = { id: "unknown", status: "unconfirmed", colab_url: "https://old.invalid", submission_uncertain: true };
+  responses["/api/jobs"] = { jobs: [job] };
+  await ctx.loadJobs();
+  const card = () => $("jobList").children[0];
+  const action = (name) => card().querySelector(".job-actions").children.find((a) => a.textContent === name);
+  assert.match(card().markup, /待确认/);
+  assert.ok(action("仅移除本地记录"));
+  assert.equal(action("中止任务"), undefined);
+  assert.equal(action("继续生成"), undefined);
+  let message;
+  ctx.confirm = (text) => { message = text; return true; };
+  $("workerToken").value = "unsaved";
+  await action("查找原任务").onclick();
+  assert.ok(calls.every((c) => c.method === "GET"));
+  $("workerToken").value = "";
+  await action("查找原任务").onclick();
+  assert.match(message, /new.invalid/);
+  const posts = calls.filter((c) => c.method !== "GET");
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].url, "/api/jobs/unknown/locate");
+  assert.equal(posts[0].body.colab_url, "https://new.invalid");
+  Object.assign(job, { status: "error", submission_id: "uuid", segment_index: 0,
+    segments: [{}, {}], retry_stage: "generate" });
+  await ctx.loadJobs();
+  await action("查找原任务").onclick();
+  assert.match(message, /自动生成剩余 1 段/);
+  assert.ok(action("继续生成"));
+});
+
 test("删除素材时确认，后端拒绝删除时保留引用", async () => {
   const { ctx, $, calls, responses, state } = await studio();
   state.assets = [{ id: "v", name: "source.mp4", kind: "video" }];
@@ -461,6 +493,25 @@ test("手动分镜按原描述的首次引用顺序编号，并保留原始素�
   await ctx.doGenerate();
   assert.equal(calls[0].body.prompt, original);
   assert.deepEqual(calls[0].body.segment_prompts, ["Make <Picture 2> wave", "Follow <Picture 1>"]);
+});
+
+test("短片可在原地址明确重拍，普通重试下载不提交地址", async () => {
+  const { ctx, $, calls, responses } = await studio();
+  const job = { id: "short", colab_url: "https://old.invalid", status: "error", retry_stage: "download",
+    invalid_video: true, segment_index: 1, segments: [{file: "one.mp4"}, {}], remote_output: {filename: "two.mp4"} };
+  responses["/api/jobs"] = { jobs: [job] };
+  await ctx.loadJobs();
+  const actions = $("jobList").children[0].querySelector(".job-actions").children;
+  const generate = actions.find((a) => a.textContent === "重新生成本段");
+  const retries = () => calls.filter((c) => c.url === "/api/jobs/short/retry");
+  ctx.confirm = (text) => { assert.match(text, /先重试下载/); return false; };
+  await generate.onclick();
+  assert.equal(retries().length, 0);
+  await actions.find((a) => a.textContent === "重试下载").onclick();
+  assert.deepEqual(retries()[0].body, {});
+  ctx.confirm = () => true;
+  await generate.onclick();
+  assert.equal(retries()[1].body.colab_url, job.colab_url);
 });
 
 test("中间段可在原地址重试下载并继续，也可确认换地址重新生成本段", async () => {
@@ -1168,6 +1219,160 @@ test("主配角增减重排场景标签，附图和声音绑定可编辑并使�
   assert.match($("castSummary").textContent, /2 位人物、2 张附图、0 段声音/);
 });
 
+test("复用 SD 原始描述时不留下优先级更高的重复提示词", async () => {
+  const {ctx, $, state, calls, responses, setUrl} = await studio({workspace:true, assets:workspaceAssets()});
+  ctx.confirm = () => true;
+  state.assets[0].sd_recipe = {
+    engine:"sdxl", task:"T2I", aspect:"3:4", prompt:"green dress", final_prompt:"green dress  ",
+    steps:26, cfg:5, seed:42, checkpoint:"style.safetensors", tray:[],
+  };
+  ctx.selectCharacter(state.assets[0]);
+  $("btnEditCharacter").onclick();
+  $("reuseRecipe").onclick();
+  assert.equal($("finalPromptInput").value, "");
+  assert.equal($("finalPromptDetails").open, false);
+  assert.match($("promptSource").textContent, /主描述/);
+  $("promptInput").value = "red jacket";
+  $("promptInput").oninput();
+  responses["/api/generate/image"] = {job:{task:"T2I"}};
+  setUrl("https://worker.invalid");
+  await ctx.doGenerate();
+  const {body} = calls.find(call => call.url === "/api/generate/image");
+  assert.equal(body.prompt, "red jacket");
+  assert.equal(body.final_prompt, "");
+});
+
+test("提交区指向实际采用的主描述、最终提示词或分镜", async () => {
+  const {ctx, $, state} = await studio();
+  $("promptInput").value = "开门\n倒茶\n关门";
+  $("promptInput").oninput();
+  assert.match($("promptSource").textContent, /主描述/);
+  $("finalPromptInput").value = "a person";
+  $("finalPromptInput").oninput();
+  assert.match($("promptSource").textContent, /最终提示词/);
+  $("promptSource").click();
+  assert.equal($("finalPromptDetails").open, true);
+  assert.equal($("finalPromptInput").focused, true);
+  state.rewriteSource = "old single shot";
+  enableSegments(ctx, $, 30);
+  assert.match($("promptSource").textContent, /主描述/);
+  assert.equal(ctx.collectRequestPayload().final_prompt, "");
+  $("finalPromptInput").oninput();
+  assert.match($("promptSource").textContent, /共用提示词/);
+  assert.equal(ctx.collectRequestPayload().final_prompt, "a person");
+  $("btnClearFinalPrompt").click();
+  $("btnManualStoryboard").click();
+  assert.match($("promptSource").textContent, /分镜/);
+  $("promptSource").click();
+  assert.equal($("storyboardList").children[0].querySelector("textarea").focused, true);
+  $("btnClearStoryboard").click();
+  assert.match($("promptSource").textContent, /主描述/);
+});
+
+test("AI 批量描述按原图 ID 跟随 SD 主角、配角和场景图变动", async () => {
+  const {ctx, $, state, calls, responses, setUrl} = await studio({workspace:true, assets:workspaceAssets()});
+  ctx.confirm = () => true;
+  setUrl("https://worker.invalid");
+  ctx.onAssetClick(state.assets.find(a => a.id === "side"));
+  ctx.onAssetClick(state.assets.find(a => a.id === "cafe"));
+  $("promptInput").value = "在 @图片2";
+  $("takesCount").value = "2";
+  responses["/api/prompt-draft"] = {prompt:"走进 @图片2\n走出 @图片2"};
+  await $("writeTakes").onclick();
+  ctx.setMode("image");
+  ctx.selectCharacter(state.assets[0]);
+  assert.equal($("videoTakes").value, "走进 @图片3\n走出 @图片3");
+  addCostar($, "guest");
+  assert.equal($("videoTakes").value, "走进 @图片4\n走出 @图片4");
+  $("trayItems").children[0].querySelector(".btn-icon").onclick();
+  assert.equal($("videoTakes").value, "走进 @图片3\n走出 @图片3");
+  responses["/api/generate/videos"] = {jobs:[{}, {}]};
+  await $("queueVideos").onclick();
+  const {body} = calls.find(c => c.url === "/api/generate/videos");
+  assert.deepEqual(body.tray.map(item => item.id), ["lead","guest","cafe"]);
+  assert.deepEqual(body.prompts, ["走进 @图片3","走出 @图片3"]);
+  assert.equal(body.prompt, "");
+  assert.equal(body.final_prompt, "");
+});
+
+test("批量引用失效时保留文字和原绑定，跨项目恢复后仍须核对才能换图", async () => {
+  const {ctx, $, state, calls, responses, setUrl} = await studio({workspace:true, assets:workspaceAssets()});
+  ctx.confirm = () => true;
+  localProjects(responses);
+  setUrl("https://worker.invalid");
+  const cafe = state.assets.find(a => a.id === "cafe");
+  ctx.onAssetClick(cafe);
+  ctx.onAssetClick(state.assets.find(a => a.id === "side"));
+  const original = "走进 @圖片1\n离开 @Image 1";
+  $("videoTakes").value = original;
+  $("videoTakes").oninput();
+  $("trayItems").children[0].querySelector(".btn-icon").onclick();
+  assert.equal($("takesWarning").classList.hidden, false);
+  assert.equal($("videoTakes").value, original);
+  $("projectName").value = "场景";
+  await $("saveProject").onclick();
+  $("newProject").onclick();
+  $("projectSelect").value = "abc";
+  await $("projectSelect").onchange();
+  assert.equal($("videoTakes").value, original);
+  assert.equal($("takesWarning").classList.hidden, false);
+  calls.length = 0;
+  await $("queueVideos").onclick();
+  await $("writeTakes").onclick();
+  assert.equal(calls.length, 0);
+  ctx.onAssetClick(cafe);
+  assert.equal($("takesWarning").classList.hidden, true);
+  assert.equal($("videoTakes").value, "走进 @圖片2\n离开 @Image 2");
+  ctx.setMode("frames");
+  await $("queueVideos").onclick();
+  assert.equal(calls.length, 0);
+  ctx.setMode("ref");
+  ctx.selectCharacter(state.assets[0]);
+  $("trayItems").children[1].querySelector(".btn-icon").onclick();
+  ctx.onAssetClick(state.assets.find(a => a.id === "base"));
+  ctx.confirm = () => false;
+  $("relinkTakes").click();
+  assert.equal($("takesWarning").classList.hidden, false);
+  ctx.confirm = () => true;
+  $("relinkTakes").click();
+  assert.equal($("takesWarning").classList.hidden, true);
+  responses["/api/generate/videos"] = {jobs:[{}, {}]};
+  await $("queueVideos").onclick();
+  const {body} = calls.find(c => c.url === "/api/generate/videos");
+  assert.equal(body.tray[2].id, "base");
+  assert.deepEqual(body.prompts, ["走进 @圖片3","离开 @Image 3"]);
+});
+
+test("手动修正失效的批量编号时按当前素材顺序解释新输入的编号", async () => {
+  const {ctx, $, state} = await studio({workspace:true, assets:workspaceAssets()});
+  for (const id of ["side", "cafe", "base"]) ctx.onAssetClick(state.assets.find(a => a.id === id));
+  $("videoTakes").value = "第一行 @图片1\n第二行 @图片1";
+  $("videoTakes").oninput();
+  $("trayItems").children[0].querySelector(".btn-icon").onclick();
+  assert.equal($("takesWarning").classList.hidden, false);
+  $("videoTakes").value = "第一行 @图片2\n第二行 @图片2";
+  $("videoTakes").oninput();
+  assert.equal($("takesWarning").classList.hidden, true);
+  assert.equal($("videoTakes").value, "第一行 @图片2\n第二行 @图片2");
+  ctx.selectCharacter(state.assets[0]);
+  assert.equal($("videoTakes").value, "第一行 @图片3\n第二行 @图片3");
+});
+
+test("批量编号分别跟踪图像、音频和视频，延伸原片不占视频编号", async () => {
+  const assets = workspaceAssets().concat(["clip1", "clip2"].map(id => ({id, name:id, kind:"video"})));
+  const {ctx, $, state} = await studio({workspace:true, assets});
+  for (const id of ["cafe", "clip1", "clip2", "voice"]) ctx.onAssetClick(state.assets.find(a => a.id === id));
+  $("videoTakes").value = "场景 @图片1，声音 @音频1\n动作 @Video2";
+  $("videoTakes").oninput();
+  const extend = $("trayItems").children[1].querySelector('input[type="checkbox"]');
+  extend.checked = true;
+  extend.onchange();
+  assert.equal($("videoTakes").value, "场景 @图片1，声音 @音频1\n动作 @Video1");
+  $("trayItems").children[3].querySelector(".btn-icon").onclick();
+  assert.equal($("takesWarning").classList.hidden, false);
+  assert.match($("takesIssue").textContent, /@音频1/);
+});
+
 test("人物档案恢复原 SD 图生图配方，不提交任务，缺失底图不覆盖当前编辑", async () => {
   const {ctx, $, state, calls} = await studio({workspace: true, assets: workspaceAssets()});
   ctx.confirm = () => true;
@@ -1465,4 +1670,286 @@ test("空白描述直接 AI 分镜、单段改写、共用提示词与批量描�
   assert.equal(calls.at(-1).body.count, 2);
   assert.equal($("videoTakes").value, "开门\n泡茶");
   assert.equal(calls.length, 4);
+});
+
+function toggleControl($, id, enabled = true) {
+  $(id).checked = enabled;
+  $(id).onchange();
+}
+
+test("分段审核三选一，改为短片、Lite 或生图时不夹带连续镜头规则", async () => {
+  const {ctx, $, state, calls, setUrl, responses} = await studio();
+  setUrl("https://worker.invalid");
+  ctx.setMode("text");
+  ctx.syncSecondsUI(30);
+  $("promptInput").value = "进店\n点单\n坐下";
+  const payload = () => ctx.collectRequestPayload();
+  assert.equal(payload().review, undefined);
+  assert.equal(payload().review_on_warning, undefined);
+  toggleControl($, "reviewWarningInput");
+  assert.match($("reviewHint").textContent, /卡帧、循环/);
+  assert.equal(payload().review_on_warning, true);
+  assert.equal(payload().review, undefined);
+  toggleControl($, "reviewInput");
+  assert.equal(payload().review_on_warning, undefined);
+  assert.equal(payload().review, true);
+  toggleControl($, "autoReviewInput");
+  assert.equal(payload().review, undefined);
+  toggleControl($, "reviewWarningInput");
+  $("continuityNotes").value = "  右手端杯\n侧面来光。  ";
+  $("continuityNotes").oninput();
+  assert.equal(payload().long_take, undefined);
+  assert.equal(payload().continuity_notes, "右手端杯\n侧面来光。");
+  toggleControl($, "longTakeInput");
+  assert.match($("continuitySummary").textContent, /已填要求/);
+  responses["/api/generate/video"] = {job:{}};
+  await ctx.doGenerate();
+  assert.equal(calls[0].body.long_take, true);
+  assert.equal(calls[0].body.review_on_warning, true);
+  assert.equal(calls[0].body.continuity_notes, "右手端杯\n侧面来光。");
+  toggleControl($, "autoDirectInput");
+  ctx.syncSecondsUI(150);
+  assert.match($("directorCalls").textContent, /10 次/);
+  const hidden = () => {
+    assert.equal(state.segmented, false);
+    assert.equal($("reviewOption").classList.hidden, true);
+    for (const key of ["long_take", "continuity_notes", "auto_direct", "director_consent", "review", "review_on_warning"]) {
+      assert.equal(payload()[key], undefined);
+    }
+  };
+  $("engineInput").value = "lite";
+  $("engineInput").onchange();
+  hidden();
+  $("engineInput").value = "enhanced";
+  ctx.syncSecondsUI(10);
+  hidden();
+  ctx.syncSecondsUI(30);
+  ctx.setMode("image");
+  hidden();
+  ctx.setMode("text");
+  assert.equal(payload().long_take, true);
+  assert.equal(payload().review_on_warning, true);
+});
+
+test("AI 导演逐次确认剪辑点画面、分镜、模型和费用，取消不提交，切换服务重新确认", async () => {
+  const {ctx, $, state, calls, responses, setUrl} = await studio();
+  setUrl("https://worker.invalid");
+  $("exampleStory").click();
+  toggleControl($, "reviewWarningInput");
+  toggleControl($, "autoDirectInput");
+  const notices = [];
+  let accepted = false;
+  connectWriter(ctx, state, message => { notices.push(message); return accepted; });
+  state.config.rewriter.openai.api_key = "private-key";
+  assert.equal(ctx.collectRequestPayload().director_consent, undefined);
+  assert.equal(ctx.collectRequestPayload().auto_direct, undefined);
+  await ctx.doGenerate();
+  assert.equal(calls.length, 0);
+  for (const pattern of [/3 帧/, /相邻两段分镜/, /连续性要求/, /llm.invalid/, /test-vision/, /2 次/, /费用/, /重拍另计/]) {
+    assert.match(notices[0], pattern);
+  }
+  accepted = true;
+  responses["/api/generate/video"] = {job:{}};
+  await ctx.doGenerate();
+  const request = calls[0].body;
+  assert.equal(request.review_on_warning, true);
+  assert.equal(request.auto_direct, true);
+  assert.deepEqual(request.director_consent, {provider:"openai", base_url:"https://llm.invalid/v1", model:"test-vision"});
+  assert.doesNotMatch(JSON.stringify([request, notices]), /private-key/);
+  state.config.rewriter = {provider:"gemini", gemini:{model:"gemini-test", has_key:true}};
+  toggleControl($, "reviewInput");
+  await ctx.doGenerate();
+  assert.match(notices[2], /Google Gemini.*gemini-test/);
+  assert.equal(calls[2].body.review, true);
+  assert.equal(calls[2].body.review_on_warning, undefined);
+  assert.deepEqual(calls[2].body.director_consent, {provider:"gemini", model:"gemini-test"});
+  state.config.rewriter.gemini.has_key = false;
+  await ctx.doGenerate();
+  assert.match($("toasts").children.at(-1).textContent, /API Key/);
+  assert.equal(notices.length, 3);
+  assert.equal(calls.length, 4);
+});
+
+test("项目与标签页草稿仅保存导演偏好，恢复后按当前服务再次确认", async () => {
+  const {ctx, $, state, calls, responses, setUrl, cache} = await studio({workspace:true});
+  localProjects(responses);
+  connectWriter(ctx, state);
+  setUrl("https://worker.invalid");
+  $("projectName").value = "杯子";
+  $("continuityNotes").value = "右手拿杯，袖口两颗扣子。";
+  toggleControl($, "longTakeInput");
+  toggleControl($, "autoDirectInput");
+  toggleControl($, "reviewWarningInput");
+  $("exampleStory").click();
+  responses["/api/generate/video"] = {job:{}};
+  await ctx.doGenerate();
+  await $("saveProject").onclick();
+  const saved = calls.find(c => c.url === "/api/projects" && c.method === "POST").body;
+  assert.equal(saved.draft.autoDirect, true);
+  assert.equal(saved.draft.longTake, true);
+  assert.equal(saved.draft.reviewOnWarning, true);
+  ctx.window.onpagehide();
+  for (const text of [JSON.stringify(saved), ...cache.values()]) {
+    assert.doesNotMatch(text, /llm.invalid|worker.invalid|test-vision|director_consent|director_target|expected_provider/);
+  }
+  const fresh = await studio({workspace:true, cache});
+  assert.equal(fresh.$("continuityNotes").value, "右手拿杯，袖口两颗扣子。");
+  assert.equal(fresh.$("storyboardWarning").classList.hidden, true);
+  assert.equal(fresh.$("continuityOptions").open, true);
+  fresh.setUrl("https://worker.invalid");
+  fresh.state.config.rewriter.gemini.model = "new-model";
+  fresh.ctx.confirm = msg => { assert.match(msg, /new-model/); return false; };
+  await fresh.ctx.doGenerate();
+  assert.equal(fresh.calls.length, 0);
+  $("newProject").onclick();
+  for (const id of ["longTakeInput", "reviewWarningInput", "autoDirectInput"]) assert.equal($(id).checked, false);
+  assert.equal($("continuityNotes").value, "");
+  $("projectSelect").value = "abc";
+  await $("projectSelect").onchange();
+  for (const id of ["longTakeInput", "reviewWarningInput", "autoDirectInput"]) assert.equal($(id).checked, true);
+});
+
+test("连续性要求参与 AI 分镜和单段草稿，改动后请先核对，草稿不授权自动续写", async () => {
+  const {ctx, $, state, calls, responses, setUrl} = await studio();
+  setUrl("https://worker.invalid");
+  ctx.setMode("text");
+  ctx.syncSecondsUI(30);
+  toggleControl($, "longTakeInput");
+  toggleControl($, "autoDirectInput");
+  $("continuityNotes").value = "主角向右走。";
+  const notices = [];
+  connectWriter(ctx, state, msg => { notices.push(msg); return true; });
+  responses["/api/rewrite"] = {segments: ["开门", "倒茶", "喝茶"].map(prompt => ({prompt, seconds:10}))};
+  await ctx.doRewrite();
+  const shot = $("storyboardList").children[1].querySelector("button");
+  responses["/api/prompt-draft"] = {prompt:"她端起茶壶，倒出热茶。"};
+  await shot.onclick();
+  assert.equal(calls.length, 2);
+  for (const request of calls) {
+    assert.equal(request.body.continuity_notes, "主角向右走。");
+    assert.equal(request.body.long_take, true);
+    assert.equal(request.body.auto_direct, undefined);
+    assert.equal(request.body.director_consent, undefined);
+  }
+  for (const notice of notices) {
+    assert.match(notice, /连续镜头设置与要求/);
+    assert.doesNotMatch(notice, /额外调用/);
+  }
+  $("continuityNotes").value = "主角穿绿裙。";
+  $("continuityNotes").oninput();
+  assert.equal($("storyboardWarning").classList.hidden, false);
+  await shot.onclick();
+  await ctx.doGenerate();
+  assert.equal(calls.length, 2);
+  $("keepStoryboard").onclick();
+  assert.equal($("storyboardWarning").classList.hidden, true);
+  toggleControl($, "longTakeInput", false);
+  assert.equal($("storyboardWarning").classList.hidden, false);
+  toggleControl($, "longTakeInput", true);
+  toggleControl($, "autoDirectInput", false);
+  assert.equal($("storyboardWarning").classList.hidden, true);
+  responses["/api/generate/video"] = {job:{}};
+  await ctx.doGenerate();
+  assert.equal(calls[2].body.continuity_notes, "主角穿绿裙。");
+  assert.equal(calls[2].body.segment_prompts[1], "她端起茶壶，倒出热茶。");
+  assert.equal(calls[2].body.auto_direct, undefined);
+});
+
+test("连续性要求拒绝编号、台词标签和过长文字，避免误发给模型", async () => {
+  const {ctx, $, state, calls, setUrl} = await studio();
+  connectWriter(ctx, state);
+  setUrl("https://worker.invalid");
+  ctx.syncSecondsUI(30);
+  for (const text of ["@图片1", "<Subject 1>", "<Picture 2>", "<d>早</d>", "字".repeat(501)]) {
+    $("continuityNotes").value = text;
+    await ctx.doGenerate();
+    await ctx.doRewrite();
+    await $("writeIdea").onclick();
+    assert.equal($("continuityOptions").open, true);
+    assert.equal($("continuityNotes").focused, true);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("调整连续性设置后不套用正在返回的旧分镜", async () => {
+  const {ctx, $, state, responses} = await studio();
+  connectWriter(ctx, state);
+  ctx.syncSecondsUI(30);
+  let done;
+  responses["/api/rewrite"] = new Promise(resolve => { done = resolve; });
+  const pending = ctx.doRewrite();
+  toggleControl($, "longTakeInput");
+  done({segments: ["开门", "倒茶", "喝茶"].map(prompt => ({prompt, seconds:10}))});
+  await pending;
+  assert.equal(state.storyboard, null);
+  assert.match($("rewriteStatus").textContent, /已变化/);
+});
+
+test("AI 导演工作时可停止后续，暂停显示原因，查看分镜支持原稿和实际稿对照", async () => {
+  const {ctx, $, calls, responses} = await studio();
+  const job = {
+    id:"movie", status:"directing", mode:"text", segment_index:0, auto_direct:true, long_take:true,
+    director_target:{provider:"gemini", model:"test-model"}, continuity_notes:"深色袖口",
+    segments:[{seconds:8,prompt:"进店",file:"first.mp4"}, {seconds:8,prompt:"落座"}]
+  };
+  responses["/api/jobs"] = {jobs:[job]};
+  const card = () => $("jobList").children[0];
+  const action = label => card().querySelector(".job-actions").children.find(a => a.textContent === label);
+  await ctx.loadJobs();
+  assert.equal(action("删除"), undefined);
+  assert.match(card().markup, /AI 导演衔接中/);
+  assert.match(card().markup, /连续长镜头/);
+  ctx.confirm = text => { assert.match(text, /计费/); return false; };
+  await action("停止后续").onclick();
+  assert.equal(calls.length, 1);
+  ctx.confirm = () => true;
+  await action("停止后续").onclick();
+  assert.equal(calls[1].url, "/api/jobs/movie/cancel");
+  Object.assign(job, {status:"review", review_reason:"director_error", review_message:"未能衔接，<已保留>原稿。"});
+  await ctx.loadJobs();
+  assert.match(card().markup, /AI 导演已暂停/);
+  assert.match(card().markup, /&lt;已保留&gt;/);
+  Object.assign(job, {review_reason:"warning", review_message:"请核对动作。"});
+  await ctx.loadJobs();
+  assert.match(card().markup, /异常待审核/);
+  assert.match(card().markup, /请核对动作/);
+  Object.assign(job, {status:"done", review_message:undefined, review_reason:undefined});
+  Object.assign(job.segments[1], {original_prompt:"落座", prompt:"向左转身后坐下"});
+  await ctx.loadJobs();
+  action("查看分镜").onclick();
+  assert.match($("promptJobParams").textContent, /深色袖口/);
+  assert.match($("promptJobParams").textContent, /test-model/);
+  assert.equal($("comparePrompts").classList.hidden, false);
+  assert.doesNotMatch($("promptModalBody").textContent, /落座/);
+  $("comparePrompts").click();
+  assert.match($("promptModalBody").textContent, /原稿\n落座\n\n当前分镜\n向左转身后坐下/);
+  $("comparePrompts").click();
+  assert.doesNotMatch($("promptModalBody").textContent, /落座/);
+  responses["/api/jobs"] = {jobs:[{id:"other", status:"done", mode:"text", prompt:"其它任务"}]};
+  await ctx.loadJobs();
+  action("提示词").onclick();
+  assert.equal($("comparePrompts").classList.hidden, true);
+  assert.equal($("promptModalBody").textContent, "其它任务");
+});
+
+test("恢复自动导演会提示额外费用，重拍段下载后先停下供审核", async () => {
+  const {ctx, $, calls, responses} = await studio();
+  const job = {id:"lost", status:"error", retry_stage:"download", remote_output:{filename:"part.mp4"},
+    auto_direct:true, director_target:{provider:"openai",base_url:"https://ai.invalid",model:"vision"},
+    segment_index:0, segments:[{},{}], colab_url:"https://worker.invalid"};
+  responses["/api/jobs"] = {jobs:[job]};
+  const action = label => $("jobList").children[0].querySelector(".job-actions").children.find(a => a.textContent === label);
+  await ctx.loadJobs();
+  const notices = [];
+  ctx.confirm = msg => { notices.push(msg); return false; };
+  await action("重试下载").onclick();
+  await action("查找原任务").onclick();
+  assert.equal(notices.length, 2);
+  for (const msg of notices) assert.match(msg, /ai.invalid.*vision.*计费/);
+  assert.ok(calls.every(c => c.method === "GET"));
+  job.pause_after_retake = true;
+  await ctx.loadJobs();
+  await action("重试下载").onclick();
+  assert.equal(notices.length, 2);
+  assert.ok(calls.some(c => c.url === "/api/jobs/lost/retry"));
 });

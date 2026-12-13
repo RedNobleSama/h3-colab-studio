@@ -56,7 +56,7 @@ class TestSegmentMedia(unittest.TestCase):
     def test_mixed_tracks_trim_padding_and_order(self) -> None:
         paths = [
             self._clip("silent.mp4", "color=red:s=96x160:r=30:d=1"),
-            self._clip("short.mp4", "color=lime:s=64x64:r=24:d=0.25", tone=0.125),
+            self._clip("short.mp4", "color=lime:s=64x64:r=24:d=0.375", tone=0.125),
             self._clip("long.mp4", "color=blue:s=160x96:r=24:d=1", tone=1),
         ]
         joined = join_segments(paths, [11, 15, 13], self.root / "outputs" / "joined.mp4", 128, 72)

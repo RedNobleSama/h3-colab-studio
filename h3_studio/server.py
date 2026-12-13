@@ -13,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import drafts, enhance, lora_jobs, postprocess
+from . import cut_preview, drafts, enhance, lora_jobs, postprocess
 from . import projects
 from .batch import submit_images, submit_videos, submit_views
 from .comfy_client import COMFY, MONITOR, ComfyError
@@ -29,6 +29,7 @@ from .config import (
     save_config,
 )
 from .jobs import (
+    _get_job,
     add_asset_bytes,
     cancel_job,
     delete_asset,
@@ -38,6 +39,7 @@ from .jobs import (
     recover_jobs,
     refresh_jobs,
     remove_character_profile,
+    locate_job,
     retry_job,
     review_segment,
     suggest_segment,
@@ -228,6 +230,25 @@ class StudioHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "jobs": list_jobs(), "ws_connected": MONITOR.connected})
                 return
 
+            match = re.fullmatch(r"/api/jobs/([^/]+)/cut-preview", path)
+            if match:
+                try:
+                    query = urllib.parse.parse_qs(parsed.query, strict_parsing=True, max_num_fields=3)
+                    if set(query) != {"index", "file", "slot"} or not re.fullmatch(r"[0-9]{1,3}", query["index"][0]):
+                        raise ValueError("请选择分段及其版本。")
+                    job = _get_job(urllib.parse.unquote(match.group(1)))
+                    image = cut_preview.render(job, int(query["index"][0]), query["file"][0], query["slot"][0])
+                except ValueError as exc:
+                    self._send_error(str(exc), status=400)
+                    return
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(image)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(image)
+                return
+
             self._send_error("未知接口", status=404)
         except Exception as exc:
             self._send_error(str(exc), status=500)
@@ -372,6 +393,13 @@ class StudioHandler(BaseHTTPRequestHandler):
             if m:
                 cancel_job(urllib.parse.unquote(m.group(1)))
                 self._send_json({"ok": True})
+                return
+
+            m = re.fullmatch(r"/api/jobs/([^/]+)/locate", path)
+            if m:
+                url = _request_url(body) if "colab_url" in body else None
+                job = locate_job(urllib.parse.unquote(m.group(1)), colab_url=url)
+                self._send_json({"ok": True, "job": job})
                 return
 
             m = re.fullmatch(r"/api/jobs/([^/]+)/retry", path)

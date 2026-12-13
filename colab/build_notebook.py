@@ -71,11 +71,13 @@ CELLS = [
 |---|---|
 | ① 环境检查与安装 | 校验 GPU、驱动和磁盘，安装 ComfyUI、CUDA 13 PyTorch 及 H3 增强节点。SD 使用 ComfyUI 内置节点。 |
 | ② 下载模型 | 核心 H3 约 37 GB，增强套件约 13 GB，P-H3 约 10 GB。加上 SDXL 后默认约 67 GB。已有模型通过校验后会复用。 |
-| ③ 启动后端 | 查看 ComfyUI 已识别的 checkpoint，复制 `https://xxxx.trycloudflare.com` 到本地 Web 控制台或 CLI。重跑 ③ 会重启服务，请先等队列清空。 |
+| ③ 启动后端 | 查看 ComfyUI 已识别的 checkpoint，复制 `https://xxxx.trycloudflare.com` 到本地 Web 控制台或 CLI。同一内核下，设置不变时重跑会复用后端。 |
 | ④ 诊断日志 / 原生界面（可选） | 查看 GPU、内存与 ComfyUI 日志，或通过 Colab 内建代理打开原生 ComfyUI。 |
 
 > 建议在左侧栏「🔑 密钥」新增只读令牌 `HF_TOKEN` 并开启「笔记本存取权」，可减少匿名下载限速。
-> ③ 默认启用随机访问令牌。弹窗内复制令牌，在本地控制台分别填写地址和令牌，点击检测并保存。每次重新运行 ③ 都会更换随机令牌。
+> ③ 默认启用随机访问令牌。弹窗内复制令牌，在本地控制台分别填写地址和令牌，点击检测并保存。复用服务和只换隧道时沿用原令牌，需要时在新单元运行 `show_colab_token()`。
+> **链接失效**时保持原设置，只勾选 ③ 的 `RECONNECT_TUNNEL` 并运行 ③，完成后取消勾选。用新地址和原令牌连接工作台，再在断线任务卡点「查找原任务」。仅重建隧道会保留原队列和成品。
+> **完整重启**前先下载所需成品。修改启动配置或勾选 `RESTART_WORKER` 会检查原队列，只有确认空闲后才会重启。重启后随机令牌和地址会变化。运行时被回收后，内存中的任务和未备份文件无法通过重连找回。
 > 如需自设令牌，请在 Colab 密钥中添加 `H3_COLAB_TOKEN` 并在 ③ 勾选 `USE_CUSTOM_TOKEN`。请勿把密钥写进代码或网址。
 > 可选 SD LoRA 请在运行 ② 后上传到 `/content/ComfyUI/models/loras/sdxl` 或 `sd15` 子目录，重新检测后选择同系列权重。
 > 在工作台用自有或已获授权的人物图训练 LoRA。使用支持原生 `TrainLoraNode` 的 ComfyUI 版本，并保留 ③ 的令牌保护。训练会占用 GPU，排在同一条队列中。
@@ -347,31 +349,8 @@ print("请运行 ③ 重启后端，在工作台点击连接检测以查看已�
 """
     ),
     code(
-        "#@title ③ 启动 ComfyUI 算力后端 + Cloudflare Tunnel（复制地址和访问令牌）\n"
         "WORKER_FILES = " + repr(WORKER_FILES) + "\n"
-        """# 默认保护所有 HTTP 和 WebSocket 请求。关闭后任何知道公网地址的人都可使用此算力。
-ENABLE_TOKEN = True  #@param {type:"boolean"}
-# 勾选后读取 Colab 密钥 H3_COLAB_TOKEN。未勾选时每次随机生成。
-USE_CUSTOM_TOKEN = False  #@param {type:"boolean"}
-import hashlib, json, os, re, secrets, subprocess, sys, time, urllib.error, urllib.request
-from pathlib import Path
-
-COMFY = Path(globals().get("_H3_COMFY", "/content/ComfyUI"))
-if not COMFY.exists():
-    raise RuntimeError("请先运行单元格 ① 和 ②。")
-
-_worker_token = ""
-if ENABLE_TOKEN:
-    if USE_CUSTOM_TOKEN:
-        from google.colab import userdata
-        try:
-            _worker_token = userdata.get("H3_COLAB_TOKEN").strip()
-        except Exception:
-            raise RuntimeError("无法读取 H3_COLAB_TOKEN，请检查 Colab 密钥和笔记本存取权限。") from None
-        if not 16 <= len(_worker_token) <= 512 or any(not 33 <= ord(c) <= 126 for c in _worker_token):
-            raise ValueError("请为 H3_COLAB_TOKEN 设置 16–512 个非空格可打印 ASCII 字符。")
-    else:
-        _worker_token = secrets.token_urlsafe(32)
+        """import json, os, subprocess, sys, time, urllib.error, urllib.request
 
 def show_colab_token(_random_token=ENABLE_TOKEN and not USE_CUSTOM_TOKEN):
     from google.colab import output
@@ -393,15 +372,6 @@ def show_colab_token(_random_token=ENABLE_TOKEN and not USE_CUSTOM_TOKEN):
             setTimeout(() => { field.value = ""; box.remove(); }, 120000);
             return true;
         })(''' + json.dumps(_worker_token) + ')')
-
-for proc_name in ("tunnel_proc", "comfy_proc"):
-    p = globals().get(proc_name)
-    if p is not None and p.poll() is None:
-        p.terminate()
-        try:
-            p.wait(timeout=10)
-        except Exception:
-            p.kill()
 
 (COMFY / "input").mkdir(exist_ok=True)
 (COMFY / "output").mkdir(exist_ok=True)
@@ -426,12 +396,12 @@ if globals().get("LORA_DRIVE") and globals().get("USE_DRIVE_LORAS"):
     else:
         print("⚠️ 访问保护已关闭，本次不启用人物 LoRA 训练、Drive 备份、恢复和本机重新安装。")
 
-def local_request(path):
+def local_request(path, _token=_worker_token):
     url = "http://127.0.0.1:8188" + path
-    if not ENABLE_TOKEN:
+    if not _token:
         return url
     request = urllib.request.Request(url)
-    request.add_unredirected_header("Authorization", "Bearer " + _worker_token)
+    request.add_unredirected_header("Authorization", "Bearer " + _token)
     return request
 
 comfy_log = open("/content/comfyui.log", "w")
@@ -475,6 +445,9 @@ if ENABLE_TOKEN:
         if exc.code != 401:
             raise RuntimeError("未能验证访问控制，已停止创建公网隧道。") from None
         exc.close()
+# Even if the token popup or Cloudflare fails, a subsequent run can reconnect.
+_h3_start_signature = _h3_signature
+if ENABLE_TOKEN:
     if not USE_CUSTOM_TOKEN:
         show_colab_token()
     print("访问保护已验证。" + ("请使用 H3_COLAB_TOKEN。" if USE_CUSTOM_TOKEN else "若需再次复制，运行 show_colab_token()。"))
@@ -494,38 +467,7 @@ except Exception as exc:
     print(f"⚠️ 无法读取 checkpoint 清单，请在本地控制台重新检测：{exc}")
 print("已安装的生图、视频生成与 AI 视频增强功能共用此 ComfyUI 地址，按队列顺序使用 GPU。")
 
-# 下载并启动 cloudflared（输出写文件，避免 PIPE 缓冲区写满导致通道假死）
-cf_bin = Path(globals().get("_H3_TUNNEL_BIN", "/content/cloudflared"))
-if not cf_bin.exists():
-    subprocess.run(
-        ["wget", "-q", "-O", str(cf_bin),
-         "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"],
-        check=True,
-    )
-    cf_bin.chmod(0o755)
-
-cf_log_path = Path("/content/cloudflared.log")
-cf_log_path.write_text("", encoding="utf-8")
-tunnel_proc = subprocess.Popen(
-    [str(cf_bin), "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:8188"],
-    env={k: v for k, v in os.environ.items() if k not in ("HF_TOKEN", "H3_COLAB_TOKEN", "H3_AUTH_SHA256")},
-    stdout=open(cf_log_path, "a"),
-    stderr=subprocess.STDOUT,
-)
-
-tunnel_url = None
-for _ in range(60):
-    time.sleep(1)
-    txt = cf_log_path.read_text(encoding="utf-8", errors="ignore")
-    m = re.search(r"https://[a-z0-9-]+\\.trycloudflare\\.com", txt)
-    if m:
-        tunnel_url = m.group(0)
-        break
-
-if not tunnel_url:
-    print(cf_log_path.read_text(encoding="utf-8", errors="ignore")[-2000:])
-    raise RuntimeError("未能获取 Cloudflare Tunnel 地址，请重跑本单元格。")
-
+start_tunnel(globals())
 print("\\n" + "=" * 68)
 print("🚀 H3 Colab 算力地址（复制到本地 H3 Colab Studio 顶部连接栏或 CLI）：")
 print(f"   {tunnel_url}")
@@ -562,12 +504,65 @@ elif OPEN_NATIVE_COMFYUI:
 ]
 
 
+WORKER_FORM = """#@markdown 默认保护 HTTP 和 WebSocket。关闭保护后任何知道公网地址的人都可使用此算力。
+ENABLE_TOKEN = True  #@param {type:"boolean"}
+#@markdown 勾选后读取 Colab 密钥 H3_COLAB_TOKEN。默认新启动时生成随机令牌。
+USE_CUSTOM_TOKEN = False  #@param {type:"boolean"}
+#@markdown **只换公网地址** · 后端正常但链接失效时使用。沿用原令牌、队列和成品，运行后取消勾选。
+RECONNECT_TUNNEL = False  #@param {type:"boolean"}
+#@markdown **完整重启** · 请先下载成品。检查队列空闲后再更换服务和地址，运行后取消勾选。
+RESTART_WORKER = False  #@param {type:"boolean"}"""
+
+
+def guarded_start(title, form, body, *, quick=False):
+    """Both notebooks inspect the old worker before rebinding its authentication settings."""
+    version = hashlib.sha256(body.encode()).hexdigest()
+    if quick:
+        settings = ", ".join(
+            name for name in re.findall(r"^([A-Z_0-9]+) = ", form, re.M)
+            if name not in ("USE_CUSTOM_TOKEN", "REBUILD_ENV", "VERIFY_DRIVE_MODELS", "RESTART_WORKER", "RECONNECT_TUNNEL")
+        )
+    else:
+        # Cell ③ may follow a change of runtime, model suite or Drive settings in ①–②.
+        settings = ("tuple(globals().get(k) for k in ('_H3_COMFY', '_H3_PYTHON', 'revisions', 'MODEL_LIST', "
+                    "'INSTALL_LATENTSYNC', 'LORA_DRIVE', 'DRIVE_DIRECT'))")
+    source = [
+        title,
+        '_h3_old_auth = globals().get("ENABLE_TOKEN", True), globals().get("USE_CUSTOM_TOKEN", False)',
+        form,
+        f'_h3_next_auth = {"True" if quick else "ENABLE_TOKEN"}, USE_CUSTOM_TOKEN',
+        'ENABLE_TOKEN, USE_CUSTOM_TOKEN = _h3_old_auth',
+        RECONNECT_SRC, "import hashlib",
+        f"_h3_signature = hashlib.sha256(repr(({version!r}, _h3_next_auth, {settings})).encode()).hexdigest()",
+        "_h3_restart = RESTART_WORKER" + (" or REBUILD_ENV or VERIFY_DRIVE_MODELS" if quick else ""),
+        "if not reuse_worker(globals(), _h3_signature, restart=_h3_restart, reconnect=RECONNECT_TUNNEL):",
+    ]
+    if not quick:
+        source += [
+            '    from pathlib import Path',
+            '    COMFY = Path(globals().get("_H3_COMFY", "/content/ComfyUI"))',
+            '    if not COMFY.exists():',
+            '        raise RuntimeError("请先运行单元格 ① 和 ②。")',
+        ]
+    source += [
+        "    _worker_token = prepare_worker(globals(), *_h3_next_auth)",
+        "    ENABLE_TOKEN, USE_CUSTOM_TOKEN = _h3_next_auth",
+        textwrap.indent(body, "    "),
+    ]
+    return code("\n".join(source) + "\n")
+
+
+WORKER_START = CELLS[3]["source"]
+CELLS[3] = guarded_start("#@title ③ 启动 ComfyUI 算力后端 + Cloudflare Tunnel（复制地址和访问令牌）",
+                         WORKER_FORM, WORKER_START)
+
 QUICK_INTRO = """# H3 Colab Studio · 一格启动
 选择 **L4 / A100**，保存笔记本到自己的 Drive。选择需要的模型，运行下方唯一的代码单元，按提示挂载私人 Google Drive。使用上次的设置时，只需运行这一格。
 
 - **首次**准备环境并缓存所选模型。默认 H3、增强套件、P-H3 和 SDXL 约需 **67 GB**，环境另计。只用 SDXL 可关闭 `INSTALL_H3`，只做视频后期可再关闭 `INSTALL_SDXL`。
 - **新实例**从 `MyDrive/H3_environment` 恢复与 Colab 匹配的 Python 依赖和节点。默认直接读取 `H3_models` 中的权重，首次加载模型可能较慢。Drive 较慢时可关闭 `DRIVE_DIRECT`，先把缓存复制到本机磁盘。请勿共享环境缓存或使用他人提供的归档，其中包含可执行程序。
-- **同一实例**重复运行会尝试复用原服务和地址。若地址失效，等任务完成再勾选 `RESTART_WORKER`。仅在需要更新环境时勾选 `REBUILD_ENV`。使用后取消勾选。
+- **同一内核**重复运行会尝试复用原服务和地址。若链接失效，保持原配置，只勾选 `RECONNECT_TUNNEL` 重跑，成功后取消勾选。用新地址和原令牌连接工作台，断线任务可点「查找原任务」。只重连隧道会保留队列和成品。
+- **完整重启**前先下载成品。修改启动配置或勾选 `RESTART_WORKER`、`REBUILD_ENV`、`VERIFY_DRIVE_MODELS` 时，只有确认原队列空闲后才会重启。维护完成后取消勾选。换实例无法恢复未备份的成品。
 - **连接**将输出的临时地址和口令填入本地工作台，点击「连接检测」。默认生成随机口令，忘记时可在新单元运行 `show_colab_token()`。若要固定口令，在 Colab 密钥设置 `H3_COLAB_TOKEN` 并启用 `USE_CUSTOM_TOKEN`。不要公开链接和密钥。
 """
 
@@ -575,7 +570,7 @@ QUICK_INTRO = """# H3 Colab Studio · 一格启动
 def quick_cells():
     """Assemble the same three stages into one form without rerunning a live worker."""
     options, bodies = {}, []
-    for cell in CELLS[1:4]:
+    for cell in (*CELLS[1:3], code(WORKER_FORM)):
         lines = []
         for line in cell["source"].splitlines():
             if line.startswith(("#@title", "#@markdown")):
@@ -589,7 +584,7 @@ def quick_cells():
         bodies.append("\n".join(lines))
     # Keep token protection on in the convenience notebook. Read the old
     # worker's settings before binding the new ones, including the token mode.
-    fixed = {"ENABLE_TOKEN": "True", "PERSIST_STUDIO": "True", "USE_DRIVE_CACHE": "False"}
+    fixed = {"PERSIST_STUDIO": "True", "USE_DRIVE_CACHE": "False"}
     options["DRIVE_DIRECT"] = ("True", options["DRIVE_DIRECT"][1])
     labels = {
         "INSTALL_H3": "H3 核心视频模型约 37 GB，下方增强套件和 P-H3 依赖它。",
@@ -601,41 +596,25 @@ def quick_cells():
         "USE_CUSTOM_TOKEN": "可选使用 Colab 密钥 H3_COLAB_TOKEN，默认每次新启动时生成随机访问口令。",
         "NODE_REVISIONS_JSON": "高级设置：可选固定节点版本 JSON，默认沿用环境缓存。",
         "VERIFY_DRIVE_MODELS": "维护选项：完整复核模型、重建环境或强制重启。完成后取消勾选。",
+        "RECONNECT_TUNNEL": "仅链接失效时勾选，重建隧道并保留队列、令牌和成品。完成后取消勾选。",
     }
     order = ["INSTALL_H3", "INSTALL_ENHANCED", "INSTALL_IMAGE", "INSTALL_SDXL", "INSTALL_SD15",
              "INSTALL_SEEDVR2", "INSTALL_RIFE", "INSTALL_LATENTSYNC", "DRIVE_DIRECT",
              "USE_DRIVE_LORAS", "USE_CUSTOM_TOKEN", "NODE_REVISIONS_JSON",
-             "VERIFY_DRIVE_MODELS", "REBUILD_ENV", "RESTART_WORKER"]
-    options["RESTART_WORKER"] = ("False", '{type:"boolean"}')
-    if set(options) != set(order) | fixed.keys():
+             "RECONNECT_TUNNEL", "VERIFY_DRIVE_MODELS", "REBUILD_ENV", "RESTART_WORKER"]
+    if set(options) != set(order) | fixed.keys() | {"ENABLE_TOKEN"}:
         raise ValueError("快速启动与分步启动参数未同步。")
-    source = ["#@title 连接算力并启动工作台"]
+    source = []
     for name in order:
         if name in labels:
             source.append("#@markdown " + labels[name])
         default, spec = options[name]
         source.append(f"{name} = {default}  #@param {spec}")
-    version = hashlib.sha256("\n".join(bodies).encode()).hexdigest()
-    settings = ", ".join(order[:-3])
-    source += [
-        RECONNECT_SRC, "import hashlib",
-        f"_h3_signature = hashlib.sha256(repr(({version!r}, {settings})).encode()).hexdigest()",
-        "_h3_restart = RESTART_WORKER or REBUILD_ENV or VERIFY_DRIVE_MODELS",
-        "if not reuse_worker(globals(), _h3_signature, restart=_h3_restart):",
-        "    # Stop an idle previous worker before changing the environment it uses.",
-        "    for _proc in ('tunnel_proc', 'comfy_proc'):",
-        "        _old = globals().get(_proc)",
-        "        if _old is not None and _old.poll() is None:",
-        "            _old.terminate()",
-        "            _old.wait(timeout=30)",
-        *[f"    {name} = {value}" for name, value in fixed.items()],
-    ]
     bodies[0] = bodies[0].replace("请继续运行 ② 准备模型。", "开始检查模型。")
     bodies[1] = bodies[1].replace("请运行 ③ 重启后端，在工作台点击连接检测以查看已安装的功能。", "正在启动后端…")
-    for body in bodies:
-        source.append(textwrap.indent(body, "    "))
-    source += ["    _h3_start_signature = _h3_signature", ""]
-    return [md(QUICK_INTRO), code("\n".join(source))]
+    bodies[-1] = WORKER_START
+    body = "\n".join([f"{name} = {value}" for name, value in fixed.items()] + bodies)
+    return [md(QUICK_INTRO), guarded_start("#@title 连接算力并启动工作台", "\n".join(source), body, quick=True)]
 
 
 def _write(dest: Path, cells: list[dict]) -> Path:

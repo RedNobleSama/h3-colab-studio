@@ -28,17 +28,19 @@ globalThis.studioCast = (() => {
     $("imgEngineInput").value = job.engine;
     setMode("image");
     state.tray = (job.tray || []).map(t => ({id:t.id || t}));
+    // A raw SD prompt is also stored as the resolved prompt on the completed job.
+    const final = (job.final_prompt || "").trim() === (job.prompt || "").trim() ? "" : job.final_prompt || "";
     for (const [key, value] of Object.entries({
       imgAspectInput:job.aspect, imgSeedInput:job.seed, sdCfgInput:job.cfg, sdStepsInput:job.steps,
-      sdNegativeInput:job.negative_prompt || "", promptInput:job.prompt || "", finalPromptInput:job.final_prompt || "",
+      sdNegativeInput:job.negative_prompt || "", promptInput:job.prompt || "", finalPromptInput:final,
       sdCountInput:1, sdDenoiseInput:job.task === "I2I" ? job.denoise : 0.7, sdLoraWeight:job.lora_strength ?? 1,
     })) $(key).value = value;
     modelOption($("sdCheckpointInput"), job.checkpoint);
     $("sdLora").value = "";
     modelOption($("sdLora"), job.lora_name);
     $("sdLoraWeightParam").classList.toggle("hidden", !job.lora_name);
-    $("finalPromptDetails").open = !!job.final_prompt;
-    state.rewriteSource = job.final_prompt && job.final_prompt !== job.prompt ? rewriteSource(collectRequestPayload()) : null;
+    $("finalPromptDetails").open = !!final;
+    state.rewriteSource = final ? rewriteSource(collectRequestPayload()) : null;
     updateWordCount();
     updateImageCount();
     renderTray();

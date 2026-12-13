@@ -1,4 +1,5 @@
 """Pass an SD portrait to H3 on the same local ComfyUI worker."""
+import json
 import shutil
 import subprocess
 import threading
@@ -52,9 +53,9 @@ class TestCharacterPipeline(StudioTestCase):
         self.addCleanup(self.worker.shutdown)
         config.save_config({"colab_url": f"http://127.0.0.1:{self.worker.server_port}"})
 
-    def poll(self, job):
+    def poll(self, job, timeout=4):
         jobs.refresh_jobs(job["id"])
-        deadline = time.monotonic() + 4
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             with config.STORAGE_LOCK:
                 if job["id"] not in jobs._TRANSFERRING:
@@ -90,6 +91,75 @@ class TestCharacterPipeline(StudioTestCase):
             self.assertNotIn("ref_images.ref_image_1", inputs)
             self.assertNotIn("<Picture 2>", inputs["prompt"])
         return inputs["prompt"]
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
+    def test_30s_sd_portrait_director_pause_duplicate_retake_and_finish(self):
+        calls = []
+
+        class DirectorHandler(LocalVideoHandler):
+            def do_POST(self):
+                if self.path != "/v1/chat/completions":
+                    return super().do_POST()
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                parts = body["messages"][1]["content"]
+                context = json.loads(parts[0]["text"])
+                calls.append((context, [p["type"] for p in parts]))
+                prompt = context["next_draft"] + "\n按当前画面继续。"
+                self.respond({"choices": [{"finish_reason": "stop", "message": {"content": prompt}}]})
+
+        self.worker.RequestHandlerClass = DirectorHandler
+        target = dict(provider="openai", base_url=f"http://127.0.0.1:{self.worker.server_port}/v1", model="local")
+        config.save_config({"rewriter": {"provider": "openai", "image_side": 64,
+                                          "openai": {"base_url": target["base_url"], "model": "local"}}})
+
+        def footage(source):
+            path = self.data_dir / "offline.mp4"
+            subprocess.run(["ffmpeg", "-y", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                            source + ":r=24:d=10.25", "-c:v", "libx264", "-threads", "1",
+                            "-preset", "ultrafast", str(path)], check=True, timeout=15)
+            self.worker.video = path.read_bytes()
+
+        def decide(job, action, **extra):
+            jobs.review_segment(job["id"], dict(action=action, revision=job["review_revision"],
+                                                segment_index=job["segment_index"], **extra))
+            deadline = time.monotonic() + 20
+            while job["id"] in jobs._TRANSFERRING and time.monotonic() < deadline:
+                time.sleep(.01)
+            result = jobs._get_job(job["id"])
+            self.assertEqual(result["status"], "queued", result.get("error"))
+            return result
+
+        _, asset = self.portrait()
+        jobs.set_character_profile(asset["id"], "岚", "绿色围裙")
+        footage("testsrc2=size=256x192")
+        series = jobs.submit_video_job(dict(
+            mode="ref", character_id=asset["id"], seconds=30, resolution="480p", aspect="1:1",
+            segmented=True, seed=11, auto_direct=True, director_consent=target, review_on_warning=True,
+            long_take=True, continuity_notes="白瓷杯", segment_prompts=["进店", "取杯子", "端上咖啡"],
+        ))
+        second = self.poll(series, timeout=20)
+        self.assertEqual(second["status"], "queued", second.get("review_message"))
+        self.assertIn("按当前画面继续", self.assert_character("test-2", second_image="inputs/source3.png"))
+        # The server deliberately returns the exact same moving clip a second time.
+        paused = self.poll(second, timeout=20)
+        self.assertEqual((paused["status"], paused["review_reason"]), ("review", "warning"))
+        self.assertEqual(paused["segments"][1]["continuity"]["kind"], "repeat")
+        self.assertEqual((len(calls), len(self.worker.prompts)), (1, 3))
+        footage("color=teal:s=256x192")
+        replacement = self.poll(decide(paused, "retake", prompt="换成右手取杯"), timeout=20)
+        self.assertEqual(replacement["review_reason"], "retake")
+        self.assertEqual(len(calls), 1)
+        footage("color=green:s=256x192")
+        done = self.poll(decide(replacement, "approve"), timeout=25)
+        self.assertEqual(done["status"], "done", done.get("error"))
+        self.assertEqual((len(calls), len(self.worker.prompts)), (2, 5))
+        self.assertIn("换成右手取杯", calls[1][0]["preceding_prompt"])
+        self.assertTrue(calls[1][0]["final_clip"])
+        for context, kinds in calls:
+            self.assertEqual(kinds, ["text", "image_url", "image_url", "image_url"])
+            self.assertEqual(context["continuity_notes"], "白瓷杯")
+            self.assertIn("绿色围裙", context["next_draft"])
+        self.assertEqual(media.validate_video_output(config.OUTPUTS_DIR / done["local_file"], 720, exact=True), 720)
 
     def test_reuse_sd_character_across_independent_videos(self):
         done, asset = self.portrait()
@@ -192,7 +262,7 @@ class TestCharacterPipeline(StudioTestCase):
         with (
             patch.object(jobs.COMFY, "get_history", return_value=SUCCESS),
             patch.object(jobs.COMFY, "download_view", side_effect=lambda url, info, dst: dst.write_bytes(b"clip")),
-            patch.object(jobs, "probe_media", return_value={"width": 480}),
+            patch.object(media, "validate_video_output", return_value=192),
             patch.object(media, "ffmpeg_exe"),
             patch.object(media, "ffprobe_exe"),
             patch.object(media, "make_segment_tail", side_effect=lambda src, dst, *args: dst.write_bytes(b"tail")),

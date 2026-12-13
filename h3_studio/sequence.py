@@ -1,6 +1,7 @@
 """Build one continuous video from a durable plan of sequential Enhanced jobs."""
 from __future__ import annotations
 
+import re
 import tempfile
 import time
 import uuid
@@ -52,6 +53,7 @@ def create_job(
     req: dict[str, Any], cfg: dict[str, Any], url: str, tagged: str, chosen: dict[str, list[dict[str, Any]]],
     task: str, source: dict[str, Any] | None, seconds: float, size: tuple[int, int],
 ) -> dict[str, Any]:
+    continuity = storyboard.continuity_options(req)
     if len(chosen["image"]) > 8:
         raise ValueError("分段生成最多支持 8 张参考图，需预留一张用于上一段尾帧。")
     frames = storyboard.plan_frames(seconds)
@@ -78,6 +80,7 @@ def create_job(
         "fast": bool(req.get("fast", True)), "intensity": str(req.get("intensity", "off")),
         "tray": req.get("tray", []), "references": refs, "settings": settings,
         "segmented": True, "segment_index": 0, "review": req.get("review", False), "review_revision": 0,
+        **continuity,
         "segments": [
             {"frames": count, "seconds": count / FPS, "prompt": prompts[i], "seed": (seed + i) % (2**64)}
             for i, count in enumerate(frames)
@@ -89,7 +92,7 @@ def create_job(
     if req.get("character_id"):
         job["character_id"] = req["character_id"]
         job["cast_guidance"] = [
-            {"character": True, "subject": image.get("subject", 1), "supplements": image.get("supplements", []),
+            {"character": True, "subject": image.get("subject", 1), "supplements": list(image.get("supplements", [])),
              "character_profile": {"description": image.get("character_profile", {}).get("description", "")}}
             for image in chosen["image"] if image.get("character")
         ]
@@ -97,8 +100,7 @@ def create_job(
             job["character_name"] = profile["name"]
     if source:
         # Older library entries only stored the container duration to two decimals.
-        info = media.probe_media(Path(source["local_path"]), "video")
-        source_frames = round(float(info.get("duration") or 0) * FPS)
+        source_frames = media.source_video_frames(Path(source["local_path"]))
         if source_frames < 1:
             raise ValueError("无法确定延伸原片的时长，请检查视频文件。")
         job["extend"] = {"source_id": source["id"], "source_name": source["name"], "frames": source_frames}
@@ -111,7 +113,8 @@ def segment_files(job: dict[str, Any]) -> set[str]:
 
 
 def _take(part: dict[str, Any]) -> dict[str, Any]:
-    return {k: part[k] for k in ("prompt", "seed", "file", "prompt_id", "take_id", "continuity") if k in part}
+    keys = ("prompt", "seed", "file", "prompt_id", "take_id", "continuity", "original_prompt", "director_applied")
+    return {k: part[k] for k in keys if k in part}
 
 
 def select_take(part: dict[str, Any], filename: str | None) -> dict[str, Any]:
@@ -167,12 +170,17 @@ def retake(job: dict[str, Any], index: int, req: dict[str, Any],
         keys = ("colab_url", "mode", "task", "engine", "prompt", "final_prompt", "aspect", "resolution",
                 "width", "height", "seconds", "seed", "fast", "intensity", "tray", "references", "settings",
                 "segmented", "extend", "project_id", "project_name", "character_id", "character_name",
-                "co_star_ids", "cast_guidance", "first_id", "last_id")
+                "co_star_ids", "cast_guidance", "first_id", "last_id", "long_take", "continuity_notes")
         updated = {k: job[k] for k in keys if k in job}
         updated.update(id=f"series_{uuid.uuid4().hex}", created=time.time(), parent_id=job["id"],
                        retake_from=index, review_revision=0)
         for i in range(index, len(parts)):
-            parts[i] = {k: parts[i][k] for k in ("frames", "seconds", "prompt", "seed")}
+            old = parts[i]
+            parts[i] = {k: old[k] for k in ("frames", "seconds", "prompt", "seed")}
+            # The previous director edit depended on footage that is being
+            # replaced. Later shots in the new branch use the original plan.
+            if i > index and old.get("director_applied") and old.get("original_prompt"):
+                parts[i]["prompt"] = old["original_prompt"]
     else:
         updated = dict(job)
         parts[index] = {"frames": original["frames"], "seconds": original["seconds"],
@@ -182,6 +190,8 @@ def retake(job: dict[str, Any], index: int, req: dict[str, Any],
     if index == 0:
         updated["seed"] = seed
     updated.update(segments=parts, segment_index=index, review=True, status="preparing", force_reupload=True)
+    if job["status"] != "done" and (job.get("review_on_warning") or job.get("auto_direct")):
+        updated.update(review=job.get("review", False), pause_after_retake=True)
     return updated
 
 
@@ -225,10 +235,43 @@ def validate_inputs(job: dict[str, Any], assets: dict[str, dict[str, Any]]) -> N
             raise ValueError(f"参考素材已不在素材库中：{ref['id']}")
 
 
+def _render_prompt(job: dict, index: int) -> str:
+    """Resolve the selected cast and shot constraints without changing editable drafts."""
+    prompt = job["segments"][index]["prompt"]
+    if job.get("cast_guidance"):
+        prompt = with_character_reference(prompt, {"image": job["cast_guidance"]})
+    options = storyboard.continuity_options(job)
+    cues = []
+    if options.get("long_take"):
+        continuing = index > 0 or bool(job.get("extend"))
+        final = index == len(job["segments"]) - 1
+        cues = [
+            "One uninterrupted camera take in real time. No cuts, time jumps or resets.",
+            ("Continue the exact pose, gaze, camera velocity and screen direction at the previous cut."
+             if continuing else "Establish the opening composition, camera path and relative positions."),
+            "Keep each person's face, clothing and voice distinct. Preserve spatial relationships, "
+            "handedness, props, lighting, lens and ambient sound. Perform only the planned action and "
+            "verbatim dialogue for this interval without replaying earlier events.",
+            ("Reach the planned ending smoothly at the final visible frame."
+             if final else "Carry the movement through the boundary without a closing pause or fade."),
+        ]
+    notes = " ".join(options.get("continuity_notes", "").split())
+    if notes and notes not in " ".join(prompt.split()):
+        cues.append(f"Keep these scene details consistent throughout the take. {notes}")
+    if not cues:
+        return prompt
+    # A cue belongs to the visual description, never the final music section.
+    sound = re.search(r"(?im)^[ \t]*(?:overall_soundscape|non_diegetic_music):", prompt)
+    boundary = sound.start() if sound else len(prompt)
+    suffix = "\n\n" + prompt[boundary:] if sound else ""
+    return prompt[:boundary].rstrip() + "\n" + " ".join(cues) + suffix
+
+
 def build_workflow(job: dict[str, Any], assets: dict[str, dict[str, Any]], client: Any) -> tuple[dict, int, int, int]:
     validate_inputs(job, assets)
     index = job["segment_index"]
     part = job["segments"][index]
+    prompt = _render_prompt(job, index)
     url, cfg = job["colab_url"], job["settings"]
     size = job["width"], job["height"]
 
@@ -247,7 +290,7 @@ def build_workflow(job: dict[str, Any], assets: dict[str, dict[str, Any]], clien
         item = assets[ref["id"]]
         chosen[item["kind"]].append(dict(item, use_audio=ref["use_audio"], remote_name=upload(item)))
 
-    task, prompt = storyboard.clip_task(job["task"], index), part["prompt"]
+    task = storyboard.clip_task(job["task"], index)
     last_remote = None
     if keyed:
         if task == "I2VA":
@@ -291,7 +334,13 @@ def build_workflow(job: dict[str, Any], assets: dict[str, dict[str, Any]], clien
 def assemble(job: dict[str, Any], assets: dict[str, dict[str, Any]]) -> Path:
     output = config.OUTPUTS_DIR / f"{job['id']}_full.mp4"
     if output.is_file() and output.stat().st_size:
-        return output  # Atomic publication succeeded just before a restart.
+        expected = sum(s["frames"] for s in job["segments"]) + (job.get("extend") or {}).get("frames", 0)
+        try:
+            media.validate_video_output(output, expected, exact=True)
+        except ValueError:
+            pass  # A corrupt or incomplete published file can be rebuilt locally.
+        else:
+            return output
     paths = [config.OUTPUTS_DIR / s["file"] for s in job["segments"]]
     frames = [s["frames"] for s in job["segments"]]
     if job.get("extend"):

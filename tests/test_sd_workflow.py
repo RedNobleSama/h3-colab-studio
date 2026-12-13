@@ -28,6 +28,23 @@ def catalog(models, *, combo=False):
     return inventory
 
 
+def h3_catalog():
+    """Inventory for the local HTTP worker's enhanced reference and continuation paths."""
+    inventory = {"MiniMaxH3ImageToVideo": {}, "ImageScale": {}}
+    ref = {"remote_name": "frame.png"}
+    graph, *_ = workflows.build_enhanced_video_workflow(
+        config.DEFAULT_CONFIG, "", "Ref2VA", {"image": [ref], "audio": [{"remote_name": "voice.wav"}]},
+        seconds=10, size=(960, 544), seed=0, intensity="mid", extend_tail_remote="tail.mp4",
+        last_frame_remote="end.png",
+    )
+    for node in graph.values():
+        spec = inventory.setdefault(node["class_type"], {"input": {"required": {}}})
+        for key, value in node["inputs"].items():
+            if isinstance(value, str) and (value.endswith(".safetensors") or key == "hold"):
+                spec["input"]["required"].setdefault(key, [[]])[0].append(value)
+    return inventory
+
+
 class TestSDWorkflow(StudioTestCase):
     def test_checkpoint_discovery_supports_both_catalog_formats(self):
         cfg = config.load_config()
@@ -114,7 +131,7 @@ class LocalComfyHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urllib.parse.urlparse(self.path)
         if url.path.startswith("/object_info"):
-            self.respond(catalog(self.server.models, combo=True))
+            self.respond({**h3_catalog(), **catalog(self.server.models, combo=True)})
         elif url.path == "/system_stats":
             self.respond({"devices": [{"name": "Offline test"}]})
         elif url.path == "/queue":

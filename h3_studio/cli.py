@@ -13,7 +13,7 @@ from typing import Any
 
 from PIL import Image
 
-from . import drafts, enhance, jobs, lora_jobs, rewriter, sd
+from . import direction, drafts, enhance, jobs, lora_jobs, rewriter, sd, storyboard
 from .comfy_client import COMFY, MONITOR
 from .config import OUTPUTS_DIR, PROJECT_ROOT, load_config, save_config
 from .jobs import add_asset_file, refresh_jobs, run_rewrite, submit_image_job, submit_video_job
@@ -35,7 +35,8 @@ def _wait_job(job_id: str, timeout_min: int = 40) -> dict[str, Any]:
             return job
         if st == "review":
             number = job.get("segment_index", 0) + 1
-            raise RuntimeError(f"任务 {job_id} 第 {number} 段已暂停等待审核。请在 Web 控制台（./h3 serve）"
+            reason = job.get("review_message") or ""
+            raise RuntimeError(f"任务 {job_id} 第 {number} 段已暂停等待审核。{reason}请在 Web 控制台（./h3 serve）"
                                "预览并确认继续或重拍。")
         if st == "cancelled":
             raise RuntimeError("任务已取消。")
@@ -240,6 +241,11 @@ def _character_id(args: argparse.Namespace) -> str | None:
     return add_asset_file(path)["id"]
 
 
+def _add_continuity_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--long-take", action="store_true", help="分段采用连续长镜头提示，保持动作和运镜方向")
+    parser.add_argument("--continuity-notes", default="", help="全片共用的服装、场景和道具等连续性要求，最多 500 字")
+
+
 def _build_request(args: argparse.Namespace) -> dict[str, Any]:
     """Keep the same media order and timing for rewrite and generation."""
     req: dict[str, Any] = {"mode": args.mode, "seconds": args.seconds, "tray": []}
@@ -250,6 +256,12 @@ def _build_request(args: argparse.Namespace) -> dict[str, Any]:
     elif getattr(args, "engine", None):
         raise ValueError("--engine 仅适用于 --mode image 的生图提示词改写。")
     prompt_path = getattr(args, "segment_prompts", None)
+    req.update(storyboard.continuity_options(vars(args)))
+    for flag in ("review", "review_on_warning", "auto_direct"):
+        if getattr(args, flag, False):
+            req[flag] = True
+    if not (args.segmented or prompt_path is not None):
+        jobs._segmented(req)  # Reject incompatible flags before importing any files.
     if args.segmented or prompt_path is not None:
         if args.mode not in ("ref", "text", "frames") or getattr(args, "lite", False):
             raise ValueError("分段生成需要增强引擎，支持 ref、text 和 frames。")
@@ -262,6 +274,11 @@ def _build_request(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError("指定参考素材或延伸原片时请使用 --mode ref。")
         frames = plan_frames(args.seconds)
         req["segmented"] = True
+        if req.get("auto_direct"):
+            target = direction.director_target(load_config())
+            req["director_consent"] = target
+            print(f"已启用 AI 导演。每次衔接会向 {target.get('base_url', 'Gemini')} 的 {target['model']} "
+                  f"发送剪辑点附近 3 帧、相邻分镜和连续性要求。预计最多另调用 {len(frames)-1} 次，可能计费。", flush=True)
         if prompt_path is not None:
             if args.rewrite:
                 raise ValueError("--segment-prompts 和 --rewrite 只能选择一个。")
@@ -488,18 +505,26 @@ def _cmd_image(args: argparse.Namespace) -> int:
 
 
 def _cmd_resume(args: argparse.Namespace) -> int:
-    if args.url is not None and not args.retry:
-        raise ValueError("切换算力地址需要指定 --retry，单独跟踪任务请省略 --url。")
+    if args.url is not None and not (args.retry or args.locate):
+        raise ValueError("切换算力地址需要指定 --retry 或 --locate，单独跟踪任务请省略 --url。")
     if args.url is not None and not args.url.strip():
         raise ValueError("--url 需要填写有效的 Colab 地址。")
     job = jobs._get_job(args.job_id)
-    if args.retry and job["status"] != "review":
+    if args.locate:
+        if job.get("segments") and not job.get("review") and not job.get("stop_after_segment"):
+            print("找到原任务后将按原计划自动生成剩余分段。", flush=True)
+        job = jobs.locate_job(args.job_id, colab_url=args.url)
+        print("已找到原任务，继续跟踪。", flush=True)
+    elif args.retry and job["status"] != "review":
         if job.get("segments") and job.get("retry_stage") not in ("join", "review"):
             print("重试将保留已保存片段。继续生成会使用 GPU 算力，原运行时可能仍在执行。", flush=True)
         jobs.retry_job(args.job_id, colab_url=args.url)
         job = jobs._get_job(args.job_id)
     elif job["status"] == "error":
-        hint = "如需重试，请显式指定 --retry。" if job.get("segments") or job.get("remote_output") else "请重新提交生成任务。"
+        if job.get("submission_id"):
+            hint = "可先使用 --locate 查找原任务。"
+        else:
+            hint = "如需重试，请显式指定 --retry。" if job.get("segments") or job.get("remote_output") else "请重新提交生成任务。"
         raise RuntimeError(f"任务失败：{job.get('error')}。{hint}")
     if job["status"] not in ("done", "error", "cancelled", "review"):
         _monitor(job)
@@ -594,6 +619,7 @@ def build_parser() -> argparse.ArgumentParser:
                       help="SDXL 或 SD 1.5 一次生成正负提示词，输出含 prompt 和 negative_prompt 的 JSON 对象")
     s_rw.add_argument("--seconds", type=float, default=10, help="视频时长（秒，4-150，默认 10）")
     s_rw.add_argument("--segmented", action="store_true", help="将超过 15 秒的 ref/text/frames 分镜输出为 JSON 字符串数组")
+    _add_continuity_options(s_rw)
     s_rw.add_argument("--extend", help="要延伸的原视频路径（ref 模式）")
     _add_character_options(s_rw)
     s_rw.add_argument("--image", action="append", help="参考图路径（可重复，SD 限一张）")
@@ -621,7 +647,7 @@ def build_parser() -> argparse.ArgumentParser:
     output.add_argument("--no-wait", action="store_true", help="只提交任务并打印任务 ID")
     enh.set_defaults(func=_cmd_enhance)
 
-    s_vid = sub.add_parser("video", help="在 Colab 上生成 MiniMax H3 音视频")
+    s_vid = sub.add_parser("video", help="在 Colab 上生成 MiniMax H3 音视频", allow_abbrev=False)
     s_vid.add_argument("--url", help="Colab trycloudflare 地址")
     s_vid.add_argument("--mode", choices=["ref", "frames", "text"], default="ref")
     s_vid.add_argument("--prompt", default="")
@@ -629,6 +655,12 @@ def build_parser() -> argparse.ArgumentParser:
     s_vid.add_argument("--rewrite", action="store_true", help="先用 Gemini/OpenAI 改写为 H3 规范英文提示词")
     s_vid.add_argument("--segmented", action="store_true", help="分段生成超过 15 秒的视频（Enhanced ref/text/frames，可配合 --rewrite 自动分镜）")
     s_vid.add_argument("--segment-prompts", metavar="FILE", help="使用分镜 JSON 字符串数组，自动开启分段，不能与 --rewrite 同用")
+    _add_continuity_options(s_vid)
+    review = s_vid.add_mutually_exclusive_group()
+    review.add_argument("--review", action="store_true", help="每段都暂停，在网页审核通过后才继续")
+    review.add_argument("--review-on-warning", action="store_true", help="发现疑似卡帧、循环或跨段重复时暂停审核")
+    s_vid.add_argument("--auto-direct", action="store_true",
+                       help="同意逐段将剪辑点附近 3 帧、相邻分镜和连续性要求发往当前改写服务调整下一段，可能计费")
     _add_character_options(s_vid)
     s_vid.add_argument("--image", action="append", help="参考图片（可重复）")
     s_vid.add_argument("--video", action="append", help="参考视频（可重复）")
@@ -671,8 +703,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     s_resume = sub.add_parser("resume", help="跟踪已有任务或显式重试失败的分段、下载和拼接")
     s_resume.add_argument("job_id", help="本地任务 ID")
-    s_resume.add_argument("--retry", action="store_true", help="从中断处重试，重新生成片段会消耗 GPU 算力")
-    s_resume.add_argument("--url", help="重试分段生成时切换 Colab 地址，需同时指定 --retry")
+    recovery = s_resume.add_mutually_exclusive_group()
+    recovery.add_argument("--retry", action="store_true", help="从中断处重试，重新生成片段会消耗 GPU 算力")
+    recovery.add_argument("--locate", action="store_true", help="按原编号查找任务并恢复跟踪，不重复提交当前段")
+    s_resume.add_argument("--url", help="切换 Colab 地址，需同时指定 --locate 或 --retry")
     s_resume.add_argument("--out", help="将成品另存为指定路径")
     s_resume.add_argument("--timeout-min", type=_timeout_minutes, help="总等待时间（分钟，视频默认每段 40 分钟）")
     s_resume.set_defaults(func=_cmd_resume)

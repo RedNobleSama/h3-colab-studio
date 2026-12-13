@@ -20,6 +20,7 @@ const state = {
   segmentPreference: null,
   frameTarget: null,
   storyboard: null,
+  takeRefs: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -459,6 +460,7 @@ async function updateProfile(remove = false) {
 }
 
 function renderTray() {
+  syncTakeReferences();
   globalThis.studioUI?.refresh();
   updateStoryboardWarning();
   $("segmentRefHint").classList.toggle("hidden", state.mode !== "ref");
@@ -708,6 +710,7 @@ function updateEngineUI() {
 function updateWordCount() {
   const txt = $("finalPromptInput").value.trim();
   $("finalWordCount").textContent = txt ? `${Array.from(txt).length} 字` : "";
+  globalThis.studioUI?.promptSource();
 }
 
 // ------------------------------------------------------------------ Rewrite & Generate
@@ -736,11 +739,42 @@ function segmentCount(seconds) {
   return Math.ceil(Math.round(seconds * 24) / 336);
 }
 
+const reviewModes = ["autoReviewInput", "reviewWarningInput", "reviewInput"];
+
+function setReviewMode(id) {
+  for (const mode of reviewModes) $(mode).checked = mode === id;
+}
+
+function continuityFields() {
+  if (!state.segmented) return {};
+  const notes = $("continuityNotes").value.trim();
+  return {
+    ...($("longTakeInput").checked ? {long_take: true} : {}),
+    ...(notes ? {continuity_notes: notes} : {}),
+  };
+}
+
+function continuityError() {
+  if (!state.segmented) return "";
+  const notes = $("continuityNotes").value.trim();
+  let message = "";
+  if (Array.from(notes).length > 500 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(notes)) {
+    message = "连续性要求须为 500 字以内的文本。";
+  } else if (/[@＠<＜]\s*(图片|圖片|影片|视频|視頻|音频|音頻|音訊|主体|主體|Picture|Image|Video|Audio|Subject)\s*\d+|<\s*\/?\s*d\s*>/i.test(notes)) {
+    message = "请用文字描述连续性要求，素材编号和台词标签请写在对应分镜中。";
+  }
+  if (message) {
+    $("continuityOptions").open = true;
+    $("continuityNotes").focus();
+  }
+  return message;
+}
+
 function updateStoryboardWarning() {
   globalThis.studioUI?.storyHint();
   if (!state.segmented || !state.storyboard) return;
   const source = rewriteSource({
-    mode: state.mode, ...videoReferences(), prompt: $("promptInput").value, segmented: true,
+    mode: state.mode, ...videoReferences(), prompt: $("promptInput").value, segmented: true, ...continuityFields(),
     first_id: state.firstId, last_id: state.lastId,
     seconds: clampSeconds($("secondsNumberInput").value || $("secondsInput").value),
   });
@@ -774,8 +808,8 @@ function updateSegmentUI(seconds = clampSeconds($("secondsNumberInput").value ||
   // A previous single-shot AI rewrite must not become the shared long-video description.
   $("finalPromptDetails").classList.toggle("hidden", enabled && !!(state.storyboard || state.rewriteSource));
   $("finalPromptLabel").textContent = enabled
-    ? "各段共用提示词（留空则使用上方描述）"
-    : "最终提示词（选填）";
+    ? "各段共用提示词（留空则使用主描述）"
+    : "最终提示词（优先使用，留空则使用主描述）";
   if (state.segmented !== enabled) {
     state.segmented = enabled;
     $("btnRewrite").textContent = enabled ? "AI 分镜" : "AI 改写";
@@ -823,12 +857,57 @@ function setStoryboard(segments, source) {
 
 const MENTION = /@(圖片|图片|Image|影片|视频|Video|音訊|音频|Audio)\s?(\d+)/gi;
 
+function mentionType(kind) {
+  return /圖片|图片|image/i.test(kind) ? "Picture" : /影片|视频|video/i.test(kind) ? "Video" : "Audio";
+}
+
+function syncTakeReferences(relink = false) {
+  // Each batch line is resolved against the visible tray, independently of the main description.
+  if (state.mode === "image") return false;
+  const field = $("videoTakes");
+  const current = {Picture: [], Video: [], Audio: []};
+  if (state.mode === "ref") {
+    const assets = new Map(state.assets.map(asset => [asset.id, asset.kind]));
+    for (const {id, extend} of videoReferences().tray) {
+      const kind = assets.get(id);
+      if (kind && !extend) current[mentionType(kind)].push(id);
+    }
+  }
+  const previous = relink ? current : state.takeRefs ?? current;
+  const mentioned = {Picture: {}, Video: {}, Audio: {}};
+  let lost = "", invalid = false;
+  const updated = field.value.split("\n").map(line => line.replace(MENTION, (tag, kind, number) => {
+    const type = mentionType(kind);
+    const index = Number(number) - 1;
+    const id = previous[type]?.[index] ?? (previous[type] ? current[type][index] : "");
+    mentioned[type][index] = id || "";
+    const next = current[type].indexOf(id);
+    if (!current[type][index]) invalid = true;
+    if (next < 0) lost ||= tag;
+    return next < 0 || next === index ? tag : tag.slice(0, -number.length) + (next + 1);
+  })).join("\n");
+  // Don't partially renumber a draft. Re-adding the original asset can then repair it safely.
+  $("takesWarning").classList.toggle("hidden", !lost);
+  $("relinkTakes").classList.toggle("hidden", invalid);
+  if (lost) {
+    // Keep only existing mentions so newly typed numbers use the current tray.
+    state.takeRefs = mentioned;
+    $("takesIssue").textContent = state.mode !== "ref" ? "请切回参考视频模式，或删除各行中的 @ 素材编号。"
+      : invalid ? `${lost} 无法匹配原素材，请重新选入素材或修改编号。`
+      : `${lost} 对应的原素材已移除，已保留各行原文。请重新选入素材或核对所有编号。`;
+    return false;
+  }
+  if (updated !== field.value) field.value = updated;
+  state.takeRefs = state.mode === "ref" ? current : null;
+  return true;
+}
+
 function manualPrompt(description, shared) {
   // Match rewriter.replace_mentions: a reference is numbered when first used, per media type.
   const order = { Picture: usingCharacter() ? castIds().map((_, i) => i + 1) : [], Video: [], Audio: [] };
   let selected = false;
   const convert = (collect) => (tag, kind, index) => {
-    const type = /圖片|图片|image/i.test(kind) ? "Picture" : /影片|视频|video/i.test(kind) ? "Video" : "Audio";
+    const type = mentionType(kind);
     const id = Number(index);
     if (collect) {
       selected = true;
@@ -880,6 +959,12 @@ function createManualStoryboard() {
   $("storyboardList").children[0].querySelector("textarea").focus();
 }
 
+function activePrompt() {
+  if (state.segmented && state.storyboard) return "storyboard";
+  if (!(state.segmented && state.rewriteSource) && $("finalPromptInput").value.trim()) return "finalPromptInput";
+  return "promptInput";
+}
+
 function collectRequestPayload() {
   if (state.mode === "image") {
     const payload = {
@@ -909,9 +994,10 @@ function collectRequestPayload() {
   return {
     mode: state.mode,
     prompt: $("promptInput").value,
-    final_prompt: state.segmented && (state.storyboard || state.rewriteSource) ? "" : $("finalPromptInput").value,
-    ...(state.segmented ? { segmented: true } : {}),
+    final_prompt: activePrompt() === "finalPromptInput" ? $("finalPromptInput").value : "",
+    ...(state.segmented ? { segmented: true, ...continuityFields() } : {}),
     ...(state.segmented && $("reviewInput").checked ? { review: true } : {}),
+    ...(state.segmented && !$("reviewInput").checked && $("reviewWarningInput").checked ? { review_on_warning: true } : {}),
     seconds,
     aspect: $("aspectInput").value,
     resolution: $("resInput").value,
@@ -944,14 +1030,21 @@ function sdInputError(payload, rewriting = false) {
 }
 
 // 仅跟踪改写实际用到的输入。种子、分辨率等生成参数变化无需重新改写。
-function rewriteSource({ mode, engine, prompt, seconds, tray, character_id, expected_character_description, expected_cast, first_id, last_id, segmented }) {
+function rewriteSource({ mode, engine, prompt, seconds, tray, character_id, expected_character_description,
+                         expected_cast, first_id, last_id, segmented, long_take, continuity_notes }) {
   const refs = mode === "frames" ? [first_id, last_id] : mode === "text" ? [] : tray;
-  return JSON.stringify([mode, mode === "image" ? engine : null, prompt, seconds, refs, character_id, expected_character_description, expected_cast, !!segmented]);
+  const inputs = [mode, mode === "image" ? engine : null, prompt, seconds, refs, character_id,
+    expected_character_description, expected_cast, !!segmented];
+  // Existing projects have no continuity fields in the saved storyboard fingerprint.
+  if (segmented && (long_take || continuity_notes)) inputs.push(!!long_take, continuity_notes || "");
+  return JSON.stringify(inputs);
 }
 
 async function doRewrite() {
   if ($("btnRewrite").disabled) return;
   if (usingSD() && $("writePair").checked) return globalThis.studioWriter?.writePair();
+  const invalidNotes = continuityError();
+  if (invalidNotes) return toast(invalidNotes, "err");
   const replace = state.segmented && state.storyboard;
   let recipient;
   try {
@@ -960,7 +1053,8 @@ async function doRewrite() {
     return toast(error.message, "err");
   }
   const blank = !$("promptInput").value.trim();
-  const disclosure = `${blank ? "由 AI 从零构思。" : ""}将把描述和相关参考图、人物要点、视频抽帧及音频编号发送给 ${recipient.title}，可能产生费用。`;
+  const rules = Object.keys(continuityFields()).length ? "、连续镜头设置与要求" : "";
+  const disclosure = `${blank ? "由 AI 从零构思。" : ""}将把描述${rules}和相关参考图、人物要点、视频抽帧及音频编号发送给 ${recipient.title}，可能产生费用。`;
   const overwrite = replace ? "成功后将替换现有分镜。" :
     !state.segmented && $("finalPromptInput").value.trim() ? "成功后将替换已有最终提示词。" : "";
   if (!confirm(disclosure + overwrite + "确定继续吗？")) return;
@@ -1013,7 +1107,22 @@ async function doRewrite() {
   }
 }
 
+function confirmDirector(payload) {
+  if (!payload.segmented || !$("autoDirectInput").checked) return true;
+  const {title, params} = globalThis.studioWriter.destination();
+  const {expected_provider: provider, expected_model: model, expected_url: url} = params;
+  if (!model?.trim()) throw new Error("请先在「设置」中填写支持看图的模型名称。");
+  const count = segmentCount(payload.seconds) - 1;
+  const notice = `启用 AI 导演并提交这次生成？\n\n将把上一段剪辑点前的 3 帧画面、相邻两段分镜和连续性要求发送给\n${title}\n\n` +
+    `AI 会自动调整下一段。最多额外调用 ${count} 次，可能产生费用，重拍另计。调用失败时会暂停，等你审核。`;
+  if (!confirm(notice)) return false;
+  payload.auto_direct = true;
+  payload.director_consent = {provider, model, ...(provider === "openai" ? {base_url: url} : {})};
+  return true;
+}
+
 async function doGenerate() {
+  if ($("btnGenerate").disabled) return;
   if ($("btnRewrite").disabled) return toast("请等待 AI 写作完成，再确认提示词并提交。", "err");
   const topUrl = $("colabUrlInput").value.trim();
   if (!topUrl) {
@@ -1022,7 +1131,7 @@ async function doGenerate() {
     return;
   }
   const payload = collectRequestPayload();
-  const invalid = sdInputError(payload);
+  const invalid = continuityError() || sdInputError(payload);
   if (invalid) {
     toast(invalid, "err");
     return;
@@ -1038,7 +1147,7 @@ async function doGenerate() {
   if (payload.segmented && state.storyboard) {
     if (state.storyboard.source !== rewriteSource(payload)) {
       $("storyboardWarning").scrollIntoView?.({block:"center"});
-      toast("描述、时长或素材与分镜不一致，请核对后重新分镜或更新素材。", "err");
+      toast("描述、时长、素材或连续镜头设置与分镜不一致，请核对后重新分镜或应用当前设置。", "err");
       return;
     }
     const prompts = state.storyboard.segments.map((s) => s.prompt.trim());
@@ -1066,6 +1175,11 @@ async function doGenerate() {
   }
   // 每次生成都绑定点击时的地址，避免检测、其他标签页或 CLI 改变上传目标。
   if ($("workerToken").value) return globalThis.studioUI?.connect("请先点击连接检测，验证刚输入的口令。");
+  try {
+    if (!confirmDirector(payload)) return;
+  } catch (error) {
+    return toast(error.message, "err");
+  }
   if (state.projectId) payload.project_id = state.projectId;
   payload.colab_url = topUrl;
   const btn = $("btnGenerate");
@@ -1107,10 +1221,11 @@ async function changeJob(job, button, action, params = {}) {
   button.disabled = true;
   const path = `/api/jobs/${encodeURIComponent(job.id)}`;
   try {
-    if (action === "cancel" || action === "retry") {
+    if (["cancel", "retry", "locate"].includes(action)) {
       await api(`${path}/${action}`, { method: "POST", body: JSON.stringify(params) });
-      toast(action === "cancel" ? "已发送取消请求" : "已发起重试，请查看任务进度。", "ok");
-    } else {
+      toast({ cancel: "已发送取消请求", retry: "已发起重试，请查看任务进度。",
+        locate: "已找到原任务，继续跟踪进度。" }[action], "ok");
+    } else if (action === "forget" || action === "delete") {
       await api(path + (action === "forget" ? "?forget=1" : ""), { method: "DELETE" });
     }
   } catch (e) {
@@ -1120,6 +1235,45 @@ async function changeJob(job, button, action, params = {}) {
     button.disabled = false;
     await loadJobs();
   }
+}
+
+function directorName(target) {
+  if (!target) return "";
+  return [target.provider === "gemini" ? "Google Gemini" : target.base_url, target.model].filter(Boolean).join(" · ");
+}
+
+function automaticRemaining(job) {
+  if (!job.segments?.length || job.review || job.stop_after_segment || job.pause_after_retake) return 0;
+  return job.segments.length - job.segment_index - 1;
+}
+
+function directorReminder(job) {
+  if (!job.auto_direct || !automaticRemaining(job)) return "";
+  const target = directorName(job.director_target) || "原模型";
+  return `\nAI 导演会按原设置向 ${target} 发送结尾画面和分镜，可能额外计费。`;
+}
+
+function appendLocate(actions, job, disconnected) {
+  const uncertain = job.status === "error" && job.submission_uncertain && job.submission_id;
+  const download = job.status === "error" && job.remote_output && (!job.segments?.length || job.retry_stage === "download");
+  if (job.cancel_requested || !(disconnected || uncertain || download)) return;
+  const button = document.createElement("button");
+  button.className = "btn btn-sm btn-secondary";
+  button.textContent = "查找原任务";
+  button.title = "换隧道后先在顶部连接新地址。按编号查找，不重复提交当前任务。";
+  button.onclick = () => {
+    if ($("workerToken").value) {
+      toast("请先点击连接检测，验证新地址的口令。", "err");
+      return;
+    }
+    const url = $("colabUrlInput").value.trim() || job.colab_url;
+    const remaining = automaticRemaining(job);
+    const notice = remaining ? `\n本段下载成功后将自动生成剩余 ${remaining} 段，继续消耗 GPU 算力。` + directorReminder(job) : "";
+    if (confirm(`在以下地址按编号查找原任务并恢复跟踪？不会重复提交当前任务。\n${url}${notice}`)) {
+      return changeJob(job, button, "locate", { colab_url: url });
+    }
+  };
+  actions.appendChild(button);
 }
 
 function appendRetry(actions, job, disconnected) {
@@ -1132,10 +1286,9 @@ function appendRetry(actions, job, disconnected) {
   if (stage === "download" || stage === "join") {
     const button = document.createElement("button");
     button.className = "btn btn-sm btn-secondary";
-    const remaining = segmented && stage === "download" && !job.stop_after_segment && !job.review
-      ? job.segments.length - job.segment_index - 1 : 0;
+    const remaining = stage === "download" ? automaticRemaining(job) : 0;
     button.textContent = stage === "join" ? "重试拼接" : (!segmented && job.extend ? "重试下载与拼接" : "重试下载");
-    const notice = `下载成功后将自动生成后续 ${remaining} 段，继续消耗 GPU 算力。`;
+    const notice = `下载成功后将自动生成后续 ${remaining} 段，继续消耗 GPU 算力。` + directorReminder(job);
     button.title = remaining ? notice : "重新处理已有成品，无需重新生成本段";
     button.onclick = () => {
       if (remaining && !confirm(notice + "确定继续吗？")) return;
@@ -1145,7 +1298,8 @@ function appendRetry(actions, job, disconnected) {
   }
   const regenerate = segmented && stage === "download";
   if (stage !== "generate" && !regenerate) return;
-  const migrate = disconnected || regenerate;
+  const sameWorker = regenerate && job.invalid_video;
+  const migrate = disconnected || (regenerate && !sameWorker);
   const button = document.createElement("button");
   button.className = "btn btn-sm btn-secondary";
   const input = document.createElement("input");
@@ -1155,7 +1309,7 @@ function appendRetry(actions, job, disconnected) {
   input.placeholder = migrate ? "填写新 Colab 地址以继续生成" : "新 Colab 地址（留空沿用原地址）";
   input.ariaLabel = input.placeholder;
   actions.appendChild(input);
-  button.textContent = regenerate ? "换地址重新生成本段" : migrate ? "换地址继续生成" : "继续生成";
+  button.textContent = sameWorker ? "重新生成本段" : regenerate ? "换地址重新生成本段" : migrate ? "换地址继续生成" : "继续生成";
   button.onclick = () => {
     const url = input.value.trim();
     const normalized = (value) => value.replace(/^https:\/\//i, "").replace(/\/+$/, "");
@@ -1164,11 +1318,12 @@ function appendRetry(actions, job, disconnected) {
       input.focus();
       return;
     }
-    const warning = regenerate ? "切换地址会重新生成当前段。如果原地址仍可用，可先重试下载。\n"
+    const warning = sameWorker ? "当前段成品未通过检查。建议先重试下载，确认仍不完整再重新生成。\n"
+      : regenerate ? "切换地址会重新生成当前段。如果原地址仍可用，可先重试下载。\n"
       : disconnected ? "原任务可能仍在运行。切换地址会重新生成当前段。\n"
       : job.submission_uncertain ? "无法确认上次是否已提交，重试可能导致重复生成。\n" : "";
-    if (!confirm(`${warning}从第 ${job.segment_index + 1} 段继续将消耗 GPU 算力。确定使用以下地址吗？\n${url || job.colab_url}`)) return;
-    return changeJob(job, button, "retry", url ? { colab_url: url } : {});
+    if (!confirm(`${warning}从第 ${job.segment_index + 1} 段继续将消耗 GPU 算力。${directorReminder(job)}\n确定使用以下地址吗？\n${url || job.colab_url}`)) return;
+    return changeJob(job, button, "retry", url || sameWorker ? { colab_url: url || job.colab_url } : {});
   };
   actions.appendChild(button);
 }
@@ -1264,7 +1419,7 @@ function renderBatch() {
     card.className = "candidate";
     const url = job?.status === "done" && job.local_file ? `/media/outputs/${encodeURIComponent(job.local_file)}` : "";
     const message = !job ? "暂无任务记录" : job.sync_error ? "等待恢复连接"
-      : { queued: "排队中", running: "生成中", downloading: "下载中", cancelled: "已取消", error: "生成失败，请查看任务卡" }[job.status] || "准备中";
+      : { unconfirmed: "待确认，请查找原任务", queued: "排队中", running: "生成中", downloading: "下载中", cancelled: "已取消", error: "生成失败，请查看任务卡" }[job.status] || "准备中";
     card.innerHTML = `
       ${url ? `<a href="${url}" target="_blank" rel="noopener"><img alt="候选图 ${i}，打开原图" src="${url}" /></a>`
         : `<div class="candidate-state">${message}</div>`}
@@ -1295,6 +1450,38 @@ function renderBatch() {
   }
 }
 
+function showJobPrompts(job, sd, imageModel) {
+  const segments = job.segments || [];
+  $("promptJobId").textContent = `本地任务 ID · ${job.id}`;
+  const params = sd ? [
+    `${imageModel.label} · ${job.checkpoint || imageModel.checkpoint}`,
+    `${job.width}×${job.height} · ${job.steps} 步 · CFG ${job.cfg} · 种子 ${job.seed}` +
+      (job.task === "I2I" ? ` · 降噪 ${job.denoise}` : ""),
+    job.sampler && job.scheduler ? `采样器 ${job.sampler} · 调度器 ${job.scheduler}` : "",
+    job.lora_name ? `LoRA · ${job.lora_name} × ${job.lora_strength}` : "",
+    `负面提示词 · ${job.negative_prompt || "未填写"}`,
+  ] : [
+    job.long_take && "连续长镜头",
+    job.continuity_notes && `连续性要求 · ${job.continuity_notes}`,
+    job.auto_direct && `AI 导演 · ${directorName(job.director_target) || "自动衔接"}`,
+  ];
+  $("promptJobParams").textContent = params.filter(Boolean).join("\n");
+  $("promptJobParams").classList.toggle("hidden", !$("promptJobParams").textContent);
+  const compare = $("comparePrompts");
+  const changed = s => s.original_prompt && s.original_prompt !== s.prompt;
+  compare.classList.toggle("hidden", !segments.some(changed));
+  function render(both) {
+    compare.textContent = both ? "只看当前分镜" : "对照调整前后";
+    compare.onclick = () => render(!both);
+    $("promptModalBody").textContent = segments.length ? segments.map((s, i) => {
+      const text = both && changed(s) ? `原稿\n${s.original_prompt}\n\n当前分镜\n${s.prompt}` : s.prompt;
+      return `第 ${i + 1} 段 · ${Number(s.seconds).toFixed(2)} 秒 · seed ${s.seed}\n${text}`;
+    }).join("\n\n") : job.final_prompt || job.prompt || "";
+  }
+  render(false);
+  $("promptModal").classList.remove("hidden");
+}
+
 function renderJobs() {
   renderBatch();
   const list = $("jobList");
@@ -1320,7 +1507,8 @@ function renderJobs() {
     const key = JSON.stringify([
       job.status, job.local_file, job.clip_file, job.error, job.sync_error, job.sync_error ? null : job.progress,
       job.cancel_requested, !!job.remote_output, job.segment_index, segments.map((s) => [s.file, s.continuity?.warning]),
-      job.retry_stage, job.submission_uncertain, job.colab_url, job.stop_after_segment, job.review_revision,
+      job.retry_stage, job.submission_uncertain, job.invalid_video, job.colab_url, job.stop_after_segment, job.review_revision,
+      job.review_reason, job.review_message, job.auto_direct, job.long_take, job.pause_after_retake,
     ]);
     if (old?.dataset.renderKey === key) {
       if (old !== list.children[index]) list.insertBefore(old, list.children[index] || null);
@@ -1342,17 +1530,19 @@ function renderJobs() {
     const sd = !!imageModel?.checkpoint;
     const statusMap = {
       preparing: ["准备下一段", "warn"],
+      directing: ["AI 导演衔接中", "warn"],
       submitting: ["提交中", "warn"],
+      unconfirmed: ["待确认", "warn"],
       queued: ["排队中", "warn"],
       running: [isTraining ? "训练中" : isEnhance ? "增强中" : "生成中", "warn"],
       downloading: ["下载中", "warn"],
       joining: ["拼接中", "warn"],
-      review: ["待审核", "warn"],
+      review: [{warning: "异常待审核", retake: "重拍待审核", director_error: "AI 导演已暂停"}[job.review_reason] || "待审核", "warn"],
       done: ["已完成", "ok"],
       cancelled: ["已取消", ""],
       error: ["失败", ""],
     };
-    const [stLabel, stCls] = statusMap[job.status] || [job.status, ""];
+    const [stLabel, stCls] = statusMap[job.submission_uncertain ? "unconfirmed" : job.status] || [job.status, ""];
     const taskLabel = ({text: "文字视频", frames: "首尾帧", ref: "参考视频", image: "图片", training: "训练", enhance: "视频增强"})[job.mode];
     const warnings = segments.map((s, i) => s.continuity?.warning
       ? `<div class="param-warn">第 ${i + 1} 段 · ${escapeHtml(s.continuity.warning)}</div>` : "").join("");
@@ -1368,14 +1558,19 @@ function renderJobs() {
       isTraining ? `<span class="badge">${escapeHtml(IMAGE_ENGINES[job.engine]?.label)}</span>` : `<span class="badge">${job.width}×${job.height}</span>`,
       !isImg && job.seconds ? `<span class="badge">${job.seconds}s</span>` : "",
       segments.length ? `<span class="badge">已保存 ${segments.filter((s) => s.file).length}/${segments.length} 段</span>` : "",
+      job.long_take ? '<span class="badge">连续长镜头</span>' : "",
+      job.review_on_warning ? '<span class="badge">异常时暂停</span>' : "",
+      job.auto_direct && job.status !== "directing" && job.review_reason !== "director_error" ? '<span class="badge">AI 导演</span>' : "",
       job.extend ? `<span class="badge ok">🧵 延伸</span>` : "",
     ].filter(Boolean).join("");
 
     let bodyHtml = "";
     const remoteActive = ["queued", "running"].includes(job.status);
-    const localActive = ["preparing", "submitting", "downloading", "joining", "review"].includes(job.status);
-    const disconnected = remoteActive && !!job.sync_error;
-    if (disconnected) {
+    const localActive = ["preparing", "submitting", "downloading", "joining", "review", "directing"].includes(job.status);
+    const disconnected = (remoteActive && !!job.sync_error) || job.status === "unconfirmed";
+    if (job.status === "unconfirmed") {
+      bodyHtml = '<div class="param-warn">提交回执丢失，正在核对原队列和历史。请勿重复提交。更换隧道后请先在顶部连接，再点「查找原任务」。</div>';
+    } else if (disconnected) {
       bodyHtml = `<div class="param-warn">暂时无法同步 Colab 任务进度，正在重试。<br>${escapeHtml(job.sync_error)}</div>`;
     } else if (remoteActive || localActive) {
       const prog = job.progress || { label: stLabel, percent: 5, eta: null };
@@ -1385,7 +1580,7 @@ function renderJobs() {
           <div class="progress-track"><div class="progress-fill" style="width:${percent}%"></div></div>
           <div class="progress-meta">
             <span>${escapeHtml(prog.label || stLabel)}</span>
-            <span>${percent}% · 预计剩余 ${fmtTime(prog.eta)}</span>
+            <span>${percent}%${prog.eta == null ? "" : " · 预计剩余 " + fmtTime(prog.eta)}</span>
           </div>
         </div>
       `;
@@ -1407,18 +1602,23 @@ function renderJobs() {
       ${isEnhance ? `<div class="job-model">${escapeHtml(globalThis.studioEnhance?.summary(job.enhancement))}</div>` : ""}
       <div class="job-prompt" title="${escapeHtml(description)}">${escapeHtml(description)}</div>
       ${bodyHtml}
+      ${job.status === "review" && job.review_message ? `<div class="param-warn">${escapeHtml(job.review_message)}</div>` : ""}
       ${warnings}
       ${segmentDownloads(segments)}
       <div class="job-actions"></div>
     `;
 
     const actions = card.querySelector(".job-actions");
-    if (remoteActive || job.status === "preparing" || job.status === "review") {
+    if (remoteActive || ["preparing", "review", "directing"].includes(job.status)) {
       const btnCancel = document.createElement("button");
       btnCancel.className = "btn btn-sm btn-ghost";
-      btnCancel.textContent = job.cancel_requested ? "等待中止确认" : (job.status === "queued" ? "取消排队" : "中止任务");
+      btnCancel.textContent = job.cancel_requested ? "等待中止确认" : job.status === "directing"
+        ? "停止后续" : job.status === "queued" ? "取消排队" : "中止任务";
       btnCancel.disabled = !!job.cancel_requested;
-      btnCancel.onclick = () => changeJob(job, btnCancel, "cancel");
+      btnCancel.onclick = () => {
+        if (job.status === "directing" && !confirm("停止后续生成？已下载的片段会保留，正在进行的 AI 调用可能已经计费。")) return;
+        return changeJob(job, btnCancel, "cancel");
+      };
       actions.appendChild(btnCancel);
     }
 
@@ -1426,6 +1626,7 @@ function renderJobs() {
     globalThis.studioEnhance?.addActions(job, actions);
     if (isTraining) globalThis.studioTraining?.addActions(job, actions);
     else globalThis.studioPost?.addActions(job, actions);
+    appendLocate(actions, job, disconnected);
     appendRetry(actions, job, disconnected);
 
     if (job.batch_id) {
@@ -1487,22 +1688,7 @@ function renderJobs() {
     const btnPrompt = document.createElement("button");
     btnPrompt.className = "btn btn-sm btn-ghost";
     btnPrompt.textContent = segments.length ? "查看分镜" : sd ? "提示词与参数" : "提示词";
-    btnPrompt.onclick = () => {
-      $("promptJobId").textContent = `本地任务 ID · ${job.id}`;
-      $("promptJobParams").classList.toggle("hidden", !sd);
-      $("promptJobParams").textContent = sd ? [
-        `${imageModel.label} · ${job.checkpoint || imageModel.checkpoint}`,
-        `${job.width}×${job.height} · ${job.steps} 步 · CFG ${job.cfg} · 种子 ${job.seed}` +
-          (job.task === "I2I" ? ` · 降噪 ${job.denoise}` : ""),
-        job.sampler && job.scheduler ? `采样器 ${job.sampler} · 调度器 ${job.scheduler}` : "",
-        job.lora_name ? `LoRA · ${job.lora_name} × ${job.lora_strength}` : "",
-        `负面提示词 · ${job.negative_prompt || "未填写"}`,
-      ].filter(Boolean).join("\n") : "";
-      $("promptModalBody").textContent = segments.length
-        ? segments.map((s, i) => `第 ${i + 1} 段 · ${Number(s.seconds).toFixed(2)} 秒 · seed ${s.seed}\n${s.prompt}`).join("\n\n")
-        : job.final_prompt || job.prompt || "";
-      $("promptModal").classList.remove("hidden");
-    };
+    btnPrompt.onclick = () => showJobPrompts(job, sd, imageModel);
     if (!isTraining && !isEnhance) actions.appendChild(btnPrompt);
 
     if (disconnected || (!remoteActive && !localActive)) {
@@ -1752,7 +1938,15 @@ function init() {
     syncSecondsUI($("secondsNumberInput").value);
   });
   $("engineInput").addEventListener("change", updateEngineUI);
-  $("reviewInput").addEventListener("change", () => updateSegmentUI());
+  for (const id of reviewModes) $(id).addEventListener("change", () => {
+    setReviewMode($(id).checked ? id : "autoReviewInput");
+    updateSegmentUI();
+  });
+  for (const id of ["autoDirectInput", "longTakeInput"]) $(id).addEventListener("change", () => updateSegmentUI());
+  $("continuityNotes").addEventListener("input", () => {
+    globalThis.studioUI?.refresh();
+    updateStoryboardWarning();
+  });
   $("aspectInput").addEventListener("change", () => { state.videoAspectSelected = true; });
   $("imgEngineInput").addEventListener("change", updateImageUI);
   $("sdCountInput").addEventListener("change", updateImageCount);
@@ -1761,13 +1955,17 @@ function init() {
     updateSegmentUI();
   });
   $("promptInput").addEventListener("input", updateStoryboardWarning);
+  $("videoTakes").addEventListener("input", () => syncTakeReferences());
+  $("relinkTakes").addEventListener("click", () => {
+    if (confirm("将按当前素材顺序重新关联所有批量描述。已核对每行的 @ 编号吗？")) syncTakeReferences(true);
+  });
   $("keepStoryboard").addEventListener("click", () => {
     const payload = collectRequestPayload();
     if (!payload.segmented || !state.storyboard || $("keepStoryboard").classList.contains("hidden")) return;
-    if (!confirm("将保留每段文字，按当前素材和描述重新关联。请确认人物、图片和声音编号仍然正确。")) return;
+    if (!confirm("将保留每段文字，并应用当前描述、素材和连续镜头设置。请确认人物、图片和声音编号仍然正确。")) return;
     state.storyboard.source = rewriteSource(payload);
     updateStoryboardWarning();
-    $("rewriteStatus").textContent = "已保留原分镜并重新关联，请检查每段内容。";
+    $("rewriteStatus").textContent = "已保留原分镜并应用当前设置，请检查每段内容。";
   });
   $("btnClearStoryboard").addEventListener("click", () => {
     setStoryboard(null);

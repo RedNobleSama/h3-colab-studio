@@ -29,7 +29,7 @@ class TestSegmentJobs(StudioTestCase):
         self.mock(media, "ffprobe_exe")
         self.mock(media, "extract_last_frame")
         self.tail = self.mock(media, "make_segment_tail")
-        self.probe = self.mock(jobs, "probe_media", return_value={"width": 480})
+        self.validate = self.mock(media, "validate_video_output")
         self.join = self.mock(media, "join_segments", side_effect=self.assemble)
         self.addCleanup(self.wait)
 
@@ -168,6 +168,30 @@ class TestSegmentJobs(StudioTestCase):
         self.wait()
         self.assertEqual(jobs._remote_id(jobs._get_job(job["id"])), "second")
 
+    def test_locate_uncertain_segment_across_tunnels_never_reposts_it(self):
+        self.remote.queue_prompt.side_effect = [TimeoutError("lost")]
+        with self.assertLogs("h3_studio.jobs"), self.assertRaisesRegex(ValueError, "series_"):
+            self.submit()
+        waiting, = jobs._read_jobs()
+        self.assertEqual(waiting["submission_id"], self.remote.queue_prompt.call_args.args[3])
+        self.remote.find_prompt.return_value = "original"
+        found = jobs.locate_job(waiting["id"], colab_url=OTHER)
+        self.remote.find_prompt.assert_called_once_with(OTHER, waiting["submission_id"], unconfirmed=True)
+        self.assertEqual(jobs._remote_id(found), "original")
+        self.assertEqual(found["status"], "queued")
+        self.assertNotIn("submission_uncertain", found)
+        self.assertNotIn("submission_id", found)
+        self.remote.queue_prompt.assert_called_once()
+        # Even after a successful lookup, gate the next clip on the new endpoint.
+        self.remote.ensure_video_support.side_effect = RuntimeError("missing motion")
+        with self.assertLogs("h3_studio.jobs"):
+            stopped = self.poll(found)
+        self.assertEqual(stopped["status"], "error")
+        self.assertEqual(stopped["segment_index"], 1)
+        self.assertIn("missing motion", stopped["error"])
+        self.assertEqual(self.remote.ensure_video_support.call_args.args[0], OTHER)
+        self.remote.queue_prompt.assert_called_once()
+
     def test_failed_second_clip_reuses_first_on_a_new_worker(self):
         job = self.poll(self.submit(prompt="", segment_prompts=["first", "second"]))
         first = job["segments"][0]
@@ -180,6 +204,7 @@ class TestSegmentJobs(StudioTestCase):
         self.assertEqual(updated["segments"][0], first)
         self.assertEqual(updated["segments"][1]["seed"], 43)
         self.assertEqual(jobs._remote_id(updated), "pid2")
+        self.assertEqual(self.remote.ensure_video_support.call_args.args[0], OTHER)
         self.assertEqual(self.remote.queue_prompt.call_args.args[0], OTHER)
         self.assertIn("second", self.remote.queue_prompt.call_args.args[1][workflows.N_COND]["inputs"]["prompt"])
         self.remote.download_view.assert_called_once()
@@ -187,12 +212,12 @@ class TestSegmentJobs(StudioTestCase):
 
     def test_download_and_join_retry_without_repeating_generation(self):
         job = self.poll(self.submit())
-        self.probe.return_value = {"width": None}
+        self.validate.side_effect = ValueError("缺少视频轨道")
         with self.assertLogs("h3_studio.jobs"):
             error = self.poll(job)
         self.assertEqual(error["retry_stage"], "download")
         self.assertEqual(len(list(config.OUTPUTS_DIR.iterdir())), 1)
-        self.probe.return_value = {"width": 128}
+        self.validate.side_effect = None
         self.join.side_effect = RuntimeError("no disk space")
         with self.assertLogs("h3_studio.jobs"):
             jobs.retry_job(job["id"])
@@ -206,6 +231,22 @@ class TestSegmentJobs(StudioTestCase):
         self.assertEqual(jobs._get_job(job["id"])["status"], "done")
         self.assertEqual(self.remote.queue_prompt.call_count, 2)
         self.assertEqual(self.remote.download_view.call_count, 3)
+
+    def test_corrupt_segment_allows_explicit_regeneration_on_the_same_worker(self):
+        job = self.poll(self.submit())
+        first = job["segments"][0]
+        self.validate.side_effect = media.InvalidVideoOutput("short")
+        with self.assertLogs("h3_studio.jobs"):
+            failed = self.poll(job)
+        self.assertTrue(failed["invalid_video"])
+        self.assertEqual(self.remote.queue_prompt.call_count, 2)
+        jobs.retry_job(job["id"], colab_url=URL)
+        self.wait()
+        result = jobs._get_job(job["id"])
+        self.assertEqual(result["segments"][0], first)
+        self.assertEqual(result["segment_index"], 1)
+        self.assertEqual(jobs._remote_id(result), "pid2")
+        self.assertNotIn("invalid_video", result)
 
     def test_lost_download_can_be_replaced_on_explicit_new_worker(self):
         job = self.poll(self.submit())

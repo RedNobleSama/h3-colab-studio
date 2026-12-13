@@ -123,7 +123,7 @@ class TestSDNotebook(unittest.TestCase):
             if "tunnel" in cmd:
                 stdout.write("https://test.trycloudflare.com")
                 stdout.close()
-            return Mock()
+            return Mock(**{"poll.return_value": None})
 
         for choices in ([[XL]], ["COMBO", {"options": [XL]}]):
             stats = {"devices": [{"name": "Test", "vram_total": 1}]}

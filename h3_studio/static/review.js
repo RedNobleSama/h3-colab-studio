@@ -13,6 +13,7 @@
         <h2 id="reviewTitle" data-review="title"></h2>
         <button class="btn btn-sm btn-ghost" data-review="close" aria-label="关闭审核">关闭</button>
       </header>
+      <p class="review-warning review-reason" data-review="reason" role="status" hidden></p>
       <div class="review-grid">
         <div>
           <div class="review-pickers">
@@ -20,6 +21,7 @@
             <select aria-label="选择版本" data-review="version"></select>
           </div>
           <video data-review="video" preload="metadata" controls playsinline aria-label="原始分段预览"></video>
+          <div class="review-cuts" data-review="cuts" role="group" aria-label="剪辑点画面对照" hidden></div>
           <div class="review-meta">
             <span data-review="duration"></span>
             <a data-review="download">下载原段</a>
@@ -55,6 +57,12 @@
               <button class="btn btn-sm btn-ghost" data-review="undo" hidden>撤销 AI 续写</button>
             </div>
             <p id="reviewDraft" data-review="draft" role="status"></p>
+            <div class="review-director" data-review="director" hidden>
+              <strong>通过后如何续拍</strong>
+              <label><input type="checkbox" data-review="skip">直接使用上方草稿，跳过本次 AI 续写</label>
+              <label><input type="checkbox" data-review="disableDirector">从现在起关闭本任务的 AI 导演</label>
+              <p data-review="directorNote" role="status"></p>
+            </div>
           </section>
         </div>
       </div>
@@ -68,8 +76,58 @@
       video.pause();
       video.removeAttribute("src");
       video.load();
+      field("cuts").replaceChildren();
     };
     document.body.appendChild(dialog);
+  }
+
+  function showCuts(job, file) {
+    const strip = field("cuts"), video = field("video");
+    strip.replaceChildren();
+    strip.hidden = job.status !== "review";
+    video.hidden = false;
+    if (strip.hidden) return;
+    const path = "/api/jobs/" + encodeURIComponent(job.id) + "/cut-preview" +
+      "?index=" + job.segment_index + "&file=" + encodeURIComponent(file) + "&slot=";
+    const frames = [["start", "本段开头"], ["end", "本段结尾"]];
+    if (job.segment_index || job.extend) {
+      frames.unshift(["previous", job.segment_index ? "上段结尾" : "原片结尾"]);
+    }
+    let enlarged = null;
+    for (const [slot, label] of frames) {
+      const button = document.createElement("button"), image = document.createElement("img");
+      const caption = document.createElement("span");
+      button.type = "button";
+      button.disabled = true;
+      image.alt = "";
+      function size(big) {
+        button.setAttribute("aria-pressed", String(big));
+        button.title = big ? "返回视频" : "放大" + label;
+        caption.textContent = big ? label + " · 点击返回视频" : label;
+      }
+      size(false);
+      image.onload = () => { button.disabled = false; };
+      image.onerror = () => {
+        image.hidden = true;
+        button.disabled = true;
+        button.title = "画面读取失败，仍可播放原段";
+        caption.textContent = label + "暂不可用";
+      };
+      button.onclick = () => {
+        if (enlarged) enlarged(false);
+        enlarged = enlarged === size ? null : size;
+        video.hidden = !!enlarged;
+        if (enlarged) {
+          video.pause();
+          enlarged(true);
+        }
+      };
+      button.appendChild(image);
+      button.appendChild(caption);
+      strip.appendChild(button);
+      // Each version gets its own elements so a late load can't replace another take's still.
+      image.src = path + slot;
+    }
   }
 
   function choices(select, labels) {
@@ -93,7 +151,7 @@
       return {
         name: `Google Gemini · ${model}`,
         endpoint: `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-        params: { provider: "gemini" },
+        params: { provider: "gemini", expected_model: rw.gemini.model },
       };
     }
     if (rw?.provider === "openai" && rw.openai?.base_url?.trim()) {
@@ -102,7 +160,7 @@
       const model = rw.openai.model?.trim() || "默认模型";
       return {
         name: `OpenAI 兼容接口 · ${model}`, endpoint,
-        params: { provider: "openai", base_url: rw.openai.base_url },
+        params: { provider: "openai", base_url: rw.openai.base_url, expected_model: rw.openai.model },
       };
     }
     throw new Error("请在设置中配置支持图片的改写服务，也可直接手动修改。");
@@ -120,6 +178,13 @@
     const edits = new Map();
     let takes, take, beforeAI = null, beforeRetake = null;
     field("title").textContent = fork ? "从指定段重拍" : restore ? "找回旧版" : "审核分段";
+    const reason = field("reason");
+    reason.textContent = job.status === "review" ? job.review_message || ({
+      warning: "画面检查发现异常，已暂停。请核对衔接画面，选择通过或重拍。",
+      director_error: "AI 导演未完成续写。可使用原稿或手动修改后继续。",
+      retake: "重拍已完成，请选择要保留的版本。",
+    }[job.review_reason] || "") : "";
+    reason.hidden = !reason.textContent;
     choices(segment, job.segments.map((s, i) => `第 ${i + 1} / ${job.segments.length} 段`));
     segment.value = String(fork ? 0 : job.segment_index);
     segment.disabled = !fork;
@@ -130,9 +195,22 @@
     url.value = job.colab_url;
     retake.textContent = fork ? "重拍并创建新版" : "重拍本段";
     const last = job.segment_index === job.segments.length - 1;
-    approve.textContent = restore ? "恢复此版到待审核" : last ? "通过并拼接成片" : "通过并生成下一段";
+    const autoContinue = job.review === false;
+    approve.textContent = restore ? "恢复此版到待审核" : last ? "通过并拼接成片"
+      : autoContinue ? "通过并恢复自动生成" : "通过并生成下一段";
 
     const canEditNext = !restore && !fork && !last;
+    const continuity = [job.long_take && "连续镜头设置", job.continuity_notes && "连续性要点"].filter(Boolean);
+    const extra = continuity.length ? "、" + continuity.join("、") : "";
+    const direct = canEditNext && job.auto_direct;
+    const skip = field("skip"), disableDirector = field("disableDirector");
+    const directorFailed = job.review_reason === "director_error";
+    let preferSkip = directorFailed;
+    disableDirector.checked = false;
+    field("director").hidden = !direct;
+    const target = job.director_target || {};
+    const destination = [target.provider === "gemini" ? "Google Gemini" : target.base_url, target.model]
+      .filter(Boolean).join(" · ") || "本任务指定的改写服务";
     const original = canEditNext ? job.segments[job.segment_index + 1].prompt : "";
     field("nextBox").hidden = !canEditNext;
     next.value = original;
@@ -142,7 +220,21 @@
     dialog.oncancel = event => { if (!canClose()) event.preventDefault(); };
     field("close").onclick = () => { if (canClose()) dialog.close(); };
 
+    function directorStatus() {
+      if (!direct) return;
+      const edited = changed() || beforeAI !== null;
+      skip.checked = disableDirector.checked || edited || preferSkip;
+      skip.disabled = busy || disableDirector.checked || edited;
+      disableDirector.disabled = busy;
+      field("directorNote").textContent = disableDirector.checked ? "通过后关闭自动续写，保留各段草稿。"
+        : edited ? "将采用已编辑的草稿，AI 不会再改写下一段。"
+        : skip.checked ? "下一段沿用原稿。取消跳过可启用本次自动续写。"
+        : (directorFailed ? "将重新请求 " : "将请求 ") + destination + " 看画面续写下一段，可能收费。";
+    }
+    skip.onchange = () => { preferSkip = skip.checked; directorStatus(); };
+    disableDirector.onchange = directorStatus;
     function draftStatus(message = "") {
+      directorStatus();
       reset.disabled = busy || !changed();
       undo.hidden = beforeAI === null;
       field("draft").textContent = message || (changed()
@@ -157,6 +249,7 @@
       reset.disabled = busy || !changed();
       segment.disabled = busy || !fork;
       version.disabled = busy || takes.length === 1;
+      directorStatus();
     }
     next.oninput = () => {
       error.textContent = "";
@@ -198,8 +291,10 @@
         read: () => ({
           kind: "retake", original: take.prompt, text: prompt.value,
           seconds: job.segments[Number(segment.value)].seconds,
+          ...(job.long_take ? { long_take: true } : {}),
+          ...(job.continuity_notes ? { continuity_notes: job.continuity_notes } : {}),
         }),
-        disclosure: "所选版本的原提示词、本段当前草稿及本段时长",
+        disclosure: "所选版本的原提示词、本段当前草稿及本段时长" + extra,
         apply: result => {
           beforeRetake = prompt.value;
           prompt.value = result.prompt;
@@ -216,6 +311,7 @@
       take = takes[Number(version.value)];
       const source = "/media/outputs/" + encodeURIComponent(take.file);
       video.src = source;
+      showCuts(job, take.file);
       field("download").href = source;
       field("download").download = take.file;
       field("duration").textContent = `成片取 ${part.seconds.toFixed(2)} 秒 · 种子 ${take.seed}`;
@@ -259,7 +355,7 @@
       try {
         const { name, endpoint, params } = service();
         if (!confirm(`AI 看画面续写 · ${name}\n${endpoint}\n\n` +
-            "仅发送所选版本末尾的 3 帧画面、本段原提示词和下一段草稿（含时长与末段标记）。" +
+            "仅发送所选版本末尾的 3 帧画面、本段原提示词和下一段草稿（含时长与末段标记）" + extra + "。" +
             "不发送完整视频或音频。\n本次调用可能收费，结果仅填入草稿。确认发送吗？")) return;
         const draft = next.value;
         setBusy(true);
@@ -299,6 +395,11 @@
         }
       } else {
         payload.file = take.file;
+        if (action === "approve" && direct) {
+          directorStatus();
+          if (skip.checked || directorFailed) payload.keep_next_prompt = skip.checked;
+          if (disableDirector.checked) payload.disable_director = true;
+        }
         if (action === "approve" && changed()) {
           payload.next_prompt = next.value.trim();
           if (!payload.next_prompt) {
@@ -317,7 +418,21 @@
         }
         const number = payload.segment_index + (action === "retake" ? 1 : 2);
         const discard = action === "retake" && changed() ? "重拍会放弃下一段未提交的草稿。\n" : "";
-        if (!confirm(discard + `将使用 GPU 生成第 ${number} 段，完成后暂停等待审核。确认使用以下地址吗？\n${payload.colab_url}`)) return;
+        const resume = action === "approve" && autoContinue;
+        const count = resume ? job.segments.length - number + 1 : 1;
+        let notice = resume
+          ? `将从第 ${number} 段起自动生成剩余 ${count} 段，继续消耗 GPU 算力。`
+          : `将使用 GPU ${action === "retake" ? "重拍" : "生成"}第 ${number} 段，完成后暂停等待审核。`;
+        if (action === "approve" && direct) {
+          const calls = count - Number(!!payload.keep_next_prompt);
+          if (payload.disable_director) notice += "\n通过后关闭本任务的 AI 导演。";
+          else {
+            if (payload.keep_next_prompt) notice += "\n下一段将直接使用草稿，跳过本次自动续写。";
+            if (calls > 0) notice += `\nAI 导演最多调用 ${calls} 次 ${destination}，可能收费。` +
+              "每次发送前一段剪辑点前的 3 帧、该段提示词和下一段草稿（含时长与末段标记）" + extra + "。";
+          }
+        }
+        if (!confirm(discard + notice + `\n确认使用以下地址吗？\n${payload.colab_url}`)) return;
       }
       setBusy(true);
       try {

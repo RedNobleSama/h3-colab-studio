@@ -1,4 +1,4 @@
-"""Execute the generated one-cell notebook across disposable simulated Colab VMs."""
+"""Execute both generated worker forms across disposable simulated Colab VMs."""
 import io
 import json
 import os
@@ -51,6 +51,10 @@ class TestQuickStart(unittest.TestCase):
         self.git = stack.enter_context(patch("subprocess.check_output", return_value="1"*40))
         self.process = stack.enter_context(patch("subprocess.Popen", side_effect=self.start_process))
         stack.enter_context(patch("urllib.request.urlopen", side_effect=self.stats))
+        self.local = stack.enter_context(patch("urllib.request.build_opener")).return_value.open
+        self.local.side_effect = self.stats
+        self.tunnel_link = "https://active.trycloudflare.com"
+        self.queue = {"queue_running": [], "queue_pending": []}
         stack.enter_context(patch("time.sleep"))
         self.log = stack.enter_context(redirect_stdout(io.StringIO()))
         self.active = {}
@@ -91,7 +95,8 @@ class TestQuickStart(unittest.TestCase):
     def start_process(self, cmd, *, stdout, **kw):
         if "tunnel" in cmd:
             self.assertEqual(Path(cmd[0]), self.home / "cloudflared")
-            stdout.write("https://active.trycloudflare.com")
+            self.assertFalse({"HF_TOKEN", "H3_AUTH_SHA256", "H3_COLAB_TOKEN"} & kw["env"].keys())
+            stdout.write(self.tunnel_link)
             stdout.close()
         else:
             self.assertEqual(Path(cmd[0]), self.home / "env/bin/python")
@@ -105,10 +110,14 @@ class TestQuickStart(unittest.TestCase):
         return proc
 
     def stats(self, request, **kw):
+        url = request if isinstance(request, str) else request.full_url
+        self.assertTrue(url.startswith("http://127.0.0.1:8188/"))
         if isinstance(request, str):
             raise urllib.error.HTTPError(request, 401, "denied", {}, None)
-        self.assertTrue(request.get_header("Authorization"))
-        if "object_info" in request.full_url:
+        self.assertEqual(request.get_header("Authorization"), "Bearer " + self.active["_worker_token"])
+        if request.selector == "/queue":
+            data = self.queue
+        elif "object_info" in request.full_url:
             data = {"CheckpointLoaderSimple":{"input":{"required":{"ckpt_name":[[]]}}}}
         else:
             data = {"devices":[{"name":"L4", "vram_total":1}]}
@@ -116,6 +125,132 @@ class TestQuickStart(unittest.TestCase):
 
     def run_cell(self):
         exec(self.source, self.active)
+
+    def use_step_three(self):
+        self.source = build_notebook.CELLS[3]["source"].replace("/content", str(self.root))
+        self.working.mkdir()
+        (self.working / "main.py").touch()
+        self.home.mkdir()
+        binary = self.home / "cloudflared"
+        binary.touch()
+        self.active.update(_H3_TUNNEL_BIN=binary, _H3_PYTHON=self.home / "env/bin/python")
+
+    def test_step_three_checks_live_credentials_and_queue_before_any_changes(self):
+        self.use_step_three()
+        self.run_cell()
+        token = self.active["_worker_token"]
+        worker, tunnel = self.active["comfy_proc"], self.active["tunnel_proc"]
+        original = self.source
+        self.queue["queue_pending"] = [[0, "paid"]]
+        self.run_cell()
+        self.assertEqual(self.process.call_count, 2)
+        for source, queue in (
+            (original.replace("ENABLE_TOKEN = True ", "ENABLE_TOKEN = False "), self.queue),
+            (original.replace("USE_CUSTOM_TOKEN = False ", "USE_CUSTOM_TOKEN = True "),
+             {"queue_running": [[0, "running"]], "queue_pending": []}),
+            (original.replace("RESTART_WORKER = False ", "RESTART_WORKER = True "), {}),
+        ):
+            self.source, self.queue = source, queue
+            with self.assertRaisesRegex(RuntimeError, "未重启"):
+                self.run_cell()
+            self.assertTrue(self.active["ENABLE_TOKEN"])
+            self.assertFalse(self.active["USE_CUSTOM_TOKEN"])
+            self.assertEqual(self.active["_worker_token"], token)
+            self.assertEqual(self.local.call_args.args[0].get_header("Authorization"), "Bearer " + token)
+            self.assertEqual(self.local.call_args.args[0].selector, "/queue")
+            self.colab.userdata.get.assert_not_called()
+            worker.terminate.assert_not_called()
+            tunnel.terminate.assert_not_called()
+        self.queue = {"queue_running": [], "queue_pending": []}
+        self.run_cell()
+        worker.terminate.assert_called_once()
+        tunnel.terminate.assert_called_once()
+        self.assertNotEqual(self.active["_worker_token"], token)
+        self.assertEqual(self.process.call_count, 4)
+        self.assertNotIn(token, self.log.getvalue())
+
+    def test_step_three_rechecks_queue_after_secret_permission_prompt(self):
+        self.use_step_three()
+        self.run_cell()
+        token = self.active["_worker_token"]
+        self.source = self.source.replace("USE_CUSTOM_TOKEN = False ", "USE_CUSTOM_TOKEN = True ")
+        def approve_secret(_):
+            self.queue["queue_pending"] = [[0, "new"]]
+            return "fake-token-after-approval"
+        self.colab.userdata.get.side_effect = approve_secret
+        with self.assertRaisesRegex(RuntimeError, "1 个排队"):
+            self.run_cell()
+        self.assertEqual(self.active["_worker_token"], token)
+        self.active["comfy_proc"].terminate.assert_not_called()
+        self.active["tunnel_proc"].terminate.assert_not_called()
+
+    def test_in_flight_submission_is_detected_before_stopping_worker(self):
+        self.use_step_three()
+        self.run_cell()
+        token = self.active["_worker_token"]
+        self.active["tunnel_proc"].wait.side_effect = lambda **kw: self.queue["queue_running"].append([0, "new"])
+        self.source = self.source.replace("RESTART_WORKER = False ", "RESTART_WORKER = True ")
+        with self.assertRaisesRegex(RuntimeError, "1 个运行中"):
+            self.run_cell()
+        self.assertEqual(self.active["_worker_token"], token)
+        self.active["comfy_proc"].terminate.assert_not_called()
+
+    def test_step_three_repairs_dead_tunnel_and_reuses_old_worker_and_outputs(self):
+        self.use_step_three()
+        self.run_cell()
+        token = self.active["_worker_token"]
+        worker = self.active["comfy_proc"]
+        self.active["tunnel_proc"].poll.return_value = 1
+        output = self.working / "output/undownloaded.mp4"
+        output.write_bytes(b"generated")
+        self.queue["queue_running"] = [[0, "still running"]]
+        self.tunnel_link = "https://replacement.trycloudflare.com"
+        self.run_cell()
+        self.assertEqual(self.active["tunnel_url"], self.tunnel_link)
+        self.assertEqual(self.active["_worker_token"], token)
+        self.assertIs(self.active["comfy_proc"], worker)
+        worker.terminate.assert_not_called()
+        self.assertEqual(output.read_bytes(), b"generated")
+        self.assertEqual(self.process.call_count, 3)
+        self.assertEqual(self.output.eval_js.call_count, 1)
+        self.assertIn("查找原任务", self.log.getvalue())
+
+    def test_quick_tunnel_only_skips_setup_and_uses_existing_custom_token(self):
+        self.source = self.source.replace("USE_CUSTOM_TOKEN = False ", "USE_CUSTOM_TOKEN = True ")
+        self.colab.userdata.get.return_value = "fake-custom-token-for-test"
+        self.run_cell()
+        worker, tunnel = self.active["comfy_proc"], self.active["tunnel_proc"]
+        self.colab.userdata.get.reset_mock()
+        self.calls.clear()
+        self.run_cell()
+        self.assertEqual(self.process.call_count, 2)
+        self.source = self.source.replace("RECONNECT_TUNNEL = False ", "RECONNECT_TUNNEL = True ")
+        self.tunnel_link = "https://new.trycloudflare.com"
+        self.run_cell()
+        tunnel.terminate.assert_called_once()
+        worker.terminate.assert_not_called()
+        self.assertEqual(self.active["_worker_token"], "fake-custom-token-for-test")
+        self.assertNotIn(self.active["_worker_token"], self.log.getvalue())
+        self.assertEqual(self.active["tunnel_url"], self.tunnel_link)
+        self.assertEqual(self.process.call_count, 3)
+        self.assertEqual(self.drive.mount.call_count, 1)
+        self.colab.userdata.get.assert_not_called()
+        self.output.eval_js.assert_not_called()
+        self.assertFalse(self.calls)
+
+    def test_tunnel_failure_preserves_previous_address_and_processes(self):
+        self.use_step_three()
+        self.run_cell()
+        previous = {key: self.active[key] for key in ("tunnel_url", "tunnel_proc", "comfy_proc", "_worker_token")}
+        self.source = self.source.replace("RECONNECT_TUNNEL = False ", "RECONNECT_TUNNEL = True ")
+        self.tunnel_link = "https://bad.trycloudflare.com.invalid"
+        with self.assertRaisesRegex(RuntimeError, "未能获取"):
+            self.run_cell()
+        for key, value in previous.items():
+            self.assertEqual(self.active[key], value)
+        self.active["comfy_proc"].terminate.assert_not_called()
+        self.active["tunnel_proc"].terminate.assert_not_called()
+        self.assertNotIn(self.tunnel_link, self.log.getvalue())
 
     def fresh_vm(self):
         # Keep only Drive, exactly as on a new VM.
@@ -191,9 +326,7 @@ class TestQuickStart(unittest.TestCase):
         self.calls.clear()
         self.download.reset_mock()
         self.source = self.source.replace("RESTART_WORKER = False ", "RESTART_WORKER = True ")
-        with patch("urllib.request.build_opener") as opener:
-            opener.return_value.open.return_value = io.BytesIO(b'{"queue_running":[],"queue_pending":[]}')
-            self.run_cell()
+        self.run_cell()
         self.assertFalse(self.calls)
         self.download.assert_not_called()
         self.assertTrue(self.archive.is_file())

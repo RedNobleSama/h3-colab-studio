@@ -4,7 +4,7 @@ globalThis.studioProjects = (() => {
   const fields = [
     "engineInput", "fastInput", "intensityInput", "secondsNumberInput", "aspectInput", "resInput", "seedInput",
     "imgEngineInput", "imgAspectInput", "imgSizeInput", "imgSeedInput", "sdStepsInput", "sdCfgInput",
-    "sdDenoiseInput", "sdNegativeInput", "sdCheckpointInput", "sdLora", "sdLoraWeight", "videoTakes",
+    "sdDenoiseInput", "sdNegativeInput", "sdCheckpointInput", "sdLora", "sdLoraWeight", "videoTakes", "continuityNotes",
   ];
   let revision, blank, baseline, lastCache, busy = false;
   const note = msg => { $("projectStatus").textContent = msg; };
@@ -19,8 +19,12 @@ globalThis.studioProjects = (() => {
       version: 1, mode: state.mode, media, prompts,
       values: Object.fromEntries(fields.map(key => [key, $(key).value])),
       characterId: state.characterId, coStarIds: state.coStarIds,
+      takeRefs: state.takeRefs,
       firstId: state.firstId, lastId: state.lastId, videoAspectSelected: state.videoAspectSelected,
       segmented: state.segmented, review: $("reviewInput").checked, storyboard: state.storyboard,
+      reviewOnWarning: $("reviewWarningInput").checked, longTake: $("longTakeInput").checked,
+      // Save the preference only. Each render needs its own provider-specific confirmation.
+      autoDirect: $("autoDirectInput").checked,
     };
   }
 
@@ -74,6 +78,8 @@ globalThis.studioProjects = (() => {
     $("sdBatchNotice").textContent = "";
     $("videoBatchStatus").textContent = "";
     $("videoBatch").open = !!values.videoTakes;
+    // A legacy project with deleted assets no longer has a trustworthy slot order.
+    state.takeRefs = data.takeRefs ?? (lost.size && values.videoTakes ? {} : null);
     $("projectName").value = name || "";
     state.mode = data.mode;
     state.characterId = exists(data.characterId) ? data.characterId : null;
@@ -94,7 +100,10 @@ globalThis.studioProjects = (() => {
     $("finalPromptDetails").open = !!final?.text;
     state.rewriteSource = final?.source || null;
     state.storyboard = null;
-    $("reviewInput").checked = !!data.review;
+    setReviewMode(data.review ? "reviewInput" : data.reviewOnWarning ? "reviewWarningInput" : "autoReviewInput");
+    $("longTakeInput").checked = data.longTake === true;
+    $("autoDirectInput").checked = data.autoDirect === true;
+    $("continuityOptions").open = !!(data.longTake || data.autoDirect || values.continuityNotes);
     const video = media.get("video");
     const enabled = data.mode === "image" ? video?.segmented : data.segmented;
     state.segmentPreference = values.engineInput === "enhanced" && values.secondsNumberInput > 15 ? enabled ?? null : null;
@@ -192,12 +201,13 @@ globalThis.studioProjects = (() => {
     if ($("queueVideos").disabled) return;
     if (globalThis.studioWriter?.composing()) return toast("请等待 AI 写作完成并核对描述。", "err");
     const payload = collectRequestPayload();
-    const prompts = $("videoTakes").value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
     const url = $("colabUrlInput").value.trim();
     if (!url || $("workerToken").value) return toast("请先填写算力地址并完成连接检测。", "err");
     if (payload.segmented || payload.mode === "image") return toast("请先切换到非分段的视频模式。", "err");
+    if (!syncTakeReferences()) return toast("请先核对批量描述中的素材编号。", "err");
+    const prompts = $("videoTakes").value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
     if (prompts.length < 2 || prompts.length > 8) return toast("每行一条，最多 8 条，至少 2 条。", "err");
-    if (!confirm(`确定提交 ${prompts.length} 条独立视频？每条 ${payload.seconds} 秒，将分别占用 Colab GPU。`)) return;
+    if (!confirm(`仅按下方各行描述提交 ${prompts.length} 条独立视频？每条 ${payload.seconds} 秒，将分别占用 Colab GPU。`)) return;
     if (state.projectId) payload.project_id = state.projectId;
     const body = JSON.stringify({...payload, prompt: "", final_prompt: "", colab_url: url, prompts});
     $("queueVideos").disabled = true;

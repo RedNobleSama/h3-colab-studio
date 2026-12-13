@@ -5,7 +5,7 @@ import threading
 import time
 from unittest.mock import patch
 
-from h3_studio import config, jobs
+from h3_studio import config, jobs, media
 from tests.studio_test_case import StudioTestCase
 
 URL = "https://worker-a.invalid"
@@ -28,6 +28,10 @@ class TestLifecycle(StudioTestCase):
         client = patch.object(jobs, "COMFY", spec=jobs.COMFY)
         self.remote = client.start()
         self.addCleanup(client.stop)
+        # The byte markers below model successful media files without codecs.
+        validator = patch.object(media, "validate_video_output", return_value=24)
+        self.validate = validator.start()
+        self.addCleanup(validator.stop)
         self.addCleanup(self.wait_for_idle)
         self.remote.get_queue.return_value = queue()
         self.remote.get_history.return_value = None
@@ -110,6 +114,7 @@ class TestLifecycle(StudioTestCase):
         self.wait_for_idle()
         self.assertEqual([j["status"] for j in jobs.list_jobs()], ["done", "done"])
         self.assertEqual((config.OUTPUTS_DIR / "a.mp4").read_bytes(), b"saved")
+        self.validate.assert_any_call(config.OUTPUTS_DIR / "a.mp4", None)
         self.remote.download_view.assert_called_once()
         self.remote.queue_prompt.assert_not_called()
 
@@ -164,6 +169,8 @@ class TestLifecycle(StudioTestCase):
             jobs.recover_jobs()
             self.wait_for_idle()
         self.assertEqual(jobs._get_job("a")["local_file"], "a_full.mp4")
+        self.validate.assert_any_call(config.OUTPUTS_DIR / "a_clip.mp4", None)
+        self.validate.assert_any_call(config.OUTPUTS_DIR / "a_full.mp4", 24)
         self.remote.download_view.assert_not_called()
         join.assert_not_called()
 

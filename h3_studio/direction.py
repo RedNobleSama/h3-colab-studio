@@ -1,4 +1,4 @@
-"""Suggest a continuity edit during a user-requested segment review."""
+"""Continue an approved shot at the real cut, manually or with per-film consent."""
 from __future__ import annotations
 
 import json
@@ -6,12 +6,13 @@ import re
 import subprocess
 import tempfile
 import urllib.parse
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from PIL import Image
 
-from . import config, media, rewriter
+from . import config, media, rewriter, storyboard
 
 _SYSTEM = """You edit the NEXT clip of a continuous MiniMax H3 film. Return only the revised
 next_draft, in its original language and format, with all section headers in the original order.
@@ -52,6 +53,14 @@ def _validate(raw: str, draft: str) -> str:
     return prompt
 
 
+def validate_directed(raw: str, draft: str) -> str:
+    """Apply the stricter checks to the final text after restoring the cast."""
+    prompt = _validate(raw, draft)
+    if _LABEL.findall(prompt) != _LABEL.findall(draft):
+        raise ValueError("AI 导演改变了素材引用顺序。")
+    return prompt
+
+
 def _sample_cut(path: Path, frames: int, width: int, height: int, side: int) -> list[Image.Image]:
     # Use the same crop, frame-rate conversion and padding as the final film.
     # Seeking relative to the raw file's EOF would expose discarded grid frames.
@@ -66,12 +75,58 @@ def _sample_cut(path: Path, frames: int, width: int, height: int, side: int) -> 
         return images
 
 
-def suggest_next(job: dict[str, Any], cfg: dict[str, Any]) -> dict[str, str]:
+def director_target(cfg: dict) -> dict[str, str]:
+    """Public service identity only. Never persist credentials or a client-supplied object."""
+    rw = cfg["rewriter"]
+    provider = rw.get("provider")
+    if provider not in ("gemini", "openai"):
+        raise ValueError("请在设置中选择支持图片的改写服务。")
+    conf = rw[provider]
+    model = conf.get("model")
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("请在设置中填写 AI 导演使用的模型名。")
+    target = dict(provider=provider, model=model)
+    local = False
+    if provider == "openai":
+        base = conf.get("base_url", "")
+        parsed = urllib.parse.urlsplit(base)
+        if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None
+                or parsed.query or parsed.fragment or parsed.port == 0 or parsed.netloc.endswith(":")):
+            raise ValueError("AI 导演需要完整的接口地址，口令请单独填写。")
+        local = parsed.hostname in ("localhost", "127.0.0.1", "::1")
+        if parsed.hostname == "api.deepseek.com" and model.strip() == "deepseek-v4-pro":
+            raise ValueError("当前模型不支持图片，请切换到支持看图的模型。")
+        target["base_url"] = base
+    if not local and not (conf.get("api_key") or "").strip():
+        raise ValueError("请先在设置中保存 AI 导演所用服务的 API Key。")
+    return target
+
+
+def check_consent(cfg: dict, consent: Any) -> dict[str, str]:
+    if not isinstance(consent, dict):
+        raise ValueError("请先确认向 AI 导演发送相邻分镜、连续性要求和剪辑点画面。")
+    target = director_target(cfg)
+    if target != consent:
+        raise ValueError("AI 导演的服务、接口或模型已改变，请重新确认。")
+    return target
+
+
+class DirectionChanged(ValueError):
+    """The original approval is no longer current."""
+
+
+def suggest_next(job: dict[str, Any], cfg: dict[str, Any], *,
+                 before_send: Callable[[], None] | None = None) -> dict[str, str]:
     """Read a selected take and the edited next draft without modifying or submitting the job."""
     index, segments = job.get("segment_index"), job.get("segments")
-    if (job.get("status") != "review" or not isinstance(segments, list)
+    automatic = job.get("status") == "directing" and job.get("auto_direct") is True
+    if ((job.get("status") != "review" and not automatic) or not isinstance(segments, list)
             or type(index) is not int or not 0 <= index < len(segments) - 1):
         raise ValueError("只能在分段审核时调整尚未生成的下一段。")
+    if automatic:
+        check_consent(cfg, job.get("director_target"))
+        if before_send is None:
+            raise DirectionChanged("请重新核对自动续写授权。")
     current, following = segments[index:index + 2]
     previous, draft = current.get("prompt"), following.get("prompt")
     if any(not isinstance(text, str) or not text.strip() for text in (previous, draft)):
@@ -101,16 +156,23 @@ def suggest_next(job: dict[str, Any], cfg: dict[str, Any]) -> dict[str, str]:
         images = _sample_cut(path, frames, width, height, side)
     except (OSError, subprocess.SubprocessError, RuntimeError, ValueError):
         raise ValueError("无法读取本段结尾画面，请检查视频、FFmpeg 和 ffprobe 后重试。") from None
+    if automatic and len(images) != 3:
+        raise ValueError("无法获取完整的三帧剪辑点画面。")
+    options = storyboard.continuity_options(job)
     text = json.dumps({
         "preceding_prompt": previous.strip(),
         "next_draft": draft.strip(),
         "next_seconds": round(target / config.FPS, 6),
         "final_clip": index + 2 == len(segments),
+        **options,
     }, ensure_ascii=False)
     parts = [("text", text), *(("image", image) for image in images)]
     call = rewriter._call_openai if provider == "openai" else rewriter._call_gemini
+    if before_send:
+        before_send()
     try:
-        raw = call(conf, rw, _SYSTEM, parts)
+        system = _SYSTEM + ("\n" + storyboard.continuity_instructions(options) if options else "")
+        raw = call(conf, rw, system, parts, **({"automatic": True} if automatic else {}))
     except (RuntimeError, OSError, json.JSONDecodeError) as exc:
         # A proxy may echo credentials or private request content in its error body.
         if str(exc) == rewriter.BILLING_ERROR:
@@ -118,4 +180,5 @@ def suggest_next(job: dict[str, Any], cfg: dict[str, Any]) -> dict[str, str]:
         code = re.match(r"LLM HTTP (\d{3})", str(exc))
         status = f"（HTTP {code[1]}）" if code else ""
         raise RuntimeError(f"改写服务调用失败{status}，请检查网络、API Key 和模型是否支持图片。") from None
-    return {"prompt": _validate(raw, draft), "provider": provider}
+    prompt = validate_directed(raw, draft) if automatic else _validate(raw, draft)
+    return {"prompt": prompt, "provider": provider}

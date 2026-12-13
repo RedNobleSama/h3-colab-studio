@@ -2,6 +2,7 @@
 import io
 import json
 import unittest
+import urllib.error
 import urllib.request
 from contextlib import redirect_stdout
 from unittest.mock import Mock, patch
@@ -26,6 +27,10 @@ class TestReconnect(unittest.TestCase):
             return req
 
         def send(req, timeout):
+            if isinstance(req, str):
+                self.assertEqual(req, self.local + "/system_stats")
+                self.paths.append("anonymous")
+                raise urllib.error.HTTPError(req, 401, "denied", {}, None)
             self.assertEqual(req.get_header("Authorization"), "Bearer " + self.secret)
             self.assertEqual(req.full_url, self.local + req.selector)
             self.assertGreater(timeout, 0)
@@ -45,10 +50,14 @@ class TestReconnect(unittest.TestCase):
         patcher = patch.object(urllib.request, "build_opener", return_value=self.opener)
         self.builder = patcher.start()
         self.addCleanup(patcher.stop)
+        tunnel = patch("colab.reconnect.start_tunnel",
+                       side_effect=lambda scope: scope.update(tunnel_url="https://new.trycloudflare.com"))
+        self.tunnel = tunnel.start()
+        self.addCleanup(tunnel.stop)
 
-    def invoke(self, signature="same", restart=False):
+    def invoke(self, signature="same", restart=False, reconnect=False):
         with redirect_stdout(self.output):
-            return reuse_worker(self.scope, signature, restart=restart)
+            return reuse_worker(self.scope, signature, restart=restart, reconnect=reconnect)
 
     def tearDown(self):
         self.assertNotIn(self.secret, self.output.getvalue())
@@ -74,30 +83,56 @@ class TestReconnect(unittest.TestCase):
         self.assertEqual(proxy.proxies, {})
         self.assertIsNone(redirects.redirect_request())
 
-    def test_new_settings_restart_and_dead_tunnel_need_an_empty_queue(self):
+    def test_new_settings_and_restart_need_an_empty_queue(self):
         self.assertFalse(self.invoke("changed"))
         self.assertFalse(self.invoke(restart=True))
-        self.scope["tunnel_proc"].poll.return_value = 1
-        self.assertFalse(self.invoke())
-        self.assertEqual(self.paths, ["/queue"] * 3)
+        self.assertEqual(self.paths, ["/queue"] * 2)
         self.responses["/queue"]["queue_pending"] = [self.secret]
-        with self.assertRaisesRegex(RuntimeError, "1 个排队"):
-            self.invoke()
-        self.scope["tunnel_proc"].poll.return_value = None
         for params in ({"restart": True}, {"signature": "changed"}):
             with self.assertRaisesRegex(RuntimeError, "未重启"):
                 self.invoke(**params)
 
+    def test_repair_checks_protection_but_does_not_require_idle_queue(self):
+        self.scope["tunnel_proc"].poll.return_value = 1
+        self.responses["/queue"]["queue_pending"] = [self.secret]
+        self.assertTrue(self.invoke())
+        self.scope["tunnel_proc"].poll.return_value = None
+        self.assertTrue(self.invoke(reconnect=True))
+        self.assertEqual(self.tunnel.call_count, 2)
+        self.assertEqual(self.paths, ["/system_stats", "anonymous"] * 2)
+        self.assertIn("https://new.trycloudflare.com", self.output.getvalue())
+
+    def test_tunnel_only_never_falls_back_to_restart(self):
+        for changes in (dict(signature="new"), dict(restart=True)):
+            with self.assertRaises(RuntimeError):
+                self.invoke(reconnect=True, **changes)
+        self.scope["comfy_proc"].poll.return_value = 1
+        with self.assertRaises(RuntimeError):
+            self.invoke(reconnect=True)
+        self.tunnel.assert_not_called()
+        self.assertFalse(self.paths)
+
+    def test_unprotected_backend_in_protected_mode_cannot_publish_a_new_link(self):
+        stats = b'{"devices":[{}]}'
+        for denied in (io.BytesIO(stats), urllib.error.HTTPError(self.local, 403, "", {}, None),
+                       RuntimeError(self.secret)):
+            self.opener.open.side_effect = [io.BytesIO(stats), denied]
+            with self.assertRaisesRegex(RuntimeError, "访问保护"):
+                self.invoke(reconnect=True)
+        self.tunnel.assert_not_called()
+
     def test_invalid_url_never_displayed_and_unhealthy_worker_checked_before_restart(self):
         for value in (None, self.url + ".example.org", self.url + "/?" + self.secret, self.url.replace("https", "http")):
             self.scope["tunnel_url"] = value
-            self.assertFalse(self.invoke())
+            self.assertTrue(self.invoke())
         self.assertNotIn(self.url, self.output.getvalue())
         self.scope["tunnel_url"] = self.url
         self.responses["/system_stats"] = RuntimeError(self.secret)
         self.responses["/queue"]["queue_running"] = [self.secret]
-        with self.assertRaisesRegex(RuntimeError, "1 个运行中") as raised:
+        with self.assertRaisesRegex(RuntimeError, "未重启") as raised:
             self.invoke()
+        with self.assertRaisesRegex(RuntimeError, "1 个运行中"):
+            self.invoke(restart=True)
         self.assertNotIn(self.secret, str(raised.exception))
         self.assertEqual(self.paths[-2:], ["/system_stats", "/queue"])
 

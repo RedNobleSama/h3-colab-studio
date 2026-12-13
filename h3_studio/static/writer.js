@@ -57,11 +57,13 @@ globalThis.studioWriter = (() => {
 
   function context(kind) {
     // Send only creative fields to the local endpoint. No worker, job or project settings.
-    const {mode, engine, prompt, seconds, aspect, segmented, tray, first_id, last_id,
+    const invalidNotes = continuityError();
+    if (invalidNotes) throw new Error(invalidNotes);
+    const {mode, engine, prompt, seconds, aspect, segmented, long_take, continuity_notes, tray, first_id, last_id,
       character_id, co_star_ids, expected_character_description, expected_cast} = collectRequestPayload();
     const base = {kind, mode, engine, prompt, seconds, aspect};
     if (kind === "negative") return {...base, final_prompt: $("finalPromptInput").value, negative_prompt: $("sdNegativeInput").value};
-    return {...base, segmented, tray, first_id, last_id, character_id, co_star_ids,
+    return {...base, segmented, long_take, continuity_notes, tray, first_id, last_id, character_id, co_star_ids,
       expected_character_description, expected_cast};
   }
 
@@ -69,7 +71,8 @@ globalThis.studioWriter = (() => {
     const media = req.tray?.length || req.first_id || req.last_id;
     const extra = {batch: "和当前各行文字", segment: "、本段和相邻分镜", shared: "和共用提示词",
       pair: req.final_prompt ? "、当前正向和负面词" : "和负面词", negative: "、正向和负面词"}[req.kind] || "";
-    const fields = "描述、画幅与创作模式" + (req.seconds ? "、时长" : "") + extra;
+    const fields = "描述、画幅与创作模式" + (req.seconds ? "、时长" : "") +
+      (req.long_take || req.continuity_notes ? "、连续镜头设置与要求" : "") + extra;
     if (!media) return fields;
     return fields + (req.mode === "ref" ? "以及所选参考图、人物要点、视频抽帧和音频编号" : "以及所选图片");
   }
@@ -137,7 +140,7 @@ globalThis.studioWriter = (() => {
       const parts = state.storyboard?.segments;
       if (!state.segmented || parts?.[index] !== segment) return null;
       const req = context("segment");
-      if (state.storyboard.source !== rewriteSource(req)) throw new Error("请先核对素材或按当前时长重新分镜。");
+      if (state.storyboard.source !== rewriteSource(req)) throw new Error("请先核对素材和连续镜头设置，或按当前时长重新分镜。");
       return {...req, index, text: input.value, previous: parts[index - 1]?.prompt || "", following: parts[index + 1]?.prompt || ""};
     }, `第 ${index + 1} 段，保留其他段落`, ({prompt}) => {
       input.value = segment.prompt = prompt;
@@ -171,9 +174,13 @@ globalThis.studioWriter = (() => {
         $("finalPromptInput").focus();
       });
     $("writeTakes").onclick = () => compose($("writeTakes"),
-      () => ({...context("batch"), count: Number($("takesCount").value), text: $("videoTakes").value}),
+      () => {
+        if (!syncTakeReferences()) throw new Error("请先核对批量描述中的素材编号。");
+        return {...context("batch"), count: Number($("takesCount").value), text: $("videoTakes").value};
+      },
       "下方的独立视频描述", ({prompt}) => {
         $("videoTakes").value = prompt;
+        syncTakeReferences();
         $("videoTakes").focus();
       });
     $("writePair").onchange = () => {
