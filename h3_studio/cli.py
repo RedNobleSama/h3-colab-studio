@@ -294,6 +294,17 @@ def _build_request(args: argparse.Namespace) -> dict[str, Any]:
                 raise ValueError("--segment-prompts 和 --rewrite 只能选择一个。")
             req["segment_prompts"] = _read_segment_prompts(prompt_path, len(frames))
 
+    if getattr(args, "action_retries", None) is not None:
+        if (not req.get("segmented") or not req["action_logic"] or args.check_only or args.check_actions):
+            raise ValueError("自动检查需要启用分段生成和动作逻辑，不能与本机检查同时使用。")
+        target = direction.director_target(load_config())
+        count = len(frames)
+        limit = args.action_retries
+        req["action_review_consent"] = dict(approved=True, target=target, shots=count, limit=limit)
+        print(f"将向 {target.get('base_url', 'Gemini')} 的 {target['model']} 自动发送每段最多 10 帧、"
+              f"时间和本段拍摄要求。最多检查 {count*(limit+1)} 次，每段最多自动重拍 {limit} 次，"
+              f"共最多新增 {count*limit} 次 GPU 生成，可能计费。", flush=True)
+
     req["prompt"] = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else args.prompt
     if getattr(args, "check_actions", False):
         return req  # Text only. Do not import any supplied files or read worker settings.
@@ -873,6 +884,11 @@ def build_parser() -> argparse.ArgumentParser:
     s_vid.add_argument("--mode", choices=["ref", "frames", "text"], default="ref")
     s_vid.add_argument("--check-only", action="store_true", help="仅将文件导入本地素材库并核对 ref 模式的引用与时长，输出 JSON，不连接模型或算力端")
     s_vid.add_argument("--check-actions", action="store_true", help="仅在本机查看动作提示和待核对的落点，不导入文件、不生成视频")
+    automatic = s_vid.add_mutually_exclusive_group()
+    automatic.add_argument("--auto-check-actions", dest="action_retries", action="store_const", const=0,
+                           help="同意分段后自动发送抽帧和本段要求给看图服务，遇到问题暂停，可能计费")
+    automatic.add_argument("--auto-repair-actions", dest="action_retries", type=int, choices=(1, 2),
+                           help="同意自动看图检查、修正提示并按此上限重拍每段，会额外消耗 AI 和 GPU 额度")
     s_vid.add_argument("--prompt", default="")
     s_vid.add_argument("--prompt-file")
     s_vid.add_argument("--rewrite", action="store_true", help="先用 Gemini/OpenAI 改写为 H3 规范英文提示词")

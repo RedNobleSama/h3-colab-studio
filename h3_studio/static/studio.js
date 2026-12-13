@@ -85,6 +85,8 @@ globalThis.studioUI = (() => {
     const shot = $("longTakeInput").checked && "长镜头";
     const director = $("autoDirectInput").checked && "AI 导演";
     const options = state.segmented ? [review, shot, director] : [];
+    const retries = globalThis.studioAutoActions?.refresh(seconds) ?? null;
+    if (retries !== null) options.push(retries ? "AI 自动重拍" : "AI 检查动作");
     $("submitSummary").textContent = img
       ? [IMAGE_ENGINES[imageEngine()].label, format, usingSD() ?
         ($("sdCountInput").value === "compare" ? "同种子对照 2 张" : `${$("sdCountInput").value || 1} 张`) : $("imgSizeInput").value].join(" · ")
@@ -94,6 +96,10 @@ globalThis.studioUI = (() => {
         : $("reviewStrictInput").checked ? "发现疑似异常或抽样检测未完成时暂停，等你核对后再继续。"
         : $("reviewWarningInput").checked ? "本地检测到疑似卡帧、循环、跨段重复" + (shot ? "或跳切" : "") + "时暂停，等你核对后再继续。"
         : "各段自动接续。本机检测到异常时只提醒，不会自动重拍。";
+      if (retries !== null) {
+        $("reviewHint").textContent += retries
+          ? " AI 动作检查会先尝试修正明确冲突，无法确认时暂停。" : " AI 发现动作冲突或证据不足时暂停。";
+      }
       if (director && !$("reviewInput").checked) {
         $("reviewHint").textContent += " AI 导演调用失败" +
           (globalThis.studioActions?.enabled() ? "或发现影响下一段的明显动作冲突" : "") + "时会暂停。";

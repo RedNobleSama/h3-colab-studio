@@ -193,6 +193,7 @@
 }
 
 #interactionDialog { width: min(890px, 96vw); }
+.review-observation { white-space: pre-wrap; margin: 0; }
 #interactionDialog [hidden] { display: none !important; }
 #interactionDialog .modal-body { overflow-wrap: anywhere; line-height: 1.6; }
 #interactionDialog .modal-footer { flex-wrap: wrap; gap: 7px; }

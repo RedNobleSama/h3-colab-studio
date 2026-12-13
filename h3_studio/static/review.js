@@ -37,6 +37,7 @@
           </fieldset>
           <p id="reviewPlan" data-review="note" role="status"></p>
           <p class="review-warning" data-review="warning" role="status" hidden></p>
+          <div class="action-card review-observation" data-review="observation" hidden></div>
           <label class="review-match" data-review="matchBox" hidden>
             <input type="checkbox" data-review="match">
             <span>用下一段首帧引导本段结尾<small>会额外上传 1 张图到 Colab，有助于衔接动作。</small></span>
@@ -78,6 +79,10 @@
               <label><input type="checkbox" data-review="skip">直接使用上方草稿，跳过本次 AI 续写</label>
               <label><input type="checkbox" data-review="disableDirector">从现在起关闭本任务的 AI 导演</label>
               <p data-review="directorNote" role="status"></p>
+            </div>
+            <div class="review-director" data-review="automation" hidden>
+              <label><input type="checkbox" data-review="disableChecks">通过后关闭本任务后续的 AI 动作检查和自动重拍</label>
+              <p data-review="checkNote"></p>
             </div>
           </section>
         </div>
@@ -245,6 +250,11 @@
       job.shot_states && "分镜起止状态", job.action_logic !== false && "已填动作要求"].filter(Boolean);
     const extra = continuity.length ? "、" + continuity.join("、") : "";
     const direct = canEditNext && job.auto_direct;
+    const automatic = canEditNext && job.action_review && !job.action_review.disabled;
+    const disableChecks = field("disableChecks");
+    disableChecks.checked = false;
+    field("automation").hidden = !automatic;
+    field("checkNote").textContent = automatic ? globalThis.studioAutoActions?.reminder(job) || "" : "";
     const skip = field("skip"), disableDirector = field("disableDirector");
     const directorPaused = ["director_error", "action_conflict"].includes(job.review_reason);
     let preferSkip = directorPaused;
@@ -288,7 +298,7 @@
     function setBusy(value) {
       busy = value;
       for (const input of [field("close"), retake, approve, writeRetake, undoRetake, suggest, undo, next, prompt, seed,
-                           url, onward, only, match, interaction, nextAction, field("inspect")]) {
+                           url, onward, only, match, interaction, nextAction, disableChecks, field("inspect")]) {
         input.disabled = busy;
       }
       reset.disabled = busy || !changed();
@@ -381,6 +391,9 @@
         take.action_note && "本段要求 · " + take.action_note, check].filter(Boolean).join("　");
       warning.classList?.toggle("muted", !!take.continuity?.available && !take.continuity.warning);
       warning.hidden = !warning.textContent;
+      const observation = field("observation");
+      observation.textContent = globalThis.studioAutoActions?.details(take) || "";
+      observation.hidden = !observation.textContent;
       const edit = edits.get(take.file);
       prompt.value = edit?.prompt ?? take.prompt;
       interaction.value = edit?.action ?? take.action_note ?? "";
@@ -504,6 +517,7 @@
         }
       } else {
         payload.file = take.file;
+        if (action === "approve" && automatic && disableChecks.checked) payload.disable_action_review = true;
         if (action === "approve" && direct) {
           directorStatus();
           if (skip.checked || directorPaused) payload.keep_next_prompt = skip.checked;
@@ -545,6 +559,10 @@
             if (calls > 0) notice += `\nAI 导演最多调用 ${calls} 次 ${destination}，可能收费。` +
               "每次发送前一段剪辑点前的 3 帧、该段提示词和下一段草稿（含时长与末段标记）" + extra + "。";
           }
+        }
+        if (action === "approve" && automatic) {
+          notice += payload.disable_action_review ? "\n后续不再自动检查动作或重拍。"
+            : globalThis.studioAutoActions?.reminder(job) || "";
         }
         if (!confirm(discard + notice + `\n确认使用以下地址吗？\n${payload.colab_url}`)) return;
       }

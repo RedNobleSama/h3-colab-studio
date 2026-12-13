@@ -96,7 +96,7 @@ globalThis.studioFlow = (() => {
     if (!payload.segmented || !["ref", "text"].includes(payload.mode) || payload.tray?.some(t => t.extend)) return null;
     const {segmented, segment_prompts, review, review_on_warning, review_on_unchecked, long_take, continuity_notes,
       shot_states, intentional_repeats, shot_actions,
-      auto_direct, director_consent, ...short} = payload;
+      auto_direct, director_consent, action_review_consent, ...short} = payload;
     return {...short, seconds: 4, trial_for: payload.seconds,
       ...(shot_actions?.[0] ? {shot_actions: [shot_actions[0]]} : {}),
       final_prompt: segment_prompts?.[0] || payload.final_prompt || ""};
@@ -121,15 +121,18 @@ globalThis.studioFlow = (() => {
     const preview = trial(payload);
     const count = payload.segmented ? segmentCount(payload.seconds) : payload.count || 1;
     const director = payload.segmented && $("autoDirectInput").checked;
+    const retries = globalThis.studioAutoActions?.limit(payload) ?? null;
     const actions = await globalThis.studioActions?.inspect(payload) || [];
     const caps = state.colabInfo?.capabilities;
     const engine = isImage ? IMAGE_ENGINES[payload.engine].label : payload.engine === "enhanced" ? "SelfLift 增强" : "Lite";
     $("planTitle").textContent = isImage ? "核对生图计划" : "核对 " + payload.seconds + " 秒拍摄计划";
     $("planTarget").textContent = [engine, payload.aspect, payload.resolution, payload.colab_url].filter(Boolean).join(" · ");
     $("planBudget").textContent = [
-      "GPU 生成 " + count + " 次", director ? "AI 导演最多 " + (count - 1) + " 次，另行确认" : "不调用 AI 改写",
+      "GPU 生成 " + count + " 次",
+      retries !== null && studioAutoActions.budget(count, retries) + "，另行确认",
+      director ? "AI 导演最多 " + (count - 1) + " 次，另行确认" : retries === null && "不调用 AI 改写",
       payload.segmented ? "本机拼接" : "下载到本机",
-    ].join("　·　");
+    ].filter(Boolean).join("　·　");
     const warnings = [];
     if (!caps) warnings.push("尚未验证当前算力端，请核对地址。");
     if (payload.segmented && !payload.segment_prompts) warnings.push("各段共用描述，可能重复相同动作。建议先建立分镜。");
@@ -191,7 +194,7 @@ globalThis.studioFlow = (() => {
     $("planShots").replaceChildren(...rows);
     $("planPreviewHint").textContent = preview
       ? "试拍使用" + (payload.segment_prompts ? "首段描述" : "共用描述") +
-        "，单独生成 4 秒，不附带长片起止状态，不调用 AI 导演。不会续拍或覆盖分镜。之后正式拍摄需另生成 " + count + " 段。" : "";
+        "，单独生成 4 秒，不附带长片起止状态，不调用 AI 导演或自动检查。不会续拍或覆盖分镜。之后正式拍摄需另生成 " + count + " 段。" : "";
     $("planPreview").hidden = !preview;
     $("planSubmit").textContent = isImage ? "生成 " + count + " 张" : "正式拍摄 " + payload.seconds + " 秒";
     return new Promise(resolve => {
@@ -219,7 +222,7 @@ globalThis.studioFlow = (() => {
   }
   async function choose(payload) {
     const stamp = () => JSON.stringify([collectRequestPayload(), state.storyboard, state.projectId,
-      $("colabUrlInput").value.trim(), $("autoDirectInput").checked]);
+      $("colabUrlInput").value.trim(), $("autoDirectInput").checked, globalThis.studioAutoActions?.mode()]);
     const before = stamp();
     let chosen;
     if (globalThis.studioReferences?.needed(payload)) {

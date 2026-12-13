@@ -121,8 +121,23 @@ def segment_files(job: dict[str, Any]) -> set[str]:
 
 def _take(part: dict[str, Any]) -> dict[str, Any]:
     keys = ("prompt", "seed", "file", "prompt_id", "take_id", "continuity", "original_prompt", "director_applied",
-            "action_note", "action_cue")
+            "action_note", "action_cue", "action_report", "action_base", "action_fix")
     return {k: part[k] for k in keys if k in part}
+
+
+def new_take(part: dict) -> dict:
+    """Archive the exact take, including its own assessment and editable prompt."""
+    return {"frames": part["frames"], "seconds": part["seconds"],
+            "versions": [*part.get("versions", []), _take(part)], "take_id": uuid.uuid4().hex[:12]}
+
+
+def corrected_take(part: dict, prompt: str, fix: str) -> dict:
+    result = new_take(part)
+    # Keep the seed for a controlled comparison. The changed conditioning invalidates the old render.
+    result.update({key: part[key] for key in ("seed", "action_note", "original_prompt", "director_applied")
+                   if key in part})
+    result.update(prompt=prompt, action_fix=fix, action_base=part.get("action_base", part["prompt"]))
+    return result
 
 
 def cut_checks(incoming: dict | None, following: dict) -> dict:
@@ -226,9 +241,7 @@ def retake(job: dict[str, Any], index: int, req: dict[str, Any],
     else:
         # Single-shot forks keep the previously approved take for comparison
         # and recovery. Further attempts append to the same version history.
-        parts[index] = {"frames": original["frames"], "seconds": original["seconds"],
-                        "versions": [*original.get("versions", []), _take(original)],
-                        "take_id": uuid.uuid4().hex[:12]}
+        parts[index] = new_take(original)
     parts[index].update(prompt=prompt, seed=seed)
     if note:
         parts[index]["action_note"] = note
@@ -238,7 +251,7 @@ def retake(job: dict[str, Any], index: int, req: dict[str, Any],
         updated["seed"] = seed
     updated.update(segments=parts, segment_index=index, review=True, status="preparing", force_reupload=True)
     validate_inputs(updated, assets)
-    if not fork and (job.get("review_on_warning") or job.get("auto_direct")):
+    if not fork and (job.get("review_on_warning") or job.get("auto_direct") or job.get("action_review")):
         updated.update(review=job.get("review", False), pause_after_retake=True)
     return updated
 

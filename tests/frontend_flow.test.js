@@ -10,6 +10,7 @@ const trial = context.studioFlow.trial;
 test("试拍只送第一段描述，保留素材和长片计划，移除自动导演授权", () => {
   const p = {mode:"ref", tray:[{id:"person"}], character_id:"person", segmented:true, seconds:30,
     long_take:true, continuity_notes:"背景", review_on_warning:true, auto_direct:true, director_consent:{model:"a"},
+    action_review_consent:{approved:true, shots:3, limit:1},
     segment_prompts:["取杯", "冲泡", "端出"], prompt:"三段", final_prompt:"",
     shot_states:["A","B","C","D"], intentional_repeats:[2], review_on_unchecked:true};
   const short = JSON.parse(JSON.stringify(trial(p)));
@@ -18,6 +19,36 @@ test("试拍只送第一段描述，保留素材和长片计划，移除自动�
   assert.equal(p.seconds, 30);
   assert.ok(p.auto_direct);
   assert.equal(p.segment_prompts.length, 3);
+});
+
+test("自动检查按新任务确认服务和上限，关闭、试拍、拒绝时不会复用授权", () => {
+  const select = {value:"off"};
+  let notice, allowed = false;
+  const ctx = vm.createContext({
+    $: () => select, studioActions:{enabled:()=>true}, segmentCount:()=>3,
+    studioWriter:{destination:()=>({title:"视觉 1",params:{
+      expected_provider:"openai", expected_model:"look", expected_url:"https://local.invalid/v1", consent:true}})},
+    confirm:text=>{notice=text;return allowed;},
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname,"../h3_studio/static/auto_actions.js"),"utf8"),ctx);
+  const auto = ctx.studioAutoActions;
+  const payload = {mode:"text", segmented:true, seconds:30};
+  assert.equal(auto.approve(payload),true);
+  select.value = "1";
+  assert.equal(auto.approve({...payload,action_logic:false}),true);
+  assert.equal(auto.approve(trial(payload)),true);
+  assert.equal(notice,undefined);
+  assert.equal(auto.approve(payload),false);
+  assert.equal(payload.action_review_consent,undefined);
+  assert.match(notice,/视觉 1/);
+  assert.match(notice,/10 帧/);
+  assert.match(notice,/最多 6 次.*最多新增 3 次 GPU/);
+  allowed = true;
+  select.value = "0";
+  assert.equal(auto.approve(payload),true);
+  assert.deepEqual(JSON.parse(JSON.stringify(payload.action_review_consent)),{
+    approved:true, target:{provider:"openai",model:"look",base_url:"https://local.invalid/v1"}, shots:3, limit:0});
+  assert.match(notice,/不自动重拍/);
 });
 
 test("已有视频延伸、首尾帧和单段视频不提供独立试拍", () => {

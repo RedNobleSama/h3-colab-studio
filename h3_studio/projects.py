@@ -39,7 +39,7 @@ def _validate(data: Any) -> None:
     # Only accept creative inputs. Credentials and worker links never belong to a project.
     if isinstance(data, dict):
         for key, value in data.items():
-            if re.search("token|key|secret|colab|url|password|__proto__|constructor|prototype|director_?consent", key, re.I):
+            if re.search("token|key|secret|colab|url|password|__proto__|constructor|prototype|director_?consent|action_?review_?consent", key, re.I):
                 raise ValueError("项目草稿不能包含连接设置和密钥。")
             _validate(value)
     elif isinstance(data, list):

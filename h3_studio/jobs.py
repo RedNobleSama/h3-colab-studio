@@ -14,7 +14,7 @@ from typing import Any, BinaryIO
 
 from PIL import Image, UnidentifiedImageError
 
-from . import action_logic, cast, continuity, direction, enhance, lora_jobs, media, post_drafts, projects, sd, sequence, storyboard, transfers
+from . import action_logic, action_repair, cast, continuity, direction, enhance, lora_jobs, media, post_drafts, projects, sd, sequence, storyboard, transfers
 from .comfy_client import COMFY, MONITOR, ComfyError, PromptRejected, verify_prompt_row
 from .config import (
     ASSETS_PATH,
@@ -60,7 +60,7 @@ from .workflows import (
 logger = logging.getLogger(__name__)
 REMOTE_STATES = ("queued", "running", "unconfirmed")
 TRANSFER_STATES = ("downloading", "joining")
-LOCAL_STATES = TRANSFER_STATES + ("preparing", "submitting", "directing")
+LOCAL_STATES = TRANSFER_STATES + ("preparing", "submitting", "directing", "checking_actions")
 POLL_STATES = REMOTE_STATES + LOCAL_STATES
 ACTIVE_STATES = POLL_STATES + ("review",)
 _SYNCING: set[str] = set()
@@ -477,6 +477,8 @@ def _segmented(req: dict[str, Any]) -> bool:
         raise ValueError("连续镜头与连续性要求仅支持分段生成。")
     if "director_consent" in req and not req.get("auto_direct"):
         raise ValueError("请在启用 AI 导演时确认使用的服务。")
+    if "action_review_consent" in req and (not value or req.get("action_logic", True) is not True):
+        raise ValueError("自动检查动作需要启用分段生成和动作逻辑。")
     return value
 
 
@@ -644,6 +646,8 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
     if not segmented and "segment_prompts" in req:
         raise ValueError("提供分镜时请启用分段生成。")
     seconds = sequence.duration(req) if segmented else clamp_video_seconds(req.get("seconds", 10))
+    policy = (action_repair.plan(cfg, req["action_review_consent"], len(storyboard.plan_frames(seconds)))
+              if "action_review_consent" in req else None)
     trial_for = req.get("trial_for")
     if trial_for is not None and (type(trial_for) not in (int, float) or not 15 < trial_for <= 150
                                   or seconds != 4 or segmented or batch or mode not in {"text", "ref"}):
@@ -683,6 +687,8 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
             job["review_on_unchecked"] = True
         if target:
             job.update(auto_direct=True, director_target=target)
+        if policy:
+            job["action_review"] = policy
         _check_series_worker(job, bool(chosen["audio"]))
         job.update(cast.job_metadata(chosen))
         job.update(project)
@@ -1031,6 +1037,9 @@ def _progress(job: dict[str, Any], stats: dict[str, Any]) -> dict[str, Any]:
     if status == "directing":
         return {"stage": status, "label": f"AI 导演正在衔接第 {idx+1} 段与第 {idx+2} 段",
                 "percent": round(97 * (idx + 1) / len(parts)), "eta": None, "live": False}
+    if status == "checking_actions":
+        return {"stage": status, "label": f"AI 检查第 {idx+1}/{len(parts)} 段动作",
+                "percent": round(97 * (idx + 1) / len(parts)), "eta": None, "live": False}
     if status in ("preparing", "submitting"):
         label = "准备素材" if status == "preparing" else "提交工作流"
         progress = {"stage": status, "label": label, "percent": 0, "eta": None, "live": False}
@@ -1041,6 +1050,8 @@ def _progress(job: dict[str, Any], stats: dict[str, Any]) -> dict[str, Any]:
         progress["percent"] = round(97 * progress["percent"] / 100)
         return progress
     progress["label"] = f"第 {idx+1}/{len(parts)} 段 · {progress['label']}"
+    if parts[idx].get("action_fix") and not parts[idx].get("file"):
+        progress["label"] = f"自动重拍 · {progress['label']}"
     progress["percent"] = round(97 * (idx + progress["percent"] / 100) / len(parts))
     if idx + 1 < len(parts):
         progress["eta"] = None  # A current-clip ETA would understate total remaining time.
@@ -1249,6 +1260,65 @@ def _pause_direction(job: dict, message: str, *, reason: str = "director_error")
                 review_message=f"{message} 已保留原稿，尚未提交下一段。")
 
 
+def _pause_actions(job: dict, message: str, parts: list[dict] | None = None) -> None:
+    _transition(job, status="review", action_check_started=None, segments=parts or job["segments"],
+                review_reason="action_review", review_message=f"{message} 已保留本段，可选择版本或手动重拍。")
+
+
+def _check_actions(job: dict) -> dict | None:
+    """Run once after download and before the director, the next GPU job or final assembly."""
+    idx = job["segment_index"]
+    policy = job.get("action_review")
+    if job.get("action_check_started") or not action_repair.enabled(job):
+        _pause_actions(job, "上次自动检查中断，未自动重发。")
+        return None
+    try:
+        rw = action_repair.service(load_config(), policy)
+        policy = action_repair.reserve(policy, idx)
+    except action_repair.ReviewChanged as exc:
+        _pause_actions(job, str(exc))
+        return None
+    started = _transition(job, action_check_started=True, action_review=policy)
+    if not started:
+        return None
+
+    def verify() -> None:
+        current = action_repair.service(load_config(), policy)
+        provider = rw["provider"]
+        if _get_job(started["id"]) != started or current[provider] != rw[provider]:
+            raise action_repair.ReviewChanged("任务或看图设置已改变。")
+
+    try:
+        report = action_repair.inspect(started, rw, verify)
+    except Exception as exc:
+        # Do not record endpoint errors, raw responses or untrusted exception text.
+        message = str(exc) if str(exc) in SAFE_ERRORS or isinstance(exc, action_repair.ReviewChanged) else (
+            "自动检查未完成，请核对视频、看图服务和模型响应。未自动重发。")
+        _pause_actions(started, message)
+        return None
+
+    parts = [dict(s) for s in started["segments"]]
+    part = parts[idx]
+    part["action_report"] = report
+    if report["verdict"] == "no_conflict":
+        return _transition(started, action_check_started=None, **_after_clip(started, parts))
+    reason = action_repair.pause_message(policy, idx, report)
+    if reason:
+        _pause_actions(started, reason + " " + report["evidence"], parts)
+        return None
+    try:
+        prompt = action_repair.corrected_prompt(part, report["fix"])
+        parts[idx] = sequence.corrected_take(part, prompt, report["fix"])
+        verify()
+    except ValueError:
+        _pause_actions(started, "未获得可安全应用的新动作提示，未自动重拍。", parts)
+        return None
+    retakes = list(policy["retakes"])
+    retakes[idx] += 1
+    return _transition(started, status="preparing", segments=parts, action_check_started=None,
+                       action_review=dict(policy, retakes=retakes))
+
+
 def _direct_next(job: dict, assets: dict, *, checked: bool) -> dict | None:
     """The index stays on the approved take until its successor's prompt is durable."""
     idx = job["segment_index"]
@@ -1371,7 +1441,18 @@ def _run_sequence(job: dict[str, Any], *, checked: bool = False) -> None:
                 parts[idx]["continuity"] = sequence.cut_checks(
                     parts[idx]["continuity"], dict(available=False, kind="", warning=""))
                 logger.warning("第 %d 段与下一段的衔接检查未完成，请手动核对。", idx + 1)
-            advanced = _transition(job, **_after_clip(job, parts))
+            if (action_repair.enabled(job) and not job.get("stop_after_segment")
+                    and not job.get("pause_after_retake") and not job.get("retake_only")):
+                advanced = _transition(job, status="checking_actions", segments=parts, remote_output=None)
+            else:
+                advanced = _transition(job, **_after_clip(job, parts))
+            if not advanced or advanced["status"] in ("cancelled", "review"):
+                return
+            job = advanced
+            idx = job["segment_index"]
+
+        if job["status"] == "checking_actions":
+            advanced = _check_actions(job)
             if not advanced or advanced["status"] in ("cancelled", "review"):
                 return
             job = advanced
@@ -1413,6 +1494,11 @@ def _run_sequence(job: dict[str, Any], *, checked: bool = False) -> None:
         _transition(job, status="error", error=f"第 {idx + 1} 段提交被拒绝：{exc}", finished=time.time(),
                     submission_id=None, submission_uncertain=None)
     except Exception as exc:
+        if job["status"] == "checking_actions":
+            current = _get_job(job["id"])
+            if current["status"] == "checking_actions":
+                _pause_actions(current, "自动检查中断，请核对本地存储。")
+            return
         if job["status"] == "directing":
             _pause_direction(job, "未能安全保存 AI 续写结果，请核对本地存储。")
             return
@@ -1544,6 +1630,11 @@ def review_segment(job_id: str, req: dict[str, Any]) -> dict[str, Any]:
         assets = {a["id"]: a for a in load_json(ASSETS_PATH, [])}
         current = job["segments"][index]
         final = index == len(job["segments"]) - 1 or bool(job.get("retake_only"))
+        if "disable_action_review" in req:
+            if (req["disable_action_review"] is not True or action != "approve" or final
+                    or not action_repair.enabled(job)):
+                raise ValueError("仅可在通过当前段时关闭后续自动动作检查。")
+            job["action_review"]["disabled"] = True
         for decision in ("keep_next_prompt", "disable_director"):
             if decision in req and (type(req[decision]) is not bool or not job.get("auto_direct")
                                     or action != "approve" or final):
@@ -1844,6 +1935,12 @@ def refresh_jobs(job_id: str | None = None, *, background: bool = False) -> list
 
 def cancel_job(job_id: str) -> None:
     job = _get_job(job_id)
+    if job["status"] == "checking_actions":
+        if not _transition(job, status="cancelled", finished=time.time(), retry_stage="review",
+                           action_check_started=None, review_revision=job.get("review_revision", 0) + 1,
+                           review_reason="action_review", review_message="已停止自动检查。已发出的 AI 请求可能计费。"):
+            raise ValueError("任务已进入下一阶段，请刷新后再试。")
+        return
     if job["status"] == "directing":
         if not _transition(job, status="cancelled", finished=time.time(), retry_stage="review",
                            director_started=None, review_revision=job.get("review_revision", 0) + 1,

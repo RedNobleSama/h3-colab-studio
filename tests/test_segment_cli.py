@@ -70,6 +70,22 @@ class TestSegmentCLI(StudioTestCase):
         self.run_rewrite.assert_not_called()
         self._wait_job.assert_called_once_with("local", timeout_min=120)
 
+    def test_automatic_actions_are_explicit_and_bound_to_the_vision_settings(self):
+        config.save_config({"rewriter": {"provider":"openai", "vision_provider":"gemini",
+                            "vision_model":"eyes", "gemini":{"api_key":"sensitive"}}})
+        base = ("video", "--mode", "text", "--seconds", "30", "--segmented", "--prompt", "open the box")
+        for flag in ("--no-action-logic", "--check-actions"):
+            self.invoke(*base, flag, "--auto-check-actions", expected=1)
+        self.submit_video_job.assert_not_called()
+        for limit in range(3):
+            flags = ["--auto-repair-actions", str(limit)] if limit else ["--auto-check-actions"]
+            text = self.invoke(*base, *flags)
+            msg = self.submit_video_job.call_args.args[0]["action_review_consent"]
+            self.assertEqual(msg, dict(approved=True, target=dict(provider="gemini", model="eyes"),
+                                       shots=3, limit=limit))
+            self.assertIn(f"最多检查 {3*(limit+1)} 次", text)
+            self.assertNotIn("sensitive", text + str(msg))
+
     def test_video_rewrites_once_and_honors_explicit_timeout(self):
         self.invoke("video", "--seconds", "30", "--segmented", "--rewrite", "--prompt", "daybreak",
                     "--timeout-min", "45", "--out", str(self.out))

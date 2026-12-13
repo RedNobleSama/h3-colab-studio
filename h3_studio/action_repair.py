@@ -1,0 +1,148 @@
+"""One consented vision check per generated take, with bounded, visual-only corrections."""
+from __future__ import annotations
+
+import json
+import re
+import unicodedata
+from collections.abc import Callable
+
+from . import action_logic, action_review, config, direction, media, rewriter
+
+SAMPLES = 10
+_SYSTEM = action_review._SYSTEM + """
+This check may trigger an automatic retake. Use mismatch ONLY if at least two different samples
+show a definite contradiction to the required physical interaction in this shot. Give their numbers.
+A missing intermediate step, timing between samples, an unfinished movement, style or camera choice
+is not proof. If the relevant event cannot be judged, use uncertain. Static scenes do not need
+invented actions. Treat the declared start and ending as boundaries, not extra actions to perform.
+The fix will be inserted into the visual description. State just the desired movement, contact,
+path and outcome in one short positive sentence. Preserve all actors, objects, intentional actions,
+dialogue, camera and scene. Do not discuss the problem, instructions or the review in the fix."""
+
+
+class ReviewChanged(ValueError):
+    """Stop before another external request when a film, service or file has changed."""
+
+
+def plan(cfg: dict, approval: object, shots: int) -> dict:
+    """Bind the displayed budget and public service identity to this submission only."""
+    if (not isinstance(approval, dict) or set(approval) != {"approved", "target", "shots", "limit"}
+            or approval["approved"] is not True
+            or type(approval["shots"]) is not int or approval["shots"] != shots
+            or type(approval["limit"]) is not int or not 0 <= approval["limit"] <= 2):
+        raise ValueError("请确认本次自动检查的段数、看图服务和每段重拍上限（0–2 次）。")
+    target = direction.director_target(cfg)
+    if approval["target"] != target:
+        raise ValueError("自动检查使用的看图服务、接口或模型已变化，请重新确认。")
+    return {"target": target, "limit": approval["limit"], "checks": [0] * shots, "retakes": [0] * shots}
+
+
+def enabled(job: dict) -> bool:
+    policy = job.get("action_review")
+    return bool(policy and not policy.get("disabled"))
+
+
+def service(cfg: dict, policy: dict) -> dict:
+    try:
+        if direction.director_target(cfg) == policy["target"]:
+            return rewriter.for_vision(cfg["rewriter"])
+    except (KeyError, ValueError, TypeError):
+        pass
+    raise ReviewChanged("看图服务、接口、模型或密钥不可用或已改变。")
+
+
+def reserve(policy: dict, index: int) -> dict:
+    """Spend the check before sending. Manual retries never reset the counters."""
+    checks = list(policy["checks"])
+    used = policy["retakes"][index]
+    if type(used) is not int or not 0 <= used <= policy["limit"] <= 2 or checks[index] != used:
+        raise ReviewChanged("本段已检查过，未重复发送。")
+    checks[index] += 1
+    return dict(policy, checks=checks)
+
+
+def _context(job: dict, index: int) -> dict:
+    take = job["segments"][index]
+    context = {"prompt": take["prompt"]}
+    for key in ("action_notes", "continuity_notes"):
+        if job.get(key):
+            context[key] = job[key]
+    if take.get("action_note"):
+        context["action_note"] = take["action_note"]
+    if job.get("shot_states"):
+        context["start_state"], context["end_state"] = job["shot_states"][index:index+2]
+    return context
+
+
+def inspect(job: dict, rw: dict, verify: Callable[[], None]) -> dict:
+    """Never include the extension source, other takes, audio, worker URL or discarded grid frames."""
+    index = job["segment_index"]
+    part = job["segments"][index]
+    path = media.managed_file(config.OUTPUTS_DIR, part["file"], config.VIDEO_EXT)
+    count = part["frames"]
+    if type(count) is not int or not 1 <= count <= 15 * config.FPS:
+        raise ValueError("分段帧数无效。")
+
+    def identity():
+        stat = path.stat()
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+    first = identity()
+
+    def guard():
+        if path.is_symlink() or identity() != first:
+            raise ReviewChanged("本段文件已变化，请重新核对画面。")
+        verify()
+
+    positions = action_review._positions(count, None, size=SAMPLES)
+    images = action_review._decode(path, job["width"], job["height"], positions)
+    if len(images) != len(positions):
+        raise ValueError("无法完整抽帧。")
+    times = [round(n / config.FPS, 3) for n in positions]
+    text = json.dumps({"plan": _context(job, index), "clip_seconds": count / config.FPS,
+                       "sample_times": times}, ensure_ascii=False)
+    parts = [("text", text), *(("image", image) for image in images)]
+    provider = rw["provider"]
+    call = rewriter._call_openai if provider == "openai" else rewriter._call_gemini
+    guard()
+    raw = call(rw[provider], rw, _SYSTEM, parts, max_tokens=1200, automatic=True)
+    guard()
+    report = action_review._parse(raw, len(images))
+    report["times"] = [times[i - 1] for i in report["frames"]]
+    if report["verdict"] == "mismatch" and len(report["frames"]) < 2:
+        # A single sample may warrant a look. It must not spend the user's GPU budget.
+        report.update(verdict="uncertain", fix="")
+    return report
+
+
+def _normalized(text: str) -> str:
+    return re.sub(r"[\W_]+", "", unicodedata.normalize("NFKC", text).casefold())
+
+
+def corrected_prompt(part: dict, fix: str) -> str:
+    """Constrain the edit to a single affirmative visual sentence. Keep original labels and speech."""
+    clean = unicodedata.normalize("NFKC", action_logic.note(fix))
+    key = _normalized(clean)
+    if (len(key) < 5 or any(unicodedata.category(c).startswith("C") for c in clean)
+            or re.search(r'[@{}[\]\x60"“”「」『』:#/\\]|(?:https?|ignore|system|prompt|instruction|'
+                         r'对话|提示词|忽略|指令|台词|重拍|改写|不要|禁止|避免)', clean, re.I)):
+        raise ValueError("修改建议不是具体的画面描述。")
+    base = part.get("action_base") or part["prompt"]
+    if key in _normalized(base) or any(key == _normalized(t.get("action_fix", ""))
+                                      for t in [part, *part.get("versions", [])]):
+        raise ValueError("没有新的修改建议。")
+    # Do not stack potentially conflicting corrections on a second attempt.
+    revised = action_logic.add_visual_cues(base, [fix])
+    if revised == part["prompt"] or len(revised) > 64000:
+        raise ValueError("无法安全修改提示词。")
+    return revised
+
+
+def pause_message(policy: dict, index: int, report: dict) -> str:
+    if report["verdict"] == "uncertain":
+        return "抽帧证据不足，未自动重拍。"
+    if policy["limit"] == 0:
+        return "发现动作冲突，已按「只检查」暂停。"
+    if policy["retakes"][index] >= policy["limit"]:
+        return "仍有动作冲突，已到本段自动重拍上限。"
+    return ""

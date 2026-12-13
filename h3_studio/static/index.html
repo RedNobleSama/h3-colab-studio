@@ -344,6 +344,16 @@
                 </div>
                 <div class="muted" id="actionHelp">本机只检查文字线索。AI 补全会调用所选文字服务，确认后才发送。</div>
                 <div id="actionReport" role="status"></div>
+                <div id="autoActionBox">
+                  <label for="autoActionMode">生成后自动检查动作</label>
+                  <select id="autoActionMode" aria-describedby="autoActionHint" autocomplete="off">
+                    <option value="off">关闭 · 仅本机提示</option>
+                    <option value="0">AI 只检查 · 有问题暂停</option>
+                    <option value="1">AI 修正提示词 · 每段最多重拍 1 次</option>
+                    <option value="2">AI 修正提示词 · 每段最多重拍 2 次</option>
+                  </select>
+                  <div class="muted" id="autoActionHint" role="status"></div>
+                </div>
               </div>
             </div>
           </details>
@@ -1248,6 +1258,7 @@
   <script src="/static/recovery.js"></script>
   <script src="/static/continuity.js"></script>
   <script src="/static/actions.js"></script>
+  <script src="/static/auto_actions.js"></script>
   <script src="/static/action_review.js"></script>
   <script src="/static/flow.js"></script>
   <script src="/static/packages.js"></script>

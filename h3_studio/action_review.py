@@ -10,7 +10,7 @@ from typing import NamedTuple
 
 from PIL import Image
 
-from . import action_logic, config, direction, jobs, media, rewriter
+from . import action_logic, config, direction, media, rewriter
 
 _STALE = "镜头、版本或画面已改变，请重新查看抽帧后再确认。"
 _SYSTEM = """Review a video interaction using ONLY these sparse frames, in chronological order.
@@ -39,6 +39,8 @@ class _Selection(NamedTuple):
 
 
 def _selection(job_id: str, req: dict) -> _Selection:
+    from . import jobs
+
     job = jobs._get_job(job_id)
     if job.get("mode") not in ("text", "ref", "frames") or job.get("status") not in ("review", "done"):
         raise ValueError("仅可复核待审核分段或已完成的 H3 视频。")
@@ -85,9 +87,9 @@ def _selection(job_id: str, req: dict) -> _Selection:
     return _Selection(path, context, count, job.get("width"), job.get("height"), identity)
 
 
-def _positions(count: int, center: int | None) -> list[int]:
+def _positions(count: int, center: int | None, *, size: int = 6) -> list[int]:
     if center is None:
-        start, stop, size = 0, count - 1, 6
+        start, stop = 0, count - 1
     else:
         if type(center) is not int or not 0 <= center < count:
             raise ValueError("请选择本段范围内的时间点。")
@@ -152,8 +154,14 @@ def preview(job_id: str, req: dict) -> dict:
 
 def _parse(raw: str, count: int) -> dict:
     error = "AI 的复核结果或引用帧号无效，请手动查看画面。"
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError
+        return result
+
     try:
-        data = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.I))
+        data = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.I), object_pairs_hook=unique)
         if not isinstance(data, dict) or set(data) != {"verdict", "frames", "evidence", "fix"}:
             raise ValueError
         verdict, frames = data["verdict"], data["frames"]

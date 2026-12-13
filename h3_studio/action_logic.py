@@ -95,7 +95,7 @@ _PROCEDURE_CUE = ("Use the actual sequence of the activity. Before transferring 
 
 
 def note(value: object, limit: int = 180) -> str:
-    if (not isinstance(value, str) or len(value) > limit
+    if (not isinstance(value, str) or len(value) > limit or re.search(r"[\ud800-\udfff]", value)
             or _INVALID.search(unicodedata.normalize("NFKC", value))):
         raise ValueError(f"动作要求须为 {limit} 字以内的单行文字，素材编号和台词标签请写进描述。")
     return value.strip()

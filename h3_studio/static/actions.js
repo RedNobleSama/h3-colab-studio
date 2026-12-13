@@ -23,6 +23,7 @@ globalThis.studioActions = (() => {
       $("actionNotes").value.trim() ? "自动 · 已填全片要求" : "自动 · 本机处理";
     $("storyboard").classList.toggle("actions-off", !enabled());
     $("actionReport").replaceChildren();
+    globalThis.studioAutoActions?.refresh();
   }
   function prompts(payload) {
     if (payload.prompts) return payload.prompts;

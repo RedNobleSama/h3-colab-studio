@@ -1297,6 +1297,7 @@ async function doGenerate() {
       if (!await studioReferences.allow(payload)) return;
     }
     if (!confirmDirector(payload)) return;
+    if (globalThis.studioAutoActions && !studioAutoActions.approve(payload)) return;
     btn.textContent = "上传素材并提交中...";
     const endpoint = payload.mode === "image" ? "/api/generate/image" : "/api/generate/video";
     const res = await api(endpoint, { method: "POST", body: JSON.stringify(payload) });
@@ -1382,7 +1383,8 @@ function appendLocate(actions, job, disconnected) {
     }
     const url = $("colabUrlInput").value.trim() || job.colab_url;
     const remaining = automaticRemaining(job);
-    const notice = remaining ? `\n本段下载成功后将自动生成剩余 ${remaining} 段，继续消耗 GPU 算力。` + directorReminder(job) : "";
+    const notice = (remaining ? `\n本段下载成功后将自动生成剩余 ${remaining} 段，继续消耗 GPU 算力。` + directorReminder(job) : "") +
+      (globalThis.studioAutoActions?.reminder(job) || "");
     if (confirm(`在以下地址按编号查找原任务并恢复跟踪？不会重复提交当前任务。\n${url}${notice}`)) {
       return changeJob(job, button, "locate", { colab_url: url });
     }
@@ -1402,10 +1404,11 @@ function appendRetry(actions, job, disconnected) {
     button.className = "btn btn-sm btn-secondary";
     const remaining = stage === "download" ? automaticRemaining(job) : 0;
     button.textContent = stage === "join" ? "重试拼接" : (!segmented && job.extend ? "重试下载与拼接" : "重试下载");
-    const notice = `下载成功后将自动生成后续 ${remaining} 段，继续消耗 GPU 算力。` + directorReminder(job);
-    button.title = remaining ? notice : "重新处理已有成品，无需重新生成本段";
+    const notice = (remaining ? `下载成功后将自动生成后续 ${remaining} 段，继续消耗 GPU 算力。` + directorReminder(job) : "") +
+      (stage === "download" && globalThis.studioAutoActions?.reminder(job) || "");
+    button.title = notice || "重新处理已有成品，无需重新生成本段";
     button.onclick = () => {
-      if (remaining && !confirm(notice + "确定继续吗？")) return;
+      if (notice && !confirm(notice + "确定继续吗？")) return;
       return changeJob(job, button, "retry");
     };
     actions.appendChild(button);
@@ -1438,7 +1441,8 @@ function appendRetry(actions, job, disconnected) {
       : job.submission_uncertain ? "无法确认上次是否已提交，重试可能导致重复生成。\n" : "";
     const operation = job.retake_only ? `只重拍第 ${job.segment_index + 1} 段` : `从第 ${job.segment_index + 1} 段继续`;
     const guide = job.match_next ? "将上传下一段的首帧作为结尾参考。" : "";
-    if (!confirm(`${warning}${operation}将消耗 GPU 算力。${guide}${directorReminder(job)}\n确定使用以下地址吗？\n${url || job.colab_url}`)) return;
+    const checks = globalThis.studioAutoActions?.reminder(job) || "";
+    if (!confirm(`${warning}${operation}将消耗 GPU 算力。${guide}${directorReminder(job)}${checks}\n确定使用以下地址吗？\n${url || job.colab_url}`)) return;
     return changeJob(job, button, "retry", url || sameWorker ? { colab_url: url || job.colab_url } : {});
   };
   actions.appendChild(button);
@@ -1607,18 +1611,21 @@ function showJobPrompts(job, sd, imageModel) {
     job.long_take && "连续长镜头",
     job.continuity_notes && `连续性要求 · ${job.continuity_notes}`,
     job.auto_direct && `AI 导演 · ${directorName(job.director_target) || "自动衔接"}`,
+    globalThis.studioAutoActions?.summary(job.action_review),
   ];
   $("promptJobParams").textContent = params.filter(Boolean).join("\n");
   $("promptJobParams").classList.toggle("hidden", !$("promptJobParams").textContent);
   const compare = $("comparePrompts");
-  const changed = s => s.original_prompt && s.original_prompt !== s.prompt;
+  const changed = s => (s.action_base || s.original_prompt) && (s.action_base || s.original_prompt) !== s.prompt;
   compare.classList.toggle("hidden", !segments.some(changed));
   function render(both) {
     compare.textContent = both ? "只看当前分镜" : "对照调整前后";
     compare.onclick = () => render(!both);
     $("promptModalBody").textContent = segments.length ? segments.map((s, i) => {
-      const text = both && changed(s) ? `原稿\n${s.original_prompt}\n\n当前分镜\n${s.prompt}` : s.prompt;
+      const text = both && changed(s) ? `原稿\n${s.original_prompt || s.action_base}\n\n当前分镜\n${s.prompt}` : s.prompt;
+      const notes = globalThis.studioAutoActions?.details(s);
       return `第 ${i + 1} 段 · ${Number(s.seconds).toFixed(2)} 秒 · seed ${s.seed}\n${text}` +
+        (notes ? "\n\n" + notes : "") +
         (s.action_cue ? "\n\n拍摄时附加的动作提示\n" + s.action_cue : "");
     }).join("\n\n") : job.final_prompt || job.prompt || "";
   }
@@ -1660,7 +1667,7 @@ function renderJobs() {
       job.summary && job.prompt, job.project_name, job.worker_seconds,
       job.cancel_requested, !!job.remote_output, job.segment_index, segments.map((s) => [s.file, s.continuity?.warning, s.continuity?.available]),
       job.retry_stage, job.submission_uncertain, job.invalid_video, job.colab_url, job.stop_after_segment, job.review_revision,
-      job.review_reason, job.review_message, job.auto_direct, job.long_take, job.pause_after_retake,
+      job.review_reason, job.review_message, job.auto_direct, job.action_review, job.long_take, job.pause_after_retake,
     ]);
     if (old?.dataset.renderKey === key) {
       if (old !== list.children[index]) list.insertBefore(old, list.children[index] || null);
@@ -1684,6 +1691,7 @@ function renderJobs() {
     const statusMap = {
       preparing: [job.retake_only ? "准备重拍" : "准备下一段", "warn"],
       directing: ["AI 导演衔接中", "warn"],
+      checking_actions: ["AI 检查动作中", "warn"],
       submitting: ["提交中", "warn"],
       unconfirmed: ["待确认", "warn"],
       queued: ["排队中", "warn"],
@@ -1691,7 +1699,7 @@ function renderJobs() {
       downloading: ["下载中", "warn"],
       joining: ["拼接中", "warn"],
       review: [{warning: "异常待审核", unchecked: "检测未完成", retake: "重拍待审核",
-        director_error: "AI 导演已暂停", action_conflict: "动作待核对"}[job.review_reason] || "待审核", "warn"],
+        director_error: "AI 导演已暂停", action_conflict: "动作待核对", action_review:"动作待核对"}[job.review_reason] || "待审核", "warn"],
       done: ["已完成", "ok"],
       cancelled: ["已取消", ""],
       error: ["失败", ""],
@@ -1720,12 +1728,13 @@ function renderJobs() {
       job.long_take ? '<span class="badge">连续长镜头</span>' : "",
       job.review_on_unchecked ? '<span class="badge">异常或检测未完成时暂停</span>' : job.review_on_warning ? '<span class="badge">异常时暂停</span>' : "",
       job.auto_direct && job.status !== "directing" && job.review_reason !== "director_error" ? '<span class="badge">AI 导演</span>' : "",
+      job.action_review ? `<span class="badge">${escapeHtml(globalThis.studioAutoActions?.summary(job.action_review) || "")}</span>` : "",
       job.extend ? `<span class="badge ok">🧵 延伸</span>` : "",
     ].filter(Boolean).join("");
 
     let bodyHtml = "";
     const remoteActive = ["queued", "running"].includes(job.status);
-    const localActive = ["preparing", "submitting", "downloading", "joining", "review", "directing"].includes(job.status);
+    const localActive = ["preparing", "submitting", "downloading", "joining", "review", "directing", "checking_actions"].includes(job.status);
     const disconnected = (remoteActive && !!job.sync_error) || job.status === "unconfirmed";
     if (job.status === "unconfirmed") {
       bodyHtml = '<div class="param-warn">提交回执丢失，正在核对原队列和历史。请勿重复提交。更换隧道后请先在顶部连接，再点「查找原任务」。</div>';
@@ -1779,14 +1788,15 @@ function renderJobs() {
       };
       actions.appendChild(back);
     }
-    if (remoteActive || ["preparing", "review", "directing"].includes(job.status)) {
+    if (remoteActive || ["preparing", "review", "directing", "checking_actions"].includes(job.status)) {
+      const aiBusy = ["directing", "checking_actions"].includes(job.status);
       const btnCancel = document.createElement("button");
       btnCancel.className = "btn btn-sm btn-ghost";
-      btnCancel.textContent = job.cancel_requested ? "等待中止确认" : job.status === "directing"
+      btnCancel.textContent = job.cancel_requested ? "等待中止确认" : aiBusy
         ? "停止后续" : job.status === "queued" ? "取消排队" : "中止任务";
       btnCancel.disabled = !!job.cancel_requested;
       btnCancel.onclick = () => {
-        if (job.status === "directing" && !confirm("停止后续生成？已下载的片段会保留，正在进行的 AI 调用可能已经计费。")) return;
+        if (aiBusy && !confirm("停止后续生成？已下载的片段会保留，正在进行的 AI 调用可能已经计费。")) return;
         return changeJob(job, btnCancel, "cancel");
       };
       actions.appendChild(btnCancel);
@@ -2055,6 +2065,7 @@ function init() {
   globalThis.studioFlow?.init();
   globalThis.studioWriter?.init();
   globalThis.studioActions?.init();
+  globalThis.studioAutoActions?.init();
   globalThis.studioReview?.init();
   globalThis.studioPost?.init();
   globalThis.studioEditing?.init();

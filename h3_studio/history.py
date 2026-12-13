@@ -85,6 +85,8 @@ def summary(job):
         card["enhancement"] = _pick(job["enhancement"], (
             "source_name", "audio_name", "source_file", "video_id", "audio_id",
             "latentsync", "rife", "seedvr2", "resolution", "fps"))
+    if job.get("action_review"):
+        card["action_review"] = _pick(job["action_review"], ("limit", "target", "checks", "retakes", "disabled"))
     if job.get("segments"):
         if not card.get("prompt"):
             card["prompt"] = _short(job["segments"][0].get("prompt") or "", 150)
@@ -93,6 +95,8 @@ def summary(job):
             item = _pick(part, ("file", "frames", "seconds"))
             if part.get("versions"):
                 item["has_versions"] = True
+            if part.get("action_report"):
+                item["action_verdict"] = part["action_report"]["verdict"]
             if part.get("continuity"):
                 check = part["continuity"]
                 item["continuity"] = _pick(check, ("available", "kind"))

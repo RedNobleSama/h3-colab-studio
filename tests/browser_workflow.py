@@ -270,6 +270,77 @@ class BrowserWorkflow(unittest.TestCase):
         self.assertEqual(media.validate_video_output(config.OUTPUTS_DIR / done["local_file"], 480, exact=True), 480)
         self.assertFalse(self.errors + self.outside)
 
+    def test_auto_action_repair_only_replaces_bad_middle_clip_and_joins_after_last_check(self):
+        config.save_config({"rewriter": {"gemini": {"api_key": "offline-only"}}})
+        self.clip(10.25)
+        page = self.open()
+        get = page.locator
+        get('[data-start="story"]').click()
+        get("#autoReviewInput").check()
+        get("#promptInput").fill("拿起一本书\n把书递给同伴\n同伴翻页")
+        get("#btnManualStoryboard").click()
+        get("#actionOptions summary").click()
+        get("#autoActionMode").select_option("1")
+        expect(get("#autoActionHint")).to_contain_text("最多 6 次")
+        good = dict(verdict="no_conflict", frames=[1,10], evidence="动作和物体一致。", fix="")
+        issue = dict(verdict="mismatch", frames=[4,7], evidence="书落在地板上。",
+                     fix="接收者双手托稳书本后，交出者才收回空手。")
+        with patch.object(rewriter, "_call_gemini", side_effect=[json.dumps(r) for r in (good, issue, good, good)]) as ai:
+            get("#btnGenerate").click()
+            expect(get("#planBudget")).to_contain_text("最多新增 3 次 GPU")
+            expect(get("#planPreviewHint")).to_contain_text("自动检查")
+            with page.expect_request("**/generate/video") as submitted:
+                get("#planSubmit").click()
+            consent = submitted.value.post_data_json["action_review_consent"]
+            self.assertEqual((consent["shots"], consent["limit"], consent["approved"]), (3,1,True))
+            expect(page.get_by_role("button", name="衔接总览")).to_be_visible(timeout=45000)
+            expect(get(".job-card").first).to_contain_text("AI 动作检查 4 次 · 自动重拍 1 次")
+            self.assertEqual(len(ai.call_args_list), 4)
+            for call in ai.call_args_list:
+                self.assertEqual([k for k,v in call.args[3]], ["text"] + ["image"] * 10)
+                self.assertTrue(call.kwargs["automatic"])
+        prompts = [row["prompt"][fixture.workflows.N_COND]["inputs"]["prompt"] for row in self.worker.prompts.values()]
+        self.assertEqual([issue["fix"] in p for p in prompts], [False,False,True,False])
+        done = jobs.list_jobs()[0]
+        self.assertEqual(media.validate_video_output(config.OUTPUTS_DIR / done["local_file"], 720, exact=True), 720)
+        page.get_by_role("button", name="分段重拍").click()
+        get('[data-review="segment"]').select_option("1")
+        expect(get('[data-review="observation"]')).to_contain_text(issue["fix"])
+        get('[data-review="version"]').select_option("1")
+        expect(get('[data-review="observation"]')).to_contain_text(issue["evidence"])
+        expect(get('[data-review="prompt"]')).to_have_value("把书递给同伴")
+        get('[data-review="close"]').click()
+        self.assertFalse(self.errors + self.outside)
+
+    def test_auto_action_ambiguous_mobile_pauses_and_allows_disabling_further_checks(self):
+        config.save_config({"rewriter": {"gemini": {"api_key": "offline-only"}}})
+        self.clip(8.25)
+        page = self.open(360)
+        get = page.locator
+        get('[data-start="story"]').click()
+        get("#secondsNumberInput").fill("16")
+        get("#promptInput").fill("把球抛向上方\n双手接住球")
+        get("#autoReviewInput").check()
+        get("#actionOptions summary").click()
+        get("#autoActionMode").select_option("2")
+        self.assertFalse(get("#editorBody").evaluate("el => el.scrollWidth > el.clientWidth + 2"))
+        report = dict(verdict="uncertain", evidence="球暂时被遮住。", frames=[], fix="")
+        with patch.object(rewriter, "_call_gemini", return_value=json.dumps(report)) as ai:
+            get("#btnGenerate").click()
+            get("#planSubmit").click()
+            page.get_by_role("button", name="审核第 1 段").click()
+            expect(get('[data-review="reason"]')).to_contain_text("证据不足")
+            expect(get('[data-review="observation"]')).to_contain_text("球暂时被遮住")
+            self.assertEqual(len(self.worker.prompts), 1)
+            get('[data-review="disableChecks"]').check()
+            with page.expect_request("**/review") as submitted:
+                get('[data-review="approve"]').click()
+            self.assertTrue(submitted.value.post_data_json["disable_action_review"])
+            expect(page.get_by_role("button", name="衔接总览")).to_be_visible(timeout=30000)
+            ai.assert_called_once()
+        self.assertEqual(len(self.worker.prompts), 2)
+        self.assertFalse(self.errors + self.outside)
+
     def test_review_selected_frames_suggestions_and_old_takes_without_submitting(self):
         config.save_config({"rewriter": {"gemini": {"api_key": "offline-only"}}})
         self.clip(4.25)
