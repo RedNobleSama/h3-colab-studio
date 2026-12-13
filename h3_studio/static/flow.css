@@ -42,3 +42,11 @@
   #flow { padding: 9px 11px; }
   #flowChoices button { min-height: 40px; }
 }
+
+.shot-edge { display: flex; align-items: center; gap: 9px; }
+.shot-edge input { flex: 1; min-width: 0; font-size: 13px; }
+.shot-start { align-self: start; max-width: 100%; text-align: left; overflow-wrap: anywhere; }
+.shot-risk:not([hidden]) { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; align-items: center; color: #e5bb7d; }
+.shot-risk label { display: flex; align-items: center; gap: 5px; }
+#seamsNotes > div, .plan-edge { font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; margin-block: 6px; color: var(--muted); }
+#planFix[hidden] { display: none; }

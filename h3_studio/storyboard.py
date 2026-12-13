@@ -37,6 +37,28 @@ def continuity_options(req: dict[str, Any]) -> dict[str, Any]:
     return options
 
 
+def shot_plan(req: dict[str, Any], count: int) -> dict[str, list]:
+    """Each physical cut has a single description shared by the adjacent shots."""
+    plan = {}
+    if "shot_states" in req:
+        states = req["shot_states"]
+        if (not isinstance(states, list) or len(states) != count + 1
+                or any(not isinstance(s, str) or len(s) > 180 or "\n" in s or "\r" in s for s in states)):
+            raise ValueError(f"请为 {count} 段分镜提供 {count + 1} 个起止状态，每个最多 180 字，可留空。")
+        for state in states:
+            continuity_options({"continuity_notes": state})
+        if any(s.strip() for s in states):
+            plan["shot_states"] = [s.strip() for s in states]
+    if "intentional_repeats" in req:
+        repeats = req["intentional_repeats"]
+        if (not isinstance(repeats, list) or any(type(i) is not int or not 2 <= i <= count for i in repeats)
+                or len(set(repeats)) != len(repeats)):
+            raise ValueError("请核对有意重复的分镜编号。")
+        if repeats:
+            plan["intentional_repeats"] = sorted(repeats)
+    return plan
+
+
 def continuity_instructions(options: dict[str, Any]) -> str:
     """Instructions for the existing writing call. User notes stay in the data message."""
     instructions = ""
@@ -82,8 +104,11 @@ def plan_frames(seconds: float) -> list[int]:
     return [base + 1] * extra + [base] * (count - extra)
 
 
-_SYSTEM = """Write a continuous MiniMax H3 video storyboard. Return only a JSON object with one key "segments".
-Its value is an array in the supplied schedule order. Each entry is an object containing exactly the
+_SYSTEM = """Write a continuous MiniMax H3 video storyboard. Return only a JSON object with keys
+"shot_states" and "segments". For N clips give N+1 short single-line shot_states in Simplified Chinese.
+They describe the opening, each shared cut once, and the ending. Record the subject's position,
+pose, held props and motion direction, without numbered labels or dialogue, under 100 characters each.
+"segments" is an array in the supplied schedule order. Each entry is an object containing exactly the
 section_keys for that clip. Give every key a nonempty English prose string. Omit headings inside strings,
 metadata and markdown. Use "N/A" for absent music. Aim for 120–190 words per clip.
 
@@ -148,13 +173,14 @@ def validate_references(prompt: str, index: int, refs: dict[str, int], *, contin
             raise ValueError(f"第 {index} 段引用了不存在的素材 <{label} {number}>，请检查分镜和素材顺序。")
 
 
-def _parse_segments(raw: str, schedule: list[dict[str, Any]], refs: dict[str, int]) -> list[dict[str, Any]]:
+def _parse_storyboard(raw: str, schedule: list[dict[str, Any]], refs: dict[str, int]) -> dict:
     fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", raw.strip(), re.I | re.S)
     try:
         result = json.loads(fenced.group(1) if fenced else raw)
     except json.JSONDecodeError as exc:
         raise ValueError("AI 分镜返回的 JSON 不完整或格式错误，请重试或提高模型输出长度。") from exc
-    if not isinstance(result, dict) or set(result) != {"segments"} or not isinstance(result["segments"], list):
+    if (not isinstance(result, dict) or set(result) - {"segments", "shot_states"}
+            or not isinstance(result.get("segments"), list)):
         raise ValueError("AI 分镜必须返回包含 segments 数组的 JSON 对象。")
     items = result["segments"]
     if len(items) != len(schedule):
@@ -171,7 +197,13 @@ def _parse_segments(raw: str, schedule: list[dict[str, Any]], refs: dict[str, in
         prompt = "\n\n".join(f"{key}:\n{item[key].strip()}" for key in keys)
         validate_references(prompt, index, refs, continuing=spec["continuation_frame"] is not None)
         segments.append({"prompt": prompt, "seconds": spec["frames"] / FPS})
-    return segments
+    # Older providers may omit shot_states. Keep a complete set of valid
+    # prompts usable even if the optional annotations need manual correction.
+    try:
+        plan = shot_plan(result, len(segments))
+    except ValueError:
+        plan = {"state_warning": "AI 的起止状态格式有误，已保留分镜，可手动补充起止状态。"}
+    return {"segments": segments, **plan}
 
 
 def rewrite_storyboard(
@@ -236,8 +268,7 @@ def rewrite_storyboard(
     call = rewriter._call_openai if provider == "openai" else rewriter._call_gemini
     started = time.monotonic()
     raw = call(rw[provider], rw, system, parts)
-    segments = _parse_segments(raw, schedule, refs)
     return {
         "task": task, "provider": provider, "seconds_used": round(time.monotonic() - started, 1),
-        "segments": segments,
+        **_parse_storyboard(raw, schedule, refs),
     }

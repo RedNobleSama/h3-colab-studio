@@ -53,10 +53,12 @@ globalThis.studioUI = (() => {
     const segments = state.storyboard?.segments;
     const shared = activePrompt() === "finalPromptInput";
     const beats = segments ? segments.map(s => s.prompt.trim()) : shared ? [] : storyBeats($("promptInput").value, count);
-    const duplicate = beats.some((s, i) => s && s === beats[i - 1]);
+    const duplicate = globalThis.studioContinuity
+      ? studioContinuity.risks(beats, state.storyboard?.intentional_repeats).some(item => item && !item.intentional)
+      : beats.some((s, i) => s && s === beats[i - 1]);
     const missing = beats.filter(Boolean).length < count;
     hint.classList.toggle("caution", duplicate || (missing && !!segments));
-    hint.textContent = duplicate ? "相邻两段描述相同，动作可能重复。建议让下一段接着前一段推进。"
+    hint.textContent = duplicate ? "多段动作可能重复。建议接着前一段推进，或在分镜中标记有意重复。"
       : segments ? (missing ? "还有空白分镜，请在下方补充每段动作。" : "将使用下方分镜，可逐段修改。")
       : !missing ? `将按行分成 ${count} 段。点「手动分镜」预览和修改。`
       : `当前各段共用描述，动作可能重复。${shared ? "点「手动分镜」分别写动作。" : `建议分 ${count} 行写清动作进展，或用 AI 分镜。`}`;
@@ -78,7 +80,8 @@ globalThis.studioUI = (() => {
     const aspect = $(img ? "imgAspectInput" : "aspectInput").value;
     const format = aspect === "auto" ? "自动画幅" : aspect;
     const count = segmentCount(seconds);
-    const review = $("reviewInput").checked ? "逐段审核" : $("reviewWarningInput").checked ? "异常时暂停" : "";
+    const review = $("reviewInput").checked ? "逐段审核" : $("reviewStrictInput").checked ? "异常或检测未完成时暂停" :
+      $("reviewWarningInput").checked ? "异常时暂停" : "";
     const shot = $("longTakeInput").checked && "长镜头";
     const director = $("autoDirectInput").checked && "AI 导演";
     const options = state.segmented ? [review, shot, director] : [];
@@ -87,6 +90,7 @@ globalThis.studioUI = (() => {
       : [`${seconds} 秒`, format, $("resInput").value, ...options].filter(Boolean).join(" · ");
     if (state.segmented) {
       $("reviewHint").textContent = $("reviewInput").checked ? "每段完成后暂停，可核对画面、重拍或确认继续。"
+        : $("reviewStrictInput").checked ? "发现疑似异常或抽样检测未完成时暂停，等你核对后再继续。"
         : $("reviewWarningInput").checked ? "本地检测到疑似卡帧、循环、跨段重复" + (shot ? "或跳切" : "") + "时暂停，等你核对后再继续。"
         : "各段自动接续。发现异常时只提醒，不会自动重拍。";
       $("directorCalls").textContent = `最多额外调用 ${count - 1} 次 AI`;

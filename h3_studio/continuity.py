@@ -232,7 +232,8 @@ def inspect_following(path: Path, frames: int, following: Path, following_frames
                     warning=f"本段末尾约 {seconds:g} 秒与下一段开头重复，请核对接缝。")
     if long_take and _jump(current, frames, retained):
         return dict(available=True, kind="cut", warning="与下一段衔接处疑似跳切，请对比本段末帧和下一段首帧。")
-    return dict(available=True, kind="", warning="")
+    return dict(available=len(current.images) == frames and len(retained.images) == following_frames,
+                kind="", warning="")
 
 
 def inspect_segment(path: Path, frames: int, previous: list[tuple[Path, int]], *, long_take: bool = False) -> dict:
@@ -241,6 +242,8 @@ def inspect_segment(path: Path, frames: int, previous: list[tuple[Path, int]], *
     clean = {"available": current is not None, "kind": "", "warning": ""}
     if current is None:
         return clean
+    if len(current.images) != frames:
+        clean["available"] = False
     moving = sum(bool(m) for m in current.motion[::_STEP]) >= 4
     if moving and (frozen := _freeze(current)):
         return frozen
@@ -255,10 +258,14 @@ def inspect_segment(path: Path, frames: int, previous: list[tuple[Path, int]], *
     deadline = time.monotonic() + 4
     for idx in reversed(range(max(0, len(previous) - history), len(previous))):
         if time.monotonic() > deadline:
+            clean["available"] = False
             break
         prior = _read(*previous[idx])
         if prior is None:
+            clean["available"] = False
             continue
+        if len(prior.images) != previous[idx][1]:
+            clean["available"] = False
         hit = _match(current, prior) if moving else None
         if moving and idx == len(previous) - 1 and len(prior.images) == previous[idx][1]:
             overlap = _boundary(prior, current)

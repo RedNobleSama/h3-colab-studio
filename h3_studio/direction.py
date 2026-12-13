@@ -159,6 +159,8 @@ def suggest_next(job: dict[str, Any], cfg: dict[str, Any], *,
     if automatic and len(images) != 3:
         raise ValueError("无法获取完整的三帧剪辑点画面。")
     options = storyboard.continuity_options(job)
+    if job.get("shot_states"):
+        options["next_start"], options["next_end"] = job["shot_states"][index + 1:index + 3]
     text = json.dumps({
         "preceding_prompt": previous.strip(),
         "next_draft": draft.strip(),

@@ -57,6 +57,9 @@ def create_job(
     if len(chosen["image"]) > 8:
         raise ValueError("分段生成最多支持 8 张参考图，需预留一张用于上一段尾帧。")
     frames = storyboard.plan_frames(seconds)
+    plan = storyboard.shot_plan(req, len(frames))
+    if plan and "segment_prompts" not in req:
+        raise ValueError("请先创建逐段分镜，再设置起止状态和有意重复。")
     prompts = [with_character_reference(p, chosen) for p in _prompts(req, tagged, frames)]
     counts = storyboard.numbered_references(task, {label: len(chosen[kind]) for kind, label in LABEL.items()})
     for i, prompt in enumerate(prompts, 1):
@@ -81,6 +84,7 @@ def create_job(
         "tray": req.get("tray", []), "references": refs, "settings": settings,
         "segmented": True, "segment_index": 0, "review": req.get("review", False), "review_revision": 0,
         **continuity,
+        **plan,
         "segments": [
             {"frames": count, "seconds": count / FPS, "prompt": prompts[i], "seed": (seed + i) % (2**64)}
             for i, count in enumerate(frames)
@@ -121,7 +125,8 @@ def cut_checks(incoming: dict | None, following: dict) -> dict:
     """Keep the two comparisons separable when another shot is replaced later."""
     incoming = incoming or {}
     warning = " ".join(c["warning"] for c in (incoming, following) if c.get("warning"))
-    return dict(incoming, available=True, incoming=incoming, following=following, warning=warning,
+    return dict(incoming, available=bool(incoming.get("available") and following.get("available")),
+                incoming=incoming, following=following, warning=warning,
                 kind=incoming.get("kind") or following.get("kind", ""))
 
 
@@ -190,7 +195,8 @@ def retake(job: dict[str, Any], index: int, req: dict[str, Any],
         keys = ("colab_url", "mode", "task", "engine", "prompt", "final_prompt", "aspect", "resolution",
                 "width", "height", "seconds", "seed", "fast", "intensity", "tray", "references", "settings",
                 "segmented", "extend", "project_id", "project_name", "character_id", "character_name",
-                "co_star_ids", "cast_guidance", "first_id", "last_id", "long_take", "continuity_notes")
+                "co_star_ids", "cast_guidance", "first_id", "last_id", "long_take", "continuity_notes",
+                "shot_states", "intentional_repeats")
         updated = {k: job[k] for k in keys if k in job}
         updated.update(id=f"series_{uuid.uuid4().hex}", created=time.time(), parent_id=job["id"],
                        retake_from=index, review_revision=0)
@@ -311,6 +317,12 @@ def _render_prompt(job: dict, index: int) -> str:
             ("Reach the planned ending smoothly at the final visible frame."
              if final else "Carry the movement through the boundary without a closing pause or fade."),
         ]
+    if job.get("shot_states"):
+        start, end = job["shot_states"][index:index + 2]
+        if start:
+            cues.append(f"Initial state already reached, do not reenact it: {start}")
+        if end:
+            cues.append(f"State at the final visible frame: {end}")
     notes = " ".join(options.get("continuity_notes", "").split())
     if notes and notes not in " ".join(prompt.split()):
         cues.append(f"Keep these scene details consistent throughout the take. {notes}")

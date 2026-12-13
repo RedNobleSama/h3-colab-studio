@@ -94,7 +94,8 @@ globalThis.studioFlow = (() => {
   }
   function trial(payload) {
     if (!payload.segmented || !["ref", "text"].includes(payload.mode) || payload.tray?.some(t => t.extend)) return null;
-    const {segmented, segment_prompts, review, review_on_warning, long_take, continuity_notes,
+    const {segmented, segment_prompts, review, review_on_warning, review_on_unchecked, long_take, continuity_notes,
+      shot_states, intentional_repeats,
       auto_direct, director_consent, ...short} = payload;
     return {...short, seconds: 4, trial_for: payload.seconds,
       final_prompt: segment_prompts?.[0] || payload.final_prompt || ""};
@@ -130,6 +131,12 @@ globalThis.studioFlow = (() => {
     const warnings = [];
     if (!caps) warnings.push("尚未验证当前算力端，请核对地址。");
     if (payload.segmented && !payload.segment_prompts) warnings.push("各段共用描述，可能重复相同动作。建议先建立分镜。");
+    const matches = globalThis.studioContinuity?.risks(payload.segment_prompts || [], payload.intentional_repeats) || [];
+    const repeat = matches.find(item => item && !item.intentional);
+    if (repeat) warnings.push("第 " + repeat.shot + " 段与第 " + repeat.previous + " 段动作文字相同，可能重复。");
+    const fix = $("planFix");
+    fix.hidden = !payload.segmented || (!!payload.segment_prompts && !repeat);
+    fix.textContent = state.storyboard ? "查看重复段" : "手动分镜";
     if (payload.segmented && caps?.motion_context === false) warnings.push("缺少 Motion Context，无法分段接续。");
     if (payload.segmented && payload.last_id && caps?.end_guide === false) warnings.push("缺少尾帧引导节点。");
     const missing = isImage ? (payload.engine === "ph3" ? "ph3_image" : "sd_image") : payload.engine;
@@ -151,6 +158,13 @@ globalThis.studioFlow = (() => {
         row.append(el("strong", "第 " + (i + 1) + " 段 · " + +(frame / 24).toFixed(2) + "–" + +(end / 24).toFixed(2) + " 秒"));
         frame = end;
       }
+      if (payload.shot_states) {
+        const edge = el("div", "起点 · " + (payload.shot_states[i] || "随画面") + "　→　终点 · " +
+          (payload.shot_states[i + 1] || "随画面"));
+        edge.className = "plan-edge";
+        row.append(edge);
+      }
+      if (payload.intentional_repeats?.includes(i + 1)) row.append(el("div", "已标记有意重复，仍检查画面。"));
       row.append(document.createTextNode(prompt || "尚未填写"));
       return row;
     });
@@ -161,13 +175,19 @@ globalThis.studioFlow = (() => {
     $("planShots").replaceChildren(...rows);
     $("planPreviewHint").textContent = preview
       ? "试拍使用" + (payload.segment_prompts ? "首段描述" : "共用描述") +
-        "，单独生成 4 秒，不调用 AI 导演。不会续拍或覆盖分镜。之后正式拍摄需另生成 " + count + " 段。" : "";
+        "，单独生成 4 秒，不附带长片起止状态，不调用 AI 导演。不会续拍或覆盖分镜。之后正式拍摄需另生成 " + count + " 段。" : "";
     $("planPreview").hidden = !preview;
     $("planSubmit").textContent = isImage ? "生成 " + count + " 张" : "正式拍摄 " + payload.seconds + " 秒";
     return new Promise(resolve => {
       let choice = null;
       function finish(value) { choice = value; dialog.close(); }
       $("planBack").onclick = $("planClose").onclick = () => finish(null);
+      fix.onclick = () => {
+        finish(null);
+        if (!state.storyboard) createManualStoryboard();
+        const row = $("storyboardList").children[(repeat?.shot ?? 1) - 1];
+        if (row) scroll(row.querySelector("textarea"));
+      };
       $("planSubmit").onclick = () => finish(payload);
       $("planPreview").onclick = () => finish(preview);
       dialog.onclose = () => resolve(choice);

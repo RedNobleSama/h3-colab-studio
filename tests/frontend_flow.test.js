@@ -10,7 +10,8 @@ const trial = context.studioFlow.trial;
 test("试拍只送第一段描述，保留素材和长片计划，移除自动导演授权", () => {
   const p = {mode:"ref", tray:[{id:"person"}], character_id:"person", segmented:true, seconds:30,
     long_take:true, continuity_notes:"背景", review_on_warning:true, auto_direct:true, director_consent:{model:"a"},
-    segment_prompts:["取杯", "冲泡", "端出"], prompt:"三段", final_prompt:""};
+    segment_prompts:["取杯", "冲泡", "端出"], prompt:"三段", final_prompt:"",
+    shot_states:["A","B","C","D"], intentional_repeats:[2], review_on_unchecked:true};
   const short = JSON.parse(JSON.stringify(trial(p)));
   assert.deepEqual(short, {mode:"ref", tray:p.tray, character_id:"person", seconds:4, trial_for:30,
     prompt:"三段", final_prompt:"取杯"});

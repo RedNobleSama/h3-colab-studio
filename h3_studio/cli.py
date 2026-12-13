@@ -262,6 +262,8 @@ def _build_request(args: argparse.Namespace) -> dict[str, Any]:
     for flag in ("review", "review_on_warning", "auto_direct"):
         if getattr(args, flag, False):
             req[flag] = True
+    if getattr(args, "review_on_unchecked", False):
+        req.update(review_on_warning=True, review_on_unchecked=True)
     if not (args.segmented or prompt_path is not None):
         jobs._segmented(req)  # Reject incompatible flags before importing any files.
     if args.segmented or prompt_path is not None:
@@ -468,6 +470,10 @@ def _cmd_video(args: argparse.Namespace) -> int:
         rw = run_rewrite(req)
         if args.segmented:
             req["segment_prompts"] = [s["prompt"] for s in rw["segments"]]
+            if rw.get("shot_states"):
+                req["shot_states"] = rw["shot_states"]
+            if rw.get("state_warning"):
+                print(rw["state_warning"], flush=True)
         else:
             req["final_prompt"] = rw["prompt"]
         print(f"改写完成 ({rw['provider']}, {rw['seconds_used']}s)", flush=True)
@@ -811,6 +817,7 @@ def build_parser() -> argparse.ArgumentParser:
     review = s_vid.add_mutually_exclusive_group()
     review.add_argument("--review", action="store_true", help="每段都暂停，在网页审核通过后才继续")
     review.add_argument("--review-on-warning", action="store_true", help="疑似卡帧、循环、重复或连续长镜头出现跳切时暂停审核")
+    review.add_argument("--review-on-unchecked", action="store_true", help="发现异常或画面抽样未完成时暂停审核")
     s_vid.add_argument("--auto-direct", action="store_true",
                        help="同意逐段将剪辑点附近 3 帧、相邻分镜和连续性要求发往当前改写服务调整下一段，可能计费")
     _add_character_options(s_vid)

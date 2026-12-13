@@ -69,6 +69,29 @@ class TestSegmentReview(StudioTestCase):
         self.wait()
         return jobs._get_job(updated["id"])
 
+    def test_unchecked_policy_pauses_before_spending_on_next_shot(self):
+        for data in (dict(segmented=True, review=True, review_on_unchecked=True),
+                     dict(review_on_unchecked=True), dict(segmented=True, review_on_unchecked="yes")):
+            with self.assertRaises(ValueError):
+                jobs._segmented(data)
+        with patch.object(jobs.continuity, "inspect_segment", side_effect=[
+                RuntimeError("no decode"), dict(available=False, kind="", warning="")]):
+            first = self.poll(self.submit(review=False, review_on_unchecked=True))
+            self.assertEqual(first["review_reason"], "unchecked")
+            self.assertFalse(first["segments"][0]["continuity"]["available"])
+            self.assertEqual(self.remote.queue_prompt.call_count, 1)
+            last = self.poll(self.decide(first))
+            self.assertEqual(last["review_reason"], "unchecked")
+            self.assertEqual(self.decide(last)["status"], "done")
+            self.assertEqual(self.remote.queue_prompt.call_count, 2)
+
+    def test_warning_mode_records_unknown_but_does_not_pause(self):
+        with patch.object(jobs.continuity, "inspect_segment", return_value={"available": False}):
+            second = self.poll(self.submit(review=False, review_on_warning=True))
+            self.assertEqual(second["segment_index"], 1)
+            self.assertFalse(second["segments"][0]["continuity"]["available"])
+            self.assertEqual(self.remote.queue_prompt.call_count, 2)
+
     def test_waits_after_every_download_including_last_and_survives_restart(self):
         first = self.poll(self.submit())
         self.assertEqual(first["status"], "review")

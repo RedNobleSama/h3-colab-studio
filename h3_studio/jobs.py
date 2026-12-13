@@ -464,11 +464,14 @@ def _segmented(req: dict[str, Any]) -> bool:
     value = req.get("segmented", False)
     if not isinstance(value, bool):
         raise ValueError("segmented 必须是布尔值 true 或 false。")
-    for key, label in (("review", "逐段审核"), ("review_on_warning", "异常时暂停"), ("auto_direct", "AI 导演")):
+    for key, label in (("review", "逐段审核"), ("review_on_warning", "异常时暂停"),
+                       ("review_on_unchecked", "检测未完成也暂停"), ("auto_direct", "AI 导演")):
         enabled = req.get(key, False)
         if not isinstance(enabled, bool) or (enabled and not value):
             raise ValueError(f"{label}须为布尔值，且仅支持分段生成。")
-    if req.get("review") and req.get("review_on_warning"):
+    if not value and ("shot_states" in req or "intentional_repeats" in req):
+        raise ValueError("起止状态和有意重复仅支持分段生成。")
+    if req.get("review") and (req.get("review_on_warning") or req.get("review_on_unchecked")):
         raise ValueError("逐段审核和异常时暂停只能选择一种。")
     if storyboard.continuity_options(req) and not value:
         raise ValueError("连续镜头与连续性要求仅支持分段生成。")
@@ -645,8 +648,10 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
 
     if segmented:
         job = sequence.create_job(req, cfg, colab_url, tagged, chosen, task, extend_src, seconds, size)
-        if req.get("review_on_warning"):
+        if req.get("review_on_warning") or req.get("review_on_unchecked"):
             job["review_on_warning"] = True
+        if req.get("review_on_unchecked"):
+            job["review_on_unchecked"] = True
         if target:
             job.update(auto_direct=True, director_target=target)
         _check_series_worker(job, bool(chosen["audio"]))
@@ -1171,6 +1176,9 @@ def _after_clip(job: dict, parts: list[dict]) -> dict:
         updates.update(status="review", review_reason="retake", review_message="重拍已完成，请选定要保留的版本。")
     elif job.get("review_on_warning") and warning:
         updates.update(status="review", review_reason="warning", review_message="画面检查发现异常，请核对后再继续。")
+    elif job.get("review_on_unchecked") and not (parts[idx].get("continuity") or {}).get("available"):
+        updates.update(status="review", review_reason="unchecked",
+                       review_message="本段画面检测未完成，请手动核对后再继续。已保留原片。")
     elif job.get("review"):
         updates.update(status="review")
     elif final:
@@ -1255,6 +1263,8 @@ def _inspect_cut(job: dict, parts: list[dict], output: Path) -> dict:
         source = media.managed_file(LIBRARY_DIR, asset["file"], media.VIDEO_EXT)
         end = original["frames"]
         frames = continuity.boundary_overlap(source, end, output, 0, min(count, end))
+        if frames is None:
+            return dict(available=False, kind="", warning="")
         if frames:
             seconds = round(frames / FPS, 2)
             return dict(available=True, kind="overlap", overlap_frames=frames, seconds=seconds,
@@ -1271,8 +1281,6 @@ def _inspect_following_cut(job: dict, parts: list[dict], output: Path) -> None:
     path = media.managed_file(OUTPUTS_DIR, following["file"], media.VIDEO_EXT)
     result = continuity.inspect_following(output, current["frames"], path, following["frames"],
                                           long_take=bool(job.get("long_take")))
-    if not result.get("available"):
-        return
     current["continuity"] = sequence.cut_checks(current.get("continuity"), result)
 
 
@@ -1297,14 +1305,15 @@ def _run_sequence(job: dict[str, Any], *, checked: bool = False) -> None:
             # A diagnostic must never interrupt a paid render, replay the job,
             # or make an otherwise valid clip unavailable to the user.
             try:
-                check = _inspect_cut(job, parts, output)
-                if check.get("available"):
-                    parts[idx]["continuity"] = check
+                parts[idx]["continuity"] = _inspect_cut(job, parts, output)
             except Exception:
-                logger.warning("第 %d 段未能完成画面检查，本次生成继续。", idx + 1)
+                parts[idx]["continuity"] = dict(available=False, kind="", warning="")
+                logger.warning("第 %d 段未能完成画面检查，请手动核对。", idx + 1)
             try:
                 _inspect_following_cut(job, parts, output)
             except Exception:
+                parts[idx]["continuity"] = sequence.cut_checks(
+                    parts[idx]["continuity"], dict(available=False, kind="", warning=""))
                 logger.warning("第 %d 段与下一段的衔接检查未完成，请手动核对。", idx + 1)
             advanced = _transition(job, **_after_clip(job, parts))
             if not advanced or advanced["status"] in ("cancelled", "review"):

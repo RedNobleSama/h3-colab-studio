@@ -48,6 +48,15 @@ class TestPortableDraft(unittest.TestCase):
                           film={"kind": "video"}, sound={"kind": "audio"}, voice={"kind": "audio"})
         self.mapping = {aid: "new_" + aid for aid in self.index}
 
+    def test_keep_shot_states_and_strict_review_when_remapping_assets(self):
+        self.draft["storyboard"].update(shot_states=["起点", "抬手", "双手空着", ""], intentional_repeats=[3])
+        self.draft.update(reviewUnchecked=True, reviewOnWarning=False)
+        converted = portable.remap(self.draft, self.mapping)
+        self.assertFalse(converted["reviewOnWarning"])
+        self.assertTrue(converted["reviewUnchecked"])
+        self.assertEqual(converted["storyboard"]["shot_states"], ["起点", "抬手", "双手空着", ""])
+        self.assertEqual(converted["storyboard"]["intentional_repeats"], [3])
+
     def test_both_editors_and_multiple_cast_remap_ids_without_text_replacement(self):
         self.assertEqual(portable.collect(self.draft), ["base", "cafe", "film", "sound", "lead", "guest", "end"])
         portable.validate_links(self.draft, self.index)

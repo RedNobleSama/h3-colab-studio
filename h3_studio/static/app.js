@@ -782,7 +782,7 @@ function segmentCount(seconds) {
   return Math.ceil(Math.round(seconds * 24) / 336);
 }
 
-const reviewModes = ["autoReviewInput", "reviewWarningInput", "reviewInput"];
+const reviewModes = ["autoReviewInput", "reviewWarningInput", "reviewStrictInput", "reviewInput"];
 
 function setReviewMode(id) {
   for (const mode of reviewModes) $(mode).checked = mode === id;
@@ -816,6 +816,7 @@ function continuityError() {
 function updateStoryboardWarning() {
   globalThis.studioUI?.storyHint();
   if (!state.segmented || !state.storyboard) return;
+  globalThis.studioContinuity?.update(state.storyboard);
   const source = rewriteSource({
     mode: state.mode, ...videoReferences(), prompt: $("promptInput").value, segmented: true, ...continuityFields(),
     first_id: state.firstId, last_id: state.lastId,
@@ -870,8 +871,9 @@ function updateSegmentUI(seconds = clampSeconds($("secondsNumberInput").value ||
   }
 }
 
-function setStoryboard(segments, source) {
+function setStoryboard(segments, source, plan) {
   state.storyboard = segments ? { segments, source } : null;
+  if (segments) Object.assign(state.storyboard, globalThis.studioContinuity?.fields(plan));
   const list = $("storyboardList");
   list.innerHTML = "";
   if (segments) {
@@ -892,6 +894,7 @@ function setStoryboard(segments, source) {
         "接着上一个动作，写出故事如何收尾。" : "接着上一段，镜头跟随人物发生什么新变化？";
       input.addEventListener("input", () => { segment.prompt = input.value; updateStoryboardWarning(); });
       label.appendChild(input);
+      globalThis.studioContinuity?.decorate(label, input, state.storyboard, i);
       globalThis.studioWriter?.shotButton(label, input, segment, i);
       list.appendChild(label);
     });
@@ -1055,6 +1058,7 @@ function collectRequestPayload() {
     ...(state.segmented ? { segmented: true, ...continuityFields() } : {}),
     ...(state.segmented && $("reviewInput").checked ? { review: true } : {}),
     ...(state.segmented && !$("reviewInput").checked && $("reviewWarningInput").checked ? { review_on_warning: true } : {}),
+    ...(state.segmented && $("reviewStrictInput").checked ? {review_on_warning: true, review_on_unchecked: true} : {}),
     seconds,
     aspect: $("aspectInput").value,
     resolution: $("resInput").value,
@@ -1143,9 +1147,10 @@ async function doRewrite() {
           res.segments.some((s) => typeof s?.prompt !== "string" || !s.prompt.trim() || !(s.seconds > 0))) {
         throw new Error("分镜数量或内容不完整，请重新分镜。");
       }
-      setStoryboard(res.segments, source);
+      setStoryboard(res.segments, source, res);
       $("storyboard").scrollIntoView?.({block:"nearest"});
       status.textContent = `分镜完成（${res.provider} · ${res.segments.length} 段 · ${res.seconds_used}s）`;
+      if (res.state_warning) status.textContent += " " + res.state_warning;
       return;
     }
     if (typeof res.prompt !== "string" || !res.prompt.trim()) throw new Error("AI 未返回提示词，已保留原稿。");
@@ -1171,7 +1176,7 @@ function confirmDirector(payload) {
   const {expected_provider: provider, expected_model: model, expected_url: url} = params;
   if (!model?.trim()) throw new Error("请先在「设置」中填写支持看图的模型名称。");
   const count = segmentCount(payload.seconds) - 1;
-  const notice = `启用 AI 导演并提交这次生成？\n\n将把上一段剪辑点前的 3 帧画面、相邻两段分镜和连续性要求发送给\n${title}\n\n` +
+  const notice = `启用 AI 导演并提交这次生成？\n\n将把上一段剪辑点前的 3 帧画面、相邻两段分镜、起止状态和连续性要求发送给\n${title}\n\n` +
     `AI 会自动调整下一段。最多额外调用 ${count} 次，可能产生费用，重拍另计。调用失败时会暂停，等你审核。`;
   if (!confirm(notice)) return false;
   payload.auto_direct = true;
@@ -1213,6 +1218,8 @@ async function doGenerate() {
       toast(`第 ${mention + 1} 段含有 @ 素材标签。请在分镜中改用 <Picture 1>、<Video 1> 或 <Audio 1> 等引用。`, "err");
       return;
     }
+    if (globalThis.studioContinuity && !studioContinuity.valid(state.storyboard)) return;
+    Object.assign(payload, globalThis.studioContinuity?.fields(state.storyboard));
     payload.segment_prompts = prompts;
   } else if (payload.segmented && !payload.final_prompt.trim()) {
     const count = segmentCount(payload.seconds);
@@ -1581,7 +1588,7 @@ function renderJobs() {
     const segments = job.segments || [];
     const key = JSON.stringify([
       job.status, job.local_file, job.clip_file, job.error, job.sync_error, job.sync_error ? null : job.progress,
-      job.cancel_requested, !!job.remote_output, job.segment_index, segments.map((s) => [s.file, s.continuity?.warning]),
+      job.cancel_requested, !!job.remote_output, job.segment_index, segments.map((s) => [s.file, s.continuity?.warning, s.continuity?.available]),
       job.retry_stage, job.submission_uncertain, job.invalid_video, job.colab_url, job.stop_after_segment, job.review_revision,
       job.review_reason, job.review_message, job.auto_direct, job.long_take, job.pause_after_retake,
     ]);
@@ -1613,15 +1620,17 @@ function renderJobs() {
       running: [isTraining ? "训练中" : isEnhance ? "增强中" : "生成中", "warn"],
       downloading: ["下载中", "warn"],
       joining: ["拼接中", "warn"],
-      review: [{warning: "异常待审核", retake: "重拍待审核", director_error: "AI 导演已暂停"}[job.review_reason] || "待审核", "warn"],
+      review: [{warning: "异常待审核", unchecked: "检测未完成", retake: "重拍待审核", director_error: "AI 导演已暂停"}[job.review_reason] || "待审核", "warn"],
       done: ["已完成", "ok"],
       cancelled: ["已取消", ""],
       error: ["失败", ""],
     };
     const [stLabel, stCls] = statusMap[job.submission_uncertain ? "unconfirmed" : job.status] || [job.status, ""];
     const taskLabel = ({text: "文字视频", frames: "首尾帧", ref: "参考视频", image: "图片", training: "训练", enhance: "视频增强"})[job.mode];
-    const warnings = segments.map((s, i) => s.continuity?.warning
-      ? `<div class="param-warn">第 ${i + 1} 段 · ${escapeHtml(s.continuity.warning)}</div>` : "").join("");
+    const warnings = segments.map((s, i) => {
+      const message = globalThis.studioContinuity?.check(s, i, job) ?? s.continuity?.warning;
+      return message ? `<div class="param-warn">第 ${i + 1} 段 · ${escapeHtml(message)}</div>` : "";
+    }).join("");
     const metaBadges = [
       job.trial_for ? '<span class="badge ok">4 秒试拍</span>' : "",
       `<span class="badge ${stCls}">${escapeHtml(stLabel)}</span>`,
@@ -1637,7 +1646,7 @@ function renderJobs() {
       job.edit_recipe?.clips?.length ? `<span class="badge">${job.edit_recipe.clips.length} 段</span>` : "",
       segments.length ? `<span class="badge">已保存 ${segments.filter((s) => s.file).length}/${segments.length} 段</span>` : "",
       job.long_take ? '<span class="badge">连续长镜头</span>' : "",
-      job.review_on_warning ? '<span class="badge">异常时暂停</span>' : "",
+      job.review_on_unchecked ? '<span class="badge">异常或检测未完成时暂停</span>' : job.review_on_warning ? '<span class="badge">异常时暂停</span>' : "",
       job.auto_direct && job.status !== "directing" && job.review_reason !== "director_error" ? '<span class="badge">AI 导演</span>' : "",
       job.extend ? `<span class="badge ok">🧵 延伸</span>` : "",
     ].filter(Boolean).join("");

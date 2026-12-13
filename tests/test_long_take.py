@@ -53,6 +53,47 @@ class TestLongTake(StudioTestCase):
         (config.OUTPUTS_DIR / name).write_bytes(b"clip")
         return graph, graph[workflows.N_COND]["inputs"]["prompt"]
 
+    def test_one_shared_state_per_cut_is_used_only_by_adjacent_clips(self):
+        edges = ["站在街口", "抬起右手", "信封已落下", "远离邮筒"]
+        lines = ["走到邮筒前", "松开手\n\noverall_soundscape:\nwind", "继续前行"]
+        job = self.plan(shot_states=edges, segment_prompts=lines, intentional_repeats=[3])
+        for i in range(3):
+            _, prompt = self.render(job, i)
+            for j, edge in enumerate(edges):
+                self.assertEqual(prompt.count(edge), int(j in (i, i + 1)))
+            if i == 1:
+                self.assertLess(prompt.index(edges[2]), prompt.index("overall_soundscape:"))
+        self.assertEqual([s["prompt"] for s in job["segments"]], lines)
+        job["status"] = "done"
+        fork = sequence.retake(job, 1, {"seed": 41, "retake_only": True}, self.assets)
+        self.assertEqual(fork["shot_states"], edges)
+        self.assertEqual(fork["intentional_repeats"], [3])
+        self.assertEqual(fork["segments"][2]["file"], job["segments"][2]["file"])
+
+    def test_bad_state_or_repeat_is_rejected_before_submission(self):
+        for plan in (dict(shot_states=["x"]), dict(shot_states=["", False, "", ""]),
+                     *[dict(shot_states=["", state, "", ""]) for state in
+                       ["<Picture 1>", "<d>对白</d>", "x" * 181, "两\n行", "@图片2"]],
+                     *[dict(intentional_repeats=value) for value in [[True], [1], [4], [2, 2], None]]):
+            with self.subTest(plan=plan), self.assertRaises(ValueError):
+                self.plan(segment_prompts=["甲", "乙", "丙"], **plan)
+        with self.assertRaises(ValueError):
+            self.plan(shot_states=["甲", "", "", ""])
+        with self.assertRaises(ValueError):
+            jobs._segmented(dict(shot_states=[]))
+
+    def test_ai_shot_states_are_optional_and_separate_from_section_text(self):
+        states = ["A", "B", "C", "D"]
+        for edges in [states, ["invalid"]]:
+            self.model.return_value = json.dumps({"shot_states": edges, "segments": [BASE, REF, REF]})
+            response = jobs.run_rewrite(self.req)
+            self.assertEqual(len(response["segments"]), 3)
+            if edges == states:
+                self.assertEqual(response["shot_states"], states)
+            else:
+                self.assertNotIn("shot_states", response)
+                self.assertIn("手动", response["state_warning"])
+
     def test_three_shots_keep_endpoints_and_only_add_camera_cues_at_render_time(self):
         lines = ["开场。", "她说 <d>[Chinese] 快到了。</d>", "她抵达桥边。"]
         job = self.plan(mode="frames", first_id="opening", last_id="closing", segment_prompts=lines)

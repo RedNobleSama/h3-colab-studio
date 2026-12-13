@@ -85,7 +85,11 @@ class TestContinuity(unittest.TestCase):
     def test_recent_history_only(self) -> None:
         current = self._clip("original", self.pattern)
         history = [(current, 192)] + [(self.root / "missing.mp4", 192)] * 12
-        self.assertEqual(inspect_segment(current, 192, history)["warning"], "")
+        report = inspect_segment(current, 192, history)
+        self.assertEqual(report["warning"], "")
+        self.assertFalse(report["available"])
+        with patch.object(continuity.time, "monotonic", side_effect=[0, 5]):
+            self.assertFalse(inspect_segment(current, 192, [(current, 192)])["available"])
 
     def test_long_take_cut_uses_adjacent_retained_frame_only(self) -> None:
         # The discarded 12 frames already match the next shot.

@@ -23,6 +23,7 @@ globalThis.studioProjects = (() => {
       firstId: state.firstId, lastId: state.lastId, videoAspectSelected: state.videoAspectSelected,
       segmented: state.segmented, review: $("reviewInput").checked, storyboard: state.storyboard,
       reviewOnWarning: $("reviewWarningInput").checked, longTake: $("longTakeInput").checked,
+      reviewUnchecked: $("reviewStrictInput").checked,
       // Save the preference only. Each render needs its own provider-specific confirmation.
       autoDirect: $("autoDirectInput").checked,
     };
@@ -104,7 +105,8 @@ globalThis.studioProjects = (() => {
     $("finalPromptDetails").open = !!final?.text;
     state.rewriteSource = final?.source || null;
     state.storyboard = null;
-    setReviewMode(data.review ? "reviewInput" : data.reviewOnWarning ? "reviewWarningInput" : "autoReviewInput");
+    setReviewMode(data.review ? "reviewInput" : data.reviewUnchecked ? "reviewStrictInput" :
+      data.reviewOnWarning ? "reviewWarningInput" : "autoReviewInput");
     $("longTakeInput").checked = data.longTake === true;
     $("autoDirectInput").checked = data.autoDirect === true;
     $("continuityOptions").open = !!(data.longTake || data.autoDirect || values.continuityNotes);
@@ -119,7 +121,7 @@ globalThis.studioProjects = (() => {
       globalThis.studioCast.modelOption($(key), values[key]);
     }
     $("sdLoraWeightParam").classList.toggle("hidden", !usingSD() || !$("sdLora").value);
-    setStoryboard(data.storyboard?.segments || null, data.storyboard?.source);
+    setStoryboard(data.storyboard?.segments || null, data.storyboard?.source, data.storyboard);
     updateWordCount();
     bind(id, rev);
     baseline = dirty || lost.size ? null : current();

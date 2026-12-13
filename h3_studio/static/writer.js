@@ -70,7 +70,7 @@ globalThis.studioWriter = (() => {
 
   function disclose(req) {
     const media = req.tray?.length || req.first_id || req.last_id;
-    const extra = {batch: "和当前各行文字", segment: "、本段和相邻分镜", shared: "和共用提示词",
+    const extra = {batch: "和当前各行文字", segment: "、本段和相邻分镜、已填起止状态", shared: "和共用提示词",
       pair: req.final_prompt ? "、当前正向和负面词" : "和负面词", negative: "、正向和负面词"}[req.kind] || "";
     const fields = "描述、画幅与创作模式" + (req.seconds ? "、时长" : "") +
       (req.long_take || req.continuity_notes ? "、连续镜头设置与要求" : "") + extra;
@@ -143,7 +143,9 @@ globalThis.studioWriter = (() => {
       if (!state.segmented || parts?.[index] !== segment) return null;
       const req = context("segment");
       if (state.storyboard.source !== rewriteSource(req)) throw new Error("请先核对素材和连续镜头设置，或按当前时长重新分镜。");
-      return {...req, index, text: input.value, previous: parts[index - 1]?.prompt || "", following: parts[index + 1]?.prompt || ""};
+      const edges = state.storyboard.shot_states?.slice(index, index + 2);
+      return {...req, index, text: input.value, previous: parts[index - 1]?.prompt || "", following: parts[index + 1]?.prompt || "",
+        ...(edges?.some(Boolean) ? {shot_states: edges} : {})};
     }, `第 ${index + 1} 段，保留其他段落`, ({prompt}) => {
       input.value = segment.prompt = prompt;
       updateStoryboardWarning();

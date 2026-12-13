@@ -10,7 +10,7 @@ from .portable_assets import asset_id
 
 _VIDEO_MODES = ("ref", "frames", "text")
 _MODES = ("image", *_VIDEO_MODES)
-_FLAGS = {"videoAspectSelected", "segmented", "review", "reviewOnWarning", "longTake", "autoDirect"}
+_FLAGS = {"videoAspectSelected", "segmented", "review", "reviewOnWarning", "reviewUnchecked", "longTake", "autoDirect"}
 _FIELDS = _FLAGS | {
     "version", "mode", "media", "prompts", "values", "storyboard", "prompt",
     "characterId", "coStarIds", "firstId", "lastId", "takeRefs", "promptRefs",
@@ -89,11 +89,12 @@ def _bindings(draft):
 def _check_storyboard(board):
     if board is None:
         return
-    _fields(board, {"segments", "source"}, "分镜")
+    _fields(board, {"segments", "source", "shot_states", "intentional_repeats"}, "分镜")
     segments = board.get("segments")
     if (not isinstance(segments, list) or not 1 <= len(segments) <= len(storyboard.plan_frames(config.MAX_VIDEO_SECONDS))
             or (board.get("source") is not None and not isinstance(board["source"], str))):
         raise ValueError("项目草稿中的分镜格式无效。")
+    storyboard.shot_plan(board, len(segments))
     for segment in segments:
         _fields(segment, {"seconds", "prompt"}, "分镜内容")
         seconds = segment.get("seconds")

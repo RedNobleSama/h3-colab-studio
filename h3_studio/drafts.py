@@ -174,6 +174,10 @@ def _creative(rw: dict, req: dict) -> dict:
                 raise ValueError("分镜序号无效，请重新分镜。")
             data.update(shot=index + 1, total=len(plan), shot_seconds=plan[index] / config.FPS,
                         previous=_text(req.get("previous", "")), following=_text(req.get("following", "")))
+            if "shot_states" in req:
+                edges = storyboard.shot_plan({"shot_states": req["shot_states"]}, 1)
+                if edges:
+                    data["start_state"], data["end_state"] = edges["shot_states"]
             if frame_task:
                 data.update(storyboard.frame_roles(task, index, len(plan)))
             storyboard.validate_references(data["draft"], index + 1, counts, continuing=extending or index > 0)

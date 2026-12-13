@@ -204,6 +204,7 @@
     const reason = field("reason");
     reason.textContent = job.status === "review" ? job.review_message || ({
       warning: "画面检查发现异常，已暂停。请核对衔接画面，选择通过或重拍。",
+      unchecked: "画面检测未完成，已暂停。请手动核对后继续。",
       director_error: "AI 导演未完成续写。可使用原稿或手动修改后继续。",
       retake: "重拍已完成，请选择要保留的版本。",
     }[job.review_reason] || "") : "";
@@ -353,7 +354,12 @@
       field("download").download = take.file;
       field("duration").textContent = `成片取 ${part.seconds.toFixed(2)} 秒 · 种子 ${take.seed}`;
       const warning = field("warning");
-      warning.textContent = take.continuity?.warning || "";
+      const index = Number(segment.value);
+      const edges = job.shot_states?.slice(index, index + 2);
+      const check = globalThis.studioContinuity?.check(take, index, job, true) ?? take.continuity?.warning;
+      warning.textContent = [edges?.some(Boolean) && "起点 · " + (edges[0] || "随画面") +
+        " → 终点 · " + (edges[1] || "随画面"), check].filter(Boolean).join("　");
+      warning.classList?.toggle("muted", !!take.continuity?.available && !take.continuity.warning);
       warning.hidden = !warning.textContent;
       const edit = edits.get(take.file);
       prompt.value = edit?.prompt ?? take.prompt;
@@ -528,6 +534,13 @@
     const controller = new AbortController();
     let url;
     status.textContent = "正在本机提取各段剪辑点的画面…";
+    if (globalThis.studioContinuity) {
+      $("seamsNotes").replaceChildren(...studioContinuity.seams(job).map(text => {
+        const note = document.createElement("div");
+        note.textContent = text;
+        return note;
+      }));
+    }
     save.classList.add("hidden");
     $("seamsImage").replaceChildren();
     $("seamsRetake").onclick = () => { dialog.close(); open(job); };

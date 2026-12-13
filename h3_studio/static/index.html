@@ -77,6 +77,7 @@
     </div>
     <div class="modal-footer">
       <button class="btn btn-ghost" id="planBack">返回修改</button>
+      <button class="btn btn-ghost" id="planFix" hidden>检查分镜</button>
       <button class="btn btn-secondary" id="planPreview">只试拍 4 秒</button>
       <button class="btn btn-primary" id="planSubmit">确认提交</button>
     </div>
@@ -370,6 +371,7 @@
                 <legend>审核方式</legend>
                 <label><input type="radio" name="reviewMode" id="autoReviewInput" checked />自动完成</label>
                 <label><input type="radio" name="reviewMode" id="reviewWarningInput" />异常时暂停</label>
+                <label><input type="radio" name="reviewMode" id="reviewStrictInput" />异常或检测未完成时暂停</label>
                 <label><input type="radio" name="reviewMode" id="reviewInput" />逐段审核</label>
               </fieldset>
               <div class="muted" id="reviewHint" role="status"></div>
@@ -477,6 +479,7 @@
           <div class="param-warn hidden" id="storyboardWarning" role="status">描述、素材、时长或连续镜头设置已变化，请先核对分镜。时长改变后需要重新分镜。
             <button id="keepStoryboard" class="btn-link">保留分镜并应用当前设置</button>
           </div>
+          <div class="muted" id="shotSummary" role="status"></div>
           <div id="storyboardList" class="storyboard-list"></div>
         </div>
 
@@ -789,6 +792,7 @@
     </div>
     <div class="modal-body">
       <div id="seamsStatus" role="status" class="muted"></div>
+      <div id="seamsNotes"></div>
       <div id="seamsImage"></div>
     </div>
     <div class="modal-footer">
@@ -1097,6 +1101,7 @@
 
   <div class="toast-container" id="toasts" role="status"></div>
   <script src="/static/recovery.js"></script>
+  <script src="/static/continuity.js"></script>
   <script src="/static/flow.js"></script>
   <script src="/static/packages.js"></script>
   <script src="/static/projects.js"></script>
