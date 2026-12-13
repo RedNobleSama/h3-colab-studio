@@ -123,7 +123,10 @@ globalThis.studioProjects = (() => {
       data.reviewOnWarning ? "reviewWarningInput" : "autoReviewInput");
     $("longTakeInput").checked = data.longTake === true;
     $("autoDirectInput").checked = data.autoDirect === true;
-    if (globalThis.studioAutoActions) $("autoActionMode").value = "off";
+    if (globalThis.studioAutoActions) {
+      $("autoActionMode").value = "off";
+      $("autoCastCompare").checked = false;
+    }
     $("continuityOptions").open = !!(data.longTake || data.autoDirect || values.continuityNotes);
     const video = media.get("video");
     const enabled = data.mode === "image" ? video?.segmented : data.segmented;
@@ -256,7 +259,7 @@ globalThis.studioProjects = (() => {
     let submitting = false;
     try {
       const stamp = () => JSON.stringify([state.projectId, $("videoTakes").value, collectRequestPayload(),
-        $("colabUrlInput").value.trim(), $("workerToken").value, globalThis.studioAutoActions?.mode()]);
+        $("colabUrlInput").value.trim(), $("workerToken").value, globalThis.studioAutoActions?.mode(), globalThis.studioAutoActions?.compare()]);
       const before = stamp();
       const reports = await globalThis.studioActions?.inspect(request) || [];
       const warnings = reports.flatMap((report, i) => report.warnings.map(w => "第 " + (i + 1) + " 条 · " + w));
@@ -270,7 +273,8 @@ globalThis.studioProjects = (() => {
         if (!await studioReferences.allow(request)) return status("已取消，本次未提交。");
       }
       if (before !== stamp()) return status("内容已变化，本次未提交。");
-      if (globalThis.studioAutoActions && !studioAutoActions.approve(request)) return status("已取消，本次未提交。");
+      if (globalThis.studioAutoActions && !await studioAutoActions.approve(request)) return status("已取消，本次未提交。");
+      if (before !== stamp()) return status("内容已变化，本次未提交。");
       submitting = true;
       status("正在逐条提交，请勿重复操作…");
       const result = await api("/api/generate/videos", {method: "POST", body: JSON.stringify(request)});

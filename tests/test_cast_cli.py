@@ -108,6 +108,28 @@ class TestCastCLI(StudioTestCase):
             self.invoke(*long, "--segmented", "--rewrite", "--prompt", "走进书店")
             self.assertEqual(submit.call_args.args[0]["shot_cast"], shots)
 
+    def test_portrait_consent_is_opt_in_and_follows_the_finalized_ai_shots(self):
+        config.save_config({"rewriter":{"gemini":{"api_key":"fixture"}}})
+        opts = ("video", "--mode", "ref", "--character-id", "lead", "--co-lead-id", "a",
+                "--prompt", "等候，空镜", "--seconds", "20", "--segmented", "--rewrite")
+        shots = [[dict(subject=2)], []]
+        result = dict(provider="gemini", seconds_used=1, shot_cast=shots, segments=[{"prompt":"a"}, {"prompt":"b"}])
+        video = dict(id="clip", width=480, height=480, seconds=20, task="Ref2VA", seed=1)
+        with (patch.object(cli, "run_rewrite", return_value=result) as rewrite,
+              patch.object(cli, "submit_video_job", return_value=video) as submit,
+              patch.object(cli, "_finish", return_value=0)):
+            self.invoke(*opts, "--compare-cast", expected=1)
+            self.invoke("video", "--mode", "text", "--prompt", "云", "--compare-cast", "--auto-check-actions", expected=1)
+            rewrite.assert_not_called()
+            submit.assert_not_called()
+            self.invoke(*opts, "--auto-check-actions")
+            self.assertNotIn("portraits", submit.call_args.args[0]["action_review_consent"])
+            notice = self.invoke(*opts, "--compare-cast", "--auto-repair-actions", "1")
+            self.assertIn("第 1 段另附人物 2", notice)
+            rows = submit.call_args.args[0]["action_review_consent"]["portraits"]
+            self.assertEqual([[p["id"] for p in row] for row in rows], [["a"], []])
+            self.assertNotIn("jpeg", str(rows))
+
     def test_resume_stops_at_review_without_monitoring_or_queueing(self):
         job = dict(id="series", segmented=True, status="review", segment_index=1, segments=[{}, {}])
         config.save_json(config.JOBS_PATH, [job])

@@ -14,7 +14,7 @@ from typing import Any, BinaryIO
 
 from PIL import Image, UnidentifiedImageError
 
-from . import (action_logic, action_repair, cast, continuity, direction, enhance, lora_jobs, media, performance,
+from . import (action_logic, action_repair, cast, cast_review, continuity, direction, enhance, lora_jobs, media, performance,
                post_drafts, projects, sd, sequence, storyboard, transfers)
 from .comfy_client import COMFY, MONITOR, ComfyError, PromptRejected, verify_prompt_row
 from .config import (
@@ -713,6 +713,7 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
         if target:
             job.update(auto_direct=True, director_target=target)
         if policy:
+            cast_review.bind(job, req["action_review_consent"], policy, list(range(len(job["segments"]))))
             job["action_review"] = policy
         _check_series_worker(job, bool(chosen["audio"]))
         job.update(cast.job_metadata(chosen))
@@ -1363,6 +1364,9 @@ def _check_actions(job: dict) -> dict | None:
         return None
     try:
         prompt = action_repair.corrected_prompt(part, report["fix"])
+        if started.get("character_id"):
+            assets = {a["id"]: a for a in list_assets()}
+            prompt = sequence.validate_part_prompt(started, idx, prompt, assets)
         parts[idx] = sequence.corrected_take(part, prompt, report["fix"])
         verify()
     except ValueError:

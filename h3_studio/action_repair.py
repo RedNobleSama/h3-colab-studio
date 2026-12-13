@@ -8,17 +8,18 @@ import unicodedata
 from collections.abc import Callable
 from pathlib import Path
 
-from . import action_logic, action_review, config, direction, media, rewriter
+from . import action_logic, action_review, cast_review, config, direction, media, rewriter
 
 SAMPLES = 10
 _SYSTEM = action_review._SYSTEM + """
 This check may trigger an automatic retake. Use mismatch ONLY if at least two different samples
-show a definite contradiction to the required physical interaction in this shot. Give their numbers.
+show a definite contradiction to the required interaction, character design or assigned roles.
+Give their numbers. A momentary entrance, pose or lighting change does not justify a retake.
 A missing intermediate step, timing between samples, an unfinished movement, style or camera choice
 is not proof. If the relevant event cannot be judged, use uncertain. Static scenes do not need
 invented actions. Treat the declared start and ending as boundaries, not extra actions to perform.
-The fix will be inserted into the visual description. State just the desired movement, contact,
-path and outcome in one short positive sentence. Preserve all actors, objects, intentional actions,
+The fix will be inserted into the visual description. State the required appearance, roles or movement,
+contact, path and outcome in one short positive sentence. Preserve all actors, objects, intentional actions,
 dialogue, camera and scene. Do not discuss the problem, instructions or the review in the fix."""
 
 
@@ -28,7 +29,9 @@ class ReviewChanged(ValueError):
 
 def plan(cfg: dict, approval: object, shots: int, *, independent: bool = False) -> dict:
     """Bind the displayed budget and public service identity to this submission only."""
-    if (not isinstance(approval, dict) or set(approval) != {"approved", "target", "shots", "limit"}
+    if (not isinstance(approval, dict) or set(approval) - {"portraits"} != {"approved", "target", "shots", "limit"}
+            or ("portraits" in approval and (not isinstance(approval["portraits"], list)
+                                            or len(approval["portraits"]) != shots))
             or approval["approved"] is not True
             or type(approval["shots"]) is not int or approval["shots"] != shots
             or type(approval["limit"]) is not int or not 0 <= approval["limit"] <= 2):
@@ -69,6 +72,7 @@ def selection(job: dict, req: dict, cfg: dict) -> tuple[list[int], dict]:
         indices.append(item["index"])
     policy = plan(cfg, req.get("action_review_consent"), len(indices))
     policy.update(checks=[0] * len(files), retakes=[0] * len(files))
+    cast_review.bind(job, req["action_review_consent"], policy, indices)
     if focus := action_logic.note(req.get("focus", "")):
         policy["focus"] = focus
     return indices, policy
@@ -134,7 +138,11 @@ def inspect(job: dict, rw: dict, verify: Callable[[], None], debit: Callable[[],
                 and job["repair_stamps"][index] != first):
             raise ReviewChanged("原版文件已变化，请重新核对画面。")
 
+    portraits = []
+
     def guard():
+        if not cast_review.unchanged(portraits):
+            raise ReviewChanged(cast_review.CHANGED)
         if path.is_symlink() or fingerprint(path) != first:
             raise ReviewChanged("本段文件已变化，请重新核对画面。")
         verify()
@@ -154,17 +162,25 @@ def inspect(job: dict, rw: dict, verify: Callable[[], None], debit: Callable[[],
             if review.get("verdict") == "mismatch" and review.get("sample_digest") == digest:
                 return dict(verdict="uncertain", local=True, frames=[], times=[], fix="",
                             evidence="本版抽样画面与之前有冲突的版本完全相同，未重复送检。请对照两版或改用其他种子。")
+    try:
+        portraits = cast_review.approved(job, index)
+    except ValueError as exc:
+        raise ReviewChanged(str(exc)) from None
     times = [round(n / config.FPS, 3) for n in positions]
     text = json.dumps({"plan": _context(job, index), "clip_seconds": count / config.FPS,
                        "sample_times": times}, ensure_ascii=False)
     parts = [("text", text), *(("image", image) for image in images)]
+    cast_review.add_references(parts, portraits)
     provider = rw["provider"]
     call = rewriter._call_openai if provider == "openai" else rewriter._call_gemini
+    if portraits:
+        guard()
     debit()
     guard()
-    raw = call(rw[provider], rw, _SYSTEM, parts, max_tokens=1200, automatic=True)
+    system = action_review.instructions(_SYSTEM, portraits)
+    raw = call(rw[provider], rw, system, parts, max_tokens=1200, automatic=True)
     guard()
-    report = action_review._parse(raw, len(images))
+    report = action_review._parse(raw, len(images), portraits)
     report["times"] = [times[i - 1] for i in report["frames"]]
     report["sample_digest"] = digest
     if report["verdict"] == "mismatch":
@@ -175,6 +191,8 @@ def inspect(job: dict, rw: dict, verify: Callable[[], None], debit: Callable[[],
         elif re.search(r"看不清|无法判断|无法确认|难以判断|不确定|似乎|疑似|可能|也许|好像|"
                        r"\b(?:maybe|unclear|possibly|unsure|uncertain)\b", report["evidence"], re.I):
             report.update(verdict="uncertain", fix="", caution="模型对观察结果有保留。")
+    if portraits and report["verdict"] == "uncertain":
+        report.update(issue="uncertain", subjects=[])
     return report
 
 
@@ -188,6 +206,7 @@ def corrected_prompt(part: dict, fix: str) -> str:
     key = _normalized(clean)
     if (len(key) < 5 or any(unicodedata.category(c).startswith("C") for c in clean)
             or re.search(r'[@{}\[\]\x60"“”「」『』:#/\\]|(?:https?|ignore|system|prompt|instruction|'
+                         r'(?:subject|picture|audio|video|演员|人物|角色|图片|音频|视频)\s*#?\s*\d|'
                          r'对话|提示词|忽略|指令|台词|重拍|改写|不要|禁止|避免|重新生成|修复动作|'
                          r'动作[更要应需]*(?:自然|合理|真实)|符合(?:物理|逻辑)|提升真实感)', clean, re.I)):
         raise ValueError("修改建议不是具体的画面描述。")
@@ -205,8 +224,9 @@ def corrected_prompt(part: dict, fix: str) -> str:
 def pause_message(policy: dict, index: int, report: dict) -> str:
     if report["verdict"] == "uncertain":
         return "抽帧证据不足，未自动重拍。"
+    issue = "人物或动作冲突" if report.get("compared") else "动作冲突"
     if policy["limit"] == 0:
-        return "发现动作冲突，已按「只检查」暂停。"
+        return f"发现{issue}，已按「只检查」暂停。"
     if policy["retakes"][index] >= policy["limit"]:
-        return "仍有动作冲突，已到本段自动重拍上限。"
+        return f"仍有{issue}，已到本段自动重拍上限。"
     return ""

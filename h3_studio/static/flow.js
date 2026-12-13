@@ -132,6 +132,7 @@ globalThis.studioFlow = (() => {
     $("planBudget").textContent = [
       "GPU 生成 " + count + " 次",
       retries !== null && studioAutoActions.budget(count, retries) + "，另行确认",
+      retries !== null && payload.character_id && studioAutoActions.compare() && "另附当段人物主图缩略图",
       director ? "AI 导演最多 " + (count - 1) + " 次，另行确认" : retries === null && "不调用 AI 改写",
       payload.segmented ? "本机拼接" : "下载到本机",
     ].filter(Boolean).join("　·　");
@@ -231,7 +232,7 @@ globalThis.studioFlow = (() => {
   }
   async function choose(payload) {
     const stamp = () => JSON.stringify([collectRequestPayload(), state.storyboard, globalThis.studioPerformance?.snapshot(), state.projectId,
-      $("colabUrlInput").value.trim(), $("autoDirectInput").checked, globalThis.studioAutoActions?.mode()]);
+      $("colabUrlInput").value.trim(), $("autoDirectInput").checked, globalThis.studioAutoActions?.mode(), globalThis.studioAutoActions?.compare()]);
     const before = stamp();
     let chosen;
     if (globalThis.studioReferences?.needed(payload)) {

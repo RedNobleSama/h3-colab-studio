@@ -1328,7 +1328,7 @@ async function doGenerate() {
       if (!await studioReferences.allow(payload)) return;
     }
     if (!confirmDirector(payload)) return;
-    if (globalThis.studioAutoActions && !studioAutoActions.approve(payload)) return;
+    if (globalThis.studioAutoActions && !await studioAutoActions.approve(payload)) return;
     btn.textContent = "上传素材并提交中...";
     const endpoint = payload.mode === "image" ? "/api/generate/image" : "/api/generate/video";
     const res = await api(endpoint, { method: "POST", body: JSON.stringify(payload) });

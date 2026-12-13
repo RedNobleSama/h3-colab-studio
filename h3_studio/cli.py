@@ -14,7 +14,7 @@ from typing import Any
 
 from PIL import Image
 
-from . import (__version__, action_logic, batch, direction, drafts, enhance, jobs, lora_jobs, portable_videos, postprocess, project_package, projects,
+from . import (__version__, action_logic, batch, cast_review, direction, drafts, enhance, jobs, lora_jobs, portable_videos, postprocess, project_package, projects,
                performance, reference_check, rewriter, sd, storyboard)
 from .comfy_client import COMFY, MONITOR
 from .config import FPS, OUTPUTS_DIR, PROJECT_ROOT, load_config, save_config
@@ -311,6 +311,9 @@ def _build_request(args: argparse.Namespace) -> dict[str, Any]:
         count = len(frames) if req.get("segmented") else 1
         req["shot_cast"] = performance.plan(program, count, 1 + len(args.co_lead_id) + len(args.co_star_id))
 
+    if getattr(args, "compare_cast", False) and (getattr(args, "action_retries", None) is None
+            or args.mode != "ref" or not (args.character_id or args.character or args.character_job)):
+        raise ValueError("--compare-cast 需要参考生视频、人物主图，并启用 --auto-check-actions 或 --auto-repair-actions。")
     if getattr(args, "action_retries", None) is not None:
         if not req["action_logic"] or args.check_only or args.check_actions:
             raise ValueError("自动检查需要启用动作逻辑，不能与本机检查同时使用。")
@@ -541,6 +544,14 @@ def _cmd_video(args: argparse.Namespace) -> int:
         else:
             req["final_prompt"] = rw["prompt"]
         print(f"改写完成 ({rw['provider']}, {rw['seconds_used']}s)", flush=True)
+
+    if getattr(args, "compare_cast", False):
+        approval = req["action_review_consent"]
+        rows = cast_review.bindings(req, list(range(approval["shots"])))
+        approval["portraits"] = rows
+        for i, row in enumerate(rows, 1):
+            people = "、".join(str(p["subject"]) for p in row)
+            print(f"看图服务第 {i} 段另附人物 {people} 的主图缩略图。" if people else f"第 {i} 段不附人物图。", flush=True)
 
     print("上传素材并提交至 Colab GPU...", flush=True)
     job = _submit(req, args.url)
@@ -931,6 +942,8 @@ def build_parser() -> argparse.ArgumentParser:
     s_vid.add_argument("--rewrite", action="store_true", help="先用 Gemini/OpenAI 改写为 H3 规范英文提示词")
     s_vid.add_argument("--segmented", action="store_true", help="分段生成超过 15 秒的视频（Enhanced ref/text/frames，可配合 --rewrite 自动分镜）")
     s_vid.add_argument("--segment-prompts", metavar="FILE", help="使用分镜 JSON 字符串数组，自动开启分段，不能与 --rewrite 同用")
+    s_vid.add_argument("--compare-cast", action="store_true",
+                       help="自动检查时另向看图服务发送当段人物主图缩略图，核对角色外观、动作分工和交接对象")
     s_vid.add_argument("--shot-cast", metavar="FILE", help="参考视频的逐段出场、动作与台词 JSON 数组，单条视频用一段")
     _add_continuity_options(s_vid)
     review = s_vid.add_mutually_exclusive_group()

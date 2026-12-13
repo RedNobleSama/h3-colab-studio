@@ -23,6 +23,8 @@ globalThis.studioActionReview = (() => {
     const selector = field("Segment"), result = field("Result"), fix = field("Fix");
     const check = field("Check"), apply = field("Apply"), copy = field("Copy");
     const focus = field("Focus"), reset = field("Reset"), status = field("Status");
+    const compare = field("CastCompare"), gallery = field("People");
+    compare.checked = false;
     const body = dialog.querySelector(".modal-body");
     const endpoint = "/api/jobs/" + encodeURIComponent(job.id) + "/action-";
     const controller = new AbortController();
@@ -52,7 +54,7 @@ globalThis.studioActionReview = (() => {
       studioActions.enabled() && !!job.prompt?.trim() && $("promptInput").value === job.prompt;
     function controls() {
       const blocked = busy || !preview;
-      selector.disabled = busy;
+      selector.disabled = compare.disabled = busy;
       focus.disabled = reset.disabled = check.disabled = blocked;
       reset.hidden = !request || request.center_frame === undefined;
       fix.disabled = busy;
@@ -64,9 +66,10 @@ globalThis.studioActionReview = (() => {
     }
     function showFrames(data) {
       const labels = {prompt:"本段提示词", action_notes:"全片动作要求", action_note:"本段动作要求",
-        start_state:"起点", end_state:"终点"};
+        start_state:"起点", end_state:"终点", on_camera:"出场与台词"};
       text.textContent = Object.entries(data.context).filter(([, value]) => value)
-        .map(([key, value]) => labels[key] + "\n" + value).join("\n\n");
+        .map(([key, value]) => labels[key] + "\n" + (key === "on_camera" ? studioPerformance.describe(value) : value)).join("\n\n");
+      studioAutoActions.pictures(gallery, data.portraits || []);
       frames.replaceChildren(...data.frames.map((sample, i) => {
         const button = document.createElement("button");
         const image = document.createElement("img");
@@ -77,7 +80,8 @@ globalThis.studioActionReview = (() => {
         return button;
       }));
       status.textContent = (job.extend && !job.segmented ? "只取新生成的续拍部分。" : "") +
-        "本机抽取了 " + data.frames.length + " 帧，尚未发送。";
+        "本机抽取了 " + data.frames.length + " 帧" +
+        (data.portraits?.length ? "，另有 " + data.portraits.length + " 张人物主图缩略图" : "") + "，尚未发送。";
     }
     async function sample(center) {
       if (busy) return;
@@ -95,7 +99,12 @@ globalThis.studioActionReview = (() => {
       field("Source").textContent = (part ? "第 " + (index() + 1) + " 段 · " : "") +
         (part?.versions?.some(v => v.file === file) ? "所选旧版" : "当前版本") +
         (job.extend ? " · 只核对新增片段" : "") + (part ? " · 按成片时长抽帧" : "") + " · 时间从本段开头计算";
+      const available = studioAutoActions.people(job, index()).length > 0;
+      field("CastBox").hidden = !available;
+      if (!available) compare.checked = false;
+      gallery.replaceChildren();
       request = {revision: job.review_revision || 0, status: job.status, file,
+        ...(compare.checked ? {compare_cast:true} : {}),
         ...(job.segmented ? {segment_index: index()} : {}), ...(center !== undefined ? {center_frame: center} : {})};
       preview = null;
       frames.replaceChildren();
@@ -119,7 +128,7 @@ globalThis.studioActionReview = (() => {
       const heading = document.createElement("strong");
       heading.textContent = titles[report.verdict];
       const line = document.createElement("div");
-      line.textContent = report.evidence;
+      line.textContent = [studioAutoActions.findings(report),report.evidence].filter(Boolean).join("　");
       result.replaceChildren(heading, line);
       result.dataset.verdict = report.verdict;
       result.hidden = false;
@@ -150,7 +159,8 @@ globalThis.studioActionReview = (() => {
       if (busy || !preview) return;
       try {
         const service = studioWriter.destination({kind:"director"});
-        const notice = "本次将把上方 " + preview.frames.length + " 张抽帧、对应时间和拍摄要求发送给\n" +
+        const extras = preview.portraits?.length ? "、人物 " + preview.portraits.map(p => p.subject).join("、") + " 的主图缩略图" : "";
+        const notice = "本次将把上方 " + preview.frames.length + " 张抽帧" + extras + "、对应时间和拍摄要求发送给\n" +
           service.title + "\n不发送完整视频、音频或其他镜头。调用一次可能收费，结果仅供核对。确认发送吗？";
         if (!confirm(notice)) return;
         remote = busy = true;
@@ -172,7 +182,9 @@ globalThis.studioActionReview = (() => {
       video.pause();
       sample(Math.min(preview.count - 1, Math.max(0, Math.round(video.currentTime * preview.fps))));
     };
-    reset.onclick = selector.onchange = () => sample();
+    reset.onclick = () => sample();
+    selector.onchange = () => { compare.checked = false; sample(); };
+    compare.onchange = () => sample(request?.center_frame);
     fix.oninput = () => { autoFilled = false; controls(); };
     copy.onclick = async () => {
       const value = fix.value.trim();
@@ -221,6 +233,8 @@ globalThis.studioActionReview = (() => {
       video.load();
       frames.replaceChildren();
       result.replaceChildren();
+      gallery.replaceChildren();
+      compare.checked = false;
       text.textContent = fix.value = status.textContent = "";
       preview = null;
       drafts.clear();

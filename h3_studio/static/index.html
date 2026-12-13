@@ -338,7 +338,7 @@
             <summary>动作与物体 <span id="actionSummary">自动 · 本机处理</span></summary>
             <div class="action-fields">
               <label class="segment-toggle"><input type="checkbox" id="actionLogic" checked>生成时补充动作逻辑</label>
-              <div class="muted">根据描述提示模型先准备、再接触、最后展示结果。无需配置 AI，也不会增加生成次数。</div>
+              <div class="muted">根据描述提示模型先准备、再接触、最后展示结果。这一步在本机完成，不增加生成次数。</div>
               <div id="actionSettings">
                 <label for="actionNotes">全片要求 <span class="muted">可留空，最多 300 字</span></label>
                 <input type="text" id="actionNotes" maxlength="300" placeholder="例如，红盒只有一个，对方托稳后才松手">
@@ -357,6 +357,10 @@
                     <option value="2">AI 修正提示词 · 每段最多重拍 2 次</option>
                   </select>
                   <div class="muted" id="autoActionHint" role="status"></div>
+                  <div class="cast-compare" id="autoCastBox" hidden>
+                    <label><input type="checkbox" id="autoCastCompare" autocomplete="off">同时对照人物主图</label>
+                    <div class="muted">检查外观、角色互换和动作对象。额外发送本段人物主图缩略图，提交前可逐段确认。</div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -845,6 +849,28 @@
     </div>
   </dialog>
 
+  <dialog id="castConsentDialog" class="studio-dialog media-dialog" aria-labelledby="castConsentTitle">
+    <div class="modal-header">
+      <h3 id="castConsentTitle">确认人物与动作检查</h3>
+      <button class="btn-icon" id="castConsentClose" aria-label="取消人物对照">×</button>
+    </div>
+    <div class="modal-body">
+      <div id="castConsentBudget" class="repair-info"></div>
+      <div>
+        <strong>额外发送的人物主图</strong>
+        <div class="muted">仅用下方缩略图对照外观、角色分工和动作对象。同一段复查会再次发送，图片可能增加费用。</div>
+      </div>
+      <div id="castConsentPeople" class="compare-images"></div>
+      <div id="castConsentShots"></div>
+      <div class="muted">跟随分镜时附上全部人物，空镜不附图。看图服务不接收人物附图或声音样本。</div>
+      <div id="castConsentNotice" class="repair-info"></div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-ghost" id="castConsentBack" autofocus>取消</button>
+      <button class="btn btn-primary" id="castConsentOK">确认并开始</button>
+    </div>
+  </dialog>
+
   <dialog id="repairDialog" class="studio-dialog media-dialog" aria-labelledby="repairTitle">
     <div class="modal-header">
       <h3 id="repairTitle">AI 检查与修复</h3>
@@ -862,7 +888,11 @@
       <label>重点核对什么 <span class="muted">可选，适用于勾选的镜头</span>
         <input type="text" id="repairFocus" maxlength="180" placeholder="例如，交接时对方托稳盒底后才能松手">
       </label>
-      <label>发现明确的动作冲突时
+      <div id="repairCastBox" class="cast-compare" hidden>
+        <label><input type="checkbox" id="repairCastCompare" autocomplete="off">同时对照人物主图</label>
+        <div class="muted">额外发送勾选镜头的人物主图缩略图，用于核对外观、角色互换和动作对象。开始前可预览。</div>
+      </div>
+      <label>发现明确冲突时
         <select id="repairLimit">
           <option value="0">只检查，发现问题时暂停</option>
           <option value="1" selected>改提示词，每段最多重拍 1 次</option>
@@ -905,6 +935,11 @@
           <div id="interactionFrames" aria-label="按时间顺序抽帧"></div>
           <div class="muted">点图定位到播放器。留意接触顺序、物体去向和动作后的状态。</div>
         </div>
+      </div>
+      <div id="interactionCastBox" class="cast-compare" hidden>
+        <label><input type="checkbox" id="interactionCastCompare" autocomplete="off">同时对照本段人物主图</label>
+        <div class="muted">先在本机预览。确认后，AI 会收到下方主图缩略图和上方抽帧，核对外观和动作分工。</div>
+        <div id="interactionPeople" class="compare-images"></div>
       </div>
       <details id="interactionPlan"><summary>本次画面的拍摄要求</summary><div id="interactionText"></div></details>
       <div id="interactionStatus" role="status"></div>

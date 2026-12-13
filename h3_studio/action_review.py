@@ -10,7 +10,7 @@ from typing import NamedTuple
 
 from PIL import Image
 
-from . import action_logic, config, direction, media, rewriter
+from . import action_logic, cast_review, config, direction, media, rewriter
 
 _STALE = "镜头、版本或画面已改变，请重新查看抽帧后再确认。"
 _SYSTEM = """Review a video interaction using ONLY these sparse frames, in chronological order.
@@ -19,6 +19,11 @@ The plan is an expectation, not evidence. Check the actor, intended target, cont
 path of motion or material, and the resulting location, quantity and ownership. Respect deliberate
 spills, misses, fantasy and static scenes. Distinguish what is visible from what is uncertain.
 Do not infer an event between samples, behind occlusion or outside this time window. Never infer audio.
+Check visible inconsistencies in character design, clothing, role swaps and who initiates an
+action or receives an object. If on_camera is given, it describes the performers for this shot,
+not a requirement for everyone to be visible at all times. An empty list is a people-free cutaway.
+Respect scripted entrances, exits and costume changes. Do not identify real people or infer speech.
+Distinguish a role change from a camera reversal. If the evidence is ambiguous, use uncertain.
 Return just one JSON object with exactly these fields:
 "verdict": "mismatch" for a clearly visible contradiction, "no_conflict" if the relevant interaction
 is visible and consistent across samples, "uncertain" if the evidence is insufficient.
@@ -26,7 +31,13 @@ is visible and consistent across samples, "uncertain" if the evidence is insuffi
 "evidence": one concise line of Simplified Chinese describing only what is visible or missing, under 200 characters.
 "fix": for mismatch only, a positive, concrete, visually filmable correction in Simplified Chinese
 under 100 characters suitable for a retake of this same shot. Otherwise use an empty string.
-No numbered reference labels, markup, dialogue, camera resets, extra actions or new props."""
+Use no numbered reference labels, markup, dialogue, camera resets, extra actions or new props in the prose."""
+
+
+def instructions(system: str, portraits: list[cast_review.Portrait]) -> str:
+    if not portraits:
+        return system
+    return system.replace("exactly these fields:", "these four fields plus issue and subjects:") + cast_review.INSTRUCTIONS
 
 
 class _Selection(NamedTuple):
@@ -36,6 +47,7 @@ class _Selection(NamedTuple):
     width: int
     height: int
     identity: tuple[int, ...]
+    people: list[dict]
 
 
 def _selection(job_id: str, req: dict) -> _Selection:
@@ -89,7 +101,14 @@ def _selection(job_id: str, req: dict) -> _Selection:
     except OSError:
         raise ValueError(_STALE) from None
     identity = info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-    return _Selection(path, context, count, job.get("width"), job.get("height"), identity)
+    people = []
+    if "compare_cast" in req:
+        if req["compare_cast"] is not True:
+            raise ValueError(cast_review.CHANGED)
+        people = cast_review.people(job, req.get("segment_index", 0))
+        if not people:
+            raise ValueError("本段没有可对照的人物主图。")
+    return _Selection(path, context, count, job.get("width"), job.get("height"), identity, people)
 
 
 def _positions(count: int, center: int | None, *, size: int = 6) -> list[int]:
@@ -130,7 +149,7 @@ def _decode(path: Path, width: int, height: int, positions: list[int]) -> list[I
     return [Image.frombytes("RGB", (w, h), raw[i:i+size]) for i in range(0, len(raw), size)]
 
 
-def _snapshot(job_id: str, req: dict) -> tuple[dict, list[Image.Image], _Selection]:
+def _snapshot(job_id: str, req: dict) -> tuple[dict, list[Image.Image], _Selection, list[cast_review.Portrait]]:
     selected = _selection(job_id, req)
     count = selected.count
     try:
@@ -148,16 +167,19 @@ def _snapshot(job_id: str, req: dict) -> tuple[dict, list[Image.Image], _Selecti
     samples = [{"frame": n, "seconds": round(n / config.FPS, 3), "jpeg": rewriter._jpeg_b64(im)}
                for n, im in zip(positions, images)]
     result = {"frames": samples, "context": selected.context, "count": count, "fps": config.FPS}
+    portraits = cast_review.load_people(selected.people) if selected.people else []
+    if portraits:
+        result["portraits"] = [p.preview() for p in portraits]
     scope = [job_id, req.get("segment_index"), req["file"], req["revision"], req["status"], selected.identity, result]
     result["preview_id"] = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
-    return result, images, selected
+    return result, images, selected, portraits
 
 
 def preview(job_id: str, req: dict) -> dict:
     return _snapshot(job_id, req)[0]
 
 
-def _parse(raw: str, count: int) -> dict:
+def _parse(raw: str, count: int, portraits: list[cast_review.Portrait] | None = None) -> dict:
     error = "AI 的复核结果或引用帧号无效，请手动查看画面。"
     def unique(pairs):
         result = dict(pairs)
@@ -167,7 +189,10 @@ def _parse(raw: str, count: int) -> dict:
 
     try:
         data = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.I), object_pairs_hook=unique)
-        if not isinstance(data, dict) or set(data) != {"verdict", "frames", "evidence", "fix"}:
+        fields = {"verdict", "frames", "evidence", "fix"}
+        if portraits:
+            fields.update(("issue", "subjects"))
+        if not isinstance(data, dict) or set(data) != fields:
             raise ValueError
         verdict, frames = data["verdict"], data["frames"]
         if (verdict not in ("mismatch", "no_conflict", "uncertain")
@@ -176,13 +201,14 @@ def _parse(raw: str, count: int) -> dict:
                 or len(set(frames)) != len(frames)
                 or (verdict == "mismatch" and not frames) or (verdict == "no_conflict" and len(frames) < 2)):
             raise ValueError
+        extra = cast_review.assessment(data, portraits) if portraits else {}
         evidence = action_logic.note(data["evidence"], 300)
         fix = action_logic.note(data["fix"])
         if not evidence or (verdict == "mismatch") != bool(fix):
             raise ValueError
     except (ValueError, TypeError, RecursionError, AttributeError):
         raise ValueError(error) from None
-    return {"verdict": verdict, "frames": sorted(frames), "evidence": evidence, "fix": fix}
+    return {"verdict": verdict, "frames": sorted(frames), "evidence": evidence, "fix": fix, **extra}
 
 
 def _target(req: dict) -> dict:
@@ -199,21 +225,23 @@ def check(job_id: str, req: dict) -> dict:
         raise ValueError("请先查看抽帧，确认本次要发送的画面和看图服务。")
     rw = _target(req)
     provider = rw["provider"]
-    snapshot, images, selected = _snapshot(job_id, req)
+    snapshot, images, selected, portraits = _snapshot(job_id, req)
     if snapshot["preview_id"] != req["preview_id"]:
         raise ValueError(_STALE)
     text = json.dumps({"plan": snapshot["context"], "clip_seconds": snapshot["count"] / config.FPS,
                        "sample_times": [frame["seconds"] for frame in snapshot["frames"]]}, ensure_ascii=False)
     parts = [("text", text), *(("image", image) for image in images)]
-    if _target(req)[provider] != rw[provider] or _selection(job_id, req) != selected:
+    cast_review.add_references(parts, portraits)
+    if (_target(req)[provider] != rw[provider] or _selection(job_id, req) != selected
+            or not cast_review.unchanged(portraits)):
         raise ValueError("画面或看图服务已改变，请重新确认。")
     call = rewriter._call_openai if provider == "openai" else rewriter._call_gemini
     try:
-        raw = call(rw[provider], rw, _SYSTEM, parts, max_tokens=1200, automatic=True)
+        raw = call(rw[provider], rw, instructions(_SYSTEM, portraits), parts, max_tokens=1200, automatic=True)
     except (ValueError, RuntimeError, OSError, AttributeError, TypeError) as exc:
         if str(exc) in rewriter.SAFE_ERRORS:
             raise
         raise ValueError("看图服务未能完成复核。请检查模型、额度及网络，画面已保留供手动核对。") from None
-    if _selection(job_id, req) != selected:
+    if _selection(job_id, req) != selected or not cast_review.unchanged(portraits):
         raise ValueError(_STALE)
-    return _parse(raw, len(images))
+    return _parse(raw, len(images), portraits)

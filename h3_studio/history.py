@@ -89,7 +89,7 @@ def summary(job):
             "source_name", "audio_name", "source_file", "video_id", "audio_id",
             "latentsync", "rife", "seedvr2", "resolution", "fps"))
     if job.get("action_review"):
-        card["action_review"] = _pick(job["action_review"], ("limit", "target", "checks", "retakes", "disabled"))
+        card["action_review"] = _pick(job["action_review"], ("limit", "target", "checks", "retakes", "disabled", "compare_cast"))
     if job.get("segments"):
         if not card.get("prompt"):
             card["prompt"] = _short(job["segments"][0].get("prompt") or "", 150)

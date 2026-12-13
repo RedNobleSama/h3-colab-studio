@@ -97,7 +97,8 @@ globalThis.studioActionReport = (() => {
         for (const button of players.querySelectorAll(".check-times button")) button.removeAttribute("aria-pressed");
       }
       const start = job.shot_states?.[index], end = job.shot_states?.[index + 1];
-      field("Text").textContent = [job.action_notes, job.continuity_notes, start && "起点 · " + start, end && "终点 · " + end,
+      const cast = job.shot_cast?.[index];
+      field("Text").textContent = [cast && studioPerformance.describe(cast), job.action_notes, job.continuity_notes, start && "起点 · " + start, end && "终点 · " + end,
         ...entries.map(([take,label]) => [label, take.action_note, take.prompt, take.action_cue].filter(Boolean).join("\n"))]
         .filter(Boolean).join("\n\n");
       if (!entries.length) {
@@ -127,7 +128,7 @@ globalThis.studioActionReport = (() => {
         result.dataset.verdict = report?.verdict || "";
         box.append(heading,video,result);
         if (report) {
-          box.appendChild(element("div", [report.evidence,report.caution].filter(Boolean).join(" ")));
+          box.appendChild(element("div", [studioAutoActions.findings(report),report.evidence,report.caution].filter(Boolean).join(" ")));
           times(box, report, videos, freeze);
         }
         if (take.action_fix) box.appendChild(element("p","已补充 · " + take.action_fix,"check-fix"));

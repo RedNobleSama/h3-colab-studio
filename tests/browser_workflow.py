@@ -1105,6 +1105,132 @@ class BrowserWorkflow(unittest.TestCase):
         self.assertEqual(media.validate_video_output(config.OUTPUTS_DIR / done["local_file"], 720, exact=True), 720)
         self.assertFalse(self.errors + self.outside)
 
+    def test_multilead_check_confirms_thumbnails_and_repairs_only_swapped_roles(self):
+        config.save_config({"rewriter": {"gemini": {"api_key":"offline-only"}}})
+        ids = self.add_cast()
+        self.clip(10.25)
+        page = self.open(390)
+        get = page.locator
+        get("#openCast").click()
+        for aid in ids[:3]:
+            get(f'#castingGallery [data-id="{aid}"]').click()
+        get("#applyCast").click()
+        get("#promptInput").fill("同伴在门边等待\n两人递交信封\n空镜，窗前的雨滴")
+        get("#secondsNumberInput").fill("30")
+        get("#autoReviewInput").check()
+        get("#btnManualStoryboard").click()
+        for index in (0, 1):
+            get(f"#shotPerformance{index} select").select_option("select")
+            get(f"#shotPerformance{index} input[type=checkbox]").last.uncheck()
+        get("#shotPerformance0 input[type=checkbox]").first.uncheck()
+        get('#shotPerformance1 [data-part="action"]').first.fill("递信")
+        get('#shotPerformance1 [data-part="dialogue"]').nth(1).fill("谢谢。")
+        get("#shotPerformance2 select").select_option("empty")
+        get("#actionOptions summary").click()
+        expect(get("#autoCastBox")).to_be_hidden()
+        get("#autoActionMode").select_option("1")
+        expect(get("#autoCastCompare")).not_to_be_checked()
+        get("#autoCastCompare").check()
+        good = dict(verdict="no_conflict", frames=[1, 10], fix="", evidence="动作符合要求。")
+        checked = dict(good, issue="no_conflict", subjects=[])
+        error = dict(verdict="mismatch", frames=[3, 8], issue="role_swap", subjects=[1, 2],
+                     evidence="蓝衣人递信，青衣人接信。", fix="青衣人把信放到蓝衣人手里，蓝衣人接稳后青衣人才松开。")
+        with patch.object(rewriter, "_call_gemini", side_effect=self.reports(10.25, checked, error, checked, good)) as ai:
+            get("#btnGenerate").click()
+            expect(get("#planBudget")).to_contain_text("当段人物主图")
+            get("#planSubmit").click()
+            expect(get("#castConsentOK")).to_be_enabled()
+            expect(get("#castConsentPeople img")).to_have_count(2)
+            expect(get("#castConsentShots")).to_contain_text("第 1 段 · 附人物 2 主图")
+            expect(get("#castConsentShots")).to_contain_text("第 3 段 · 空镜")
+            expect(get("#castConsentBudget")).to_contain_text("最多 6 次")
+            self.assertFalse(get("#castConsentDialog").evaluate("d => d.scrollWidth > d.clientWidth + 2"))
+            get("#castConsentBack").click()
+            ai.assert_not_called()
+            self.assertFalse(self.worker.prompts)
+            get("#btnGenerate").click()
+            get("#planSubmit").click()
+            with page.expect_request("**/generate/video") as submit:
+                get("#castConsentOK").click()
+            rows = submit.value.post_data_json["action_review_consent"]["portraits"]
+            self.assertEqual([[p["id"] for p in row] for row in rows], [[ids[1]], ids[:2], []])
+            self.assertNotIn("jpeg", str(rows))
+            expect(page.get_by_role("button", name="衔接总览")).to_be_visible(timeout=45000)
+            expect(get(".check-report-link")).to_contain_text("人物对照")
+            get(".check-report-link").click()
+            expect(get("#checkReportPlayers")).to_contain_text("角色互换")
+            expect(get("#checkReportPlayers")).to_contain_text(error["fix"])
+            get("#checkReportShots button").first.click()
+            expect(get("#checkReportPlayers")).to_contain_text("已附人物 2 主图")
+            get("#checkReportDone").click()
+            self.assertEqual([len(c.args[3]) for c in ai.call_args_list], [13, 15, 15, 11])
+        prompts = [v["prompt"][fixture.workflows.N_COND]["inputs"]["prompt"] for v in self.worker.prompts.values()]
+        self.assertEqual([error["fix"] in p for p in prompts], [False,False,True,False])
+        self.assertEqual([p.count("谢谢。") for p in prompts], [0,1,1,0])
+        self.assertFalse(self.errors + self.outside)
+
+    def test_existing_portrait_scope_cancel_and_manual_preview_on_mobile(self):
+        ids = self.add_cast()
+        film = self.saved_action_films()
+        film.update(mode="ref", task="Ref2VA", character_id=ids[0], co_star_ids=ids[1:3],
+                    cast_roles=[dict(role="lead")] * 3, references=[dict(id=i, use_audio=True) for i in ids[:3]],
+                    shot_cast=[None, [dict(subject=2, action="接稳包裹", dialogue="谢谢。")], []],
+                    cast_slots={"Picture":[1,2,3], "Audio":[]})
+        config.save_json(config.JOBS_PATH, [film])
+        page = self.open(360)
+        get = page.locator
+        get('.compact-nav [data-pane="jobs"]').click()
+        card = get('[data-job-id="long"]')
+        good = dict(verdict="no_conflict", frames=[2, 4], evidence="包裹留在蓝衣人手中。", fix="",
+                    issue="no_conflict", subjects=[])
+        with patch.object(rewriter, "_call_gemini", return_value=json.dumps(good)) as ai:
+            card.get_by_role("button", name="复核动作").click()
+            expect(get("#interactionFrames img")).to_have_count(6)
+            expect(get("#interactionCastCompare")).not_to_be_checked()
+            get("#interactionSegment").select_option("2")
+            expect(get("#interactionCastBox")).to_be_hidden()
+            get("#interactionSegment").select_option("1")
+            get("#interactionCastCompare").check()
+            expect(get("#interactionPeople img")).to_have_count(1)
+            expect(get("#interactionPeople")).to_contain_text("人物 2")
+            get("#interactionPlan summary").click()
+            expect(get("#interactionText")).to_contain_text("接稳包裹")
+            expect(get("#interactionText")).not_to_contain_text("[object Object]")
+            ai.assert_not_called()
+            with page.expect_request("**/long/action-check") as submit:
+                get("#interactionCheck").click()
+            self.assertTrue(submit.value.post_data_json["compare_cast"])
+            expect(get("#interactionResult")).to_contain_text("已附人物 2 主图")
+            self.assertEqual(len(ai.call_args.args[3]), 9)
+            get("#interactionClose").click()
+            expect(get("#interactionPeople img")).to_have_count(0)
+            card.get_by_role("button", name="AI 检查与修复").click()
+            get("#repairToggle").click()
+            page.get_by_label("检查第 3 段").check()
+            expect(get("#repairCastBox")).to_be_hidden()
+            page.get_by_label("检查第 2 段").check()
+            expect(get("#repairCastCompare")).not_to_be_checked()
+            get("#repairCastCompare").check()
+            get("#repairLimit").select_option("0")
+            get("#repairStart").click()
+            expect(get("#castConsentPeople img")).to_have_count(1)
+            expect(get("#castConsentShots")).to_contain_text("第 2 段 · 附人物 2 主图")
+            page.keyboard.press("Escape")
+            expect(get("#repairStart")).to_be_enabled()
+            self.assertEqual(jobs._get_job("long"), film)
+            ai.assert_called_once()
+            page.get_by_label("检查第 3 段").uncheck()
+            get("#repairStart").click()
+            with page.expect_request("**/long/action-repair") as submit:
+                get("#castConsentOK").click()
+            scoped = submit.value.post_data_json["action_review_consent"]["portraits"]
+            self.assertEqual([[p["subject"] for p in row] for row in scoped], [[2]])
+            expect(get(".check-report-link")).to_be_visible()
+            self.assertEqual(ai.call_count, 2)
+            self.assertEqual(len(ai.call_args.args[3]), 13)
+        self.assertFalse(self.worker.prompts)
+        self.assertFalse(self.errors + self.outside)
+
     def test_reuse_cast_scene_across_projects_on_mobile(self):
         ids = {}
         for name, color in (("小岚", "blue"), ("店员", "white"), ("花店", "green")):

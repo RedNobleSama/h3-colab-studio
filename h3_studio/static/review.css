@@ -292,3 +292,23 @@ button.check-report-link:is(:hover, :focus-visible) { text-decoration: underline
   #checkReportDialog .modal-footer .btn { padding: 9px; }
   #checkReportDialog .modal-footer .muted { font-size: 12px; flex: 1; }
 }
+
+/* Portrait consent is scoped to one request. Keep its local preview legible on narrow screens. */
+.cast-compare[hidden], .compare-images:empty { display: none !important; }
+.cast-compare { padding: 10px 12px; border-radius: 9px; background: var(--inset); }
+#autoCastBox { margin-top: 8px; }
+.cast-compare label { color: var(--text); font-size: 14px; font-weight: 600; cursor: pointer;
+  display: flex; gap: 8px; align-items: center; margin-bottom: 4px; }
+.cast-compare input[type=checkbox] { width: 17px; height: 17px; accent-color: var(--primary); margin: 0; }
+.cast-compare .muted { line-height: 1.6; }
+#castConsentDialog { width: min(585px, 96vw); }
+#castConsentDialog .modal-body { line-height: 1.6; font-size: 14px; }
+#castConsentDialog .modal-body > * { flex-shrink: 0; min-width: 0; }
+#castConsentNotice, #castConsentBudget { white-space: pre-line; }
+#castConsentBudget { border-left: 3px solid var(--primary); }
+#castConsentShots { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(210px,100%),1fr)); gap: 4px 12px; }
+#castConsentShots span { border-bottom: 1px solid var(--border); padding-bottom: 4px; }
+.compare-images { display: flex; gap: 10px; margin-top: 6px; }
+.compare-images figure { flex: 0 1 140px; min-width: 0; margin: 0; font-size: 13px; text-align: center; }
+.compare-images img { display: block; width: 100%; height: clamp(76px,14dvh,126px); border-radius: 8px; margin-bottom: 3px;
+  object-fit: contain; background: #080e13; }
