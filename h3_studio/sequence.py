@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import action_logic, cast, config, media, storyboard, workflows
+from . import action_logic, cast, config, media, performance, storyboard, workflows
 from .config import FPS
 from .rewriter import LABEL, alignment_line, continuation_prompt, with_character_reference
 
@@ -68,14 +68,27 @@ def create_job(
     logic = action_logic.options(req)
     actions = action_logic.shot_actions(req, len(frames))
     plan = storyboard.shot_plan(req, len(frames))
-    if (plan or any(actions)) and "segment_prompts" not in req:
+    if (plan or any(actions)) and "segment_prompts" not in req and not (single and req.get("trial_for")):
         raise ValueError("请先创建逐段分镜，再设置起止状态、动作要求和有意重复。")
-    prompts = [single_prompt] if single else [with_character_reference(p, chosen) for p in _prompts(req, tagged, frames)]
+    shots = [None] * len(frames)
+    if "shot_cast" in req:
+        if not single and "segment_prompts" not in req:
+            raise ValueError("请先建立分镜，再指定各段的出场人物。")
+        shots = performance.plan(req["shot_cast"], len(frames), sum(bool(p.get("character")) for p in chosen["image"]))
+    owners = performance.slots(chosen)
+    prompts = [single_prompt] if single else _prompts(req, tagged, frames)
     counts = {label: len(chosen[kind]) for kind, label in LABEL.items()}
     if not single:
         counts = storyboard.numbered_references(task, counts)
     for i, prompt in enumerate(prompts, 1):
+        shot = shots[i - 1]
+        if shot is not None:
+            performance.check_speech(with_character_reference(prompt, chosen, active=set()), shot, i - 1)
+        if not single or shot is not None:
+            prompt = with_character_reference(prompt, chosen, active=performance.visible(shot))
+            prompts[i - 1] = prompt
         storyboard.validate_references(prompt, i, counts, continuing=i > 1 or source is not None)
+        performance.project(prompt, shot, owners, i - 1)
     # Fail before using a GPU if this host cannot prepare or assemble the clips.
     media.ffmpeg_exe()
     media.ffprobe_exe()
@@ -105,7 +118,9 @@ def create_job(
         ],
     }
     if single:
-        job.update(single_take=True, engine=req.get("engine", "enhanced"), final_prompt=single_prompt)
+        job.update(single_take=True, engine=req.get("engine", "enhanced"), final_prompt=prompts[0])
+    if any(shot is not None for shot in shots):
+        job.update(shot_cast=shots, cast_slots=owners)
     if task in storyboard.FRAME_TASKS:
         job.update(first_id=req.get("first_id") or None, last_id=req.get("last_id") or None)
         _validate_keyframes(job, {item["id"]: item for item in chosen["image"]})
@@ -141,7 +156,8 @@ def fork_plan(job: dict) -> dict:
     keys = ("colab_url", "mode", "task", "engine", "prompt", "final_prompt", "aspect", "resolution",
             "width", "height", "seconds", "seed", "fast", "intensity", "tray", "references", "settings",
             "segmented", "single_take", "extend", "project_id", "project_name", "character_id", "character_name",
-            "co_star_ids", "cast_roles", "cast_guidance", "first_id", "last_id", "long_take", "continuity_notes",
+            "co_star_ids", "cast_roles", "cast_guidance", "shot_cast", "cast_slots",
+            "first_id", "last_id", "long_take", "continuity_notes",
             "shot_states", "intentional_repeats", "action_logic", "action_notes")
     return dict({k: job[k] for k in keys if k in job}, id=f"series_{uuid.uuid4().hex}",
                 created=time.time(), parent_id=job["id"], review_revision=0)
@@ -220,11 +236,15 @@ def validate_part_prompt(job: dict[str, Any], index: int, prompt: Any, assets: d
         counts[LABEL[kind]] += 1
     if not job.get("single_take"):
         counts = storyboard.numbered_references(job["task"], counts)
+    shot = performance.at(job, index)
     if job.get("character_id") and prompt != job["segments"][index]["prompt"]:
         # Keep the identity from the original shoot despite later edits to the library profile.
         people = job.get("cast_guidance") or [dict(assets[job["character_id"]], character=True)]
-        prompt = with_character_reference(prompt, {"image": people})
+        prompt = with_character_reference(prompt, {"image": people}, active=performance.visible(shot))
     storyboard.validate_references(prompt, index + 1, counts, continuing=index > 0 or bool(job.get("extend")))
+    if shot is not None:
+        performance.check_speech(with_character_reference(prompt, {"image": job["cast_guidance"]}, active=set()), shot, index)
+        performance.project(prompt, shot, job["cast_slots"], index)
     return prompt.strip()
 
 
@@ -349,14 +369,18 @@ def action_cue(job: dict, index: int) -> str:
     if not job.get("action_logic"):
         return ""
     part = job["segments"][index]
-    return action_logic.analyze(part["prompt"], job, part.get("action_note", ""))["cue"]
+    text = part["prompt"]
+    if shot := performance.at(job, index):
+        text = action_logic.add_visual_cues(text, [p.get("action", "") for p in shot])
+    return action_logic.analyze(text, job, part.get("action_note", ""))["cue"]
 
 
 def _render_prompt(job: dict, index: int) -> str:
     """Resolve the selected cast and shot constraints without changing editable drafts."""
     prompt = job["segments"][index]["prompt"]
+    shot = performance.at(job, index)
     if job.get("cast_guidance"):
-        prompt = with_character_reference(prompt, {"image": job["cast_guidance"]})
+        prompt = with_character_reference(prompt, {"image": job["cast_guidance"]}, active=performance.visible(shot))
     options = storyboard.continuity_options(job)
     cues = []
     if options.get("long_take"):
@@ -384,6 +408,9 @@ def _render_prompt(job: dict, index: int) -> str:
     if job.get("match_next"):
         cues.append("Approach the supplied ending image smoothly. Match the next shot's opening pose, "
                     "composition and lighting at the final visible frame, without pausing or fading.")
+    if shot is not None:
+        story = with_character_reference(prompt, {"image": job["cast_guidance"]}, active=set())
+        cues.extend(performance.cues(shot, story))
     cues.append(action_cue(job, index))
     return action_logic.add_visual_cues(prompt, cues)
 
@@ -407,6 +434,20 @@ def build_workflow(job: dict[str, Any], assets: dict[str, dict[str, Any]], clien
 
     chosen: dict[str, list[dict[str, Any]]] = {"image": [], "video": [], "audio": []}
     references = job["references"]
+    shot = performance.at(job, index)
+    if shot is not None:
+        prompt = performance.project(prompt, shot, job["cast_slots"], index)
+        slots = performance.numbers(job["cast_slots"], shot)
+        used = {"Picture": 0, "Audio": 0}
+        selected = []
+        for ref in references:
+            kind = LABEL[assets[ref["id"]]["kind"]]
+            if kind in used:
+                used[kind] += 1
+                if used[kind] not in slots[kind]:
+                    continue
+            selected.append(ref)
+        references = selected
     keyed = job["mode"] == "frames" and not job.get("single_take")
     if keyed:
         # Keep the opening portrait (or the only image) as the identity reference.
@@ -416,10 +457,11 @@ def build_workflow(job: dict[str, Any], assets: dict[str, dict[str, Any]], clien
         item = assets[ref["id"]]
         chosen[item["kind"]].append(dict(item, use_audio=ref["use_audio"], remote_name=upload(item)))
 
-    if job.get("single_take"):
-        return _single_workflow(job, assets, client, chosen, prompt)
-
     task = storyboard.clip_task(job["task"], index)
+    if shot == [] and not references and not index and not job.get("extend"):
+        task = "T2VA"
+    if job.get("single_take"):
+        return _single_workflow(dict(job, task=task) if shot is not None else job, assets, client, chosen, prompt)
     last_remote = None
     if job.get("match_next"):
         following = _segment_path(job["segments"][index + 1], index + 1)

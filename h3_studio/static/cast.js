@@ -364,7 +364,7 @@ globalThis.studioCast = (() => {
     const leadCount = parts.filter(r => r.role === "lead").length;
     const billing = leadCount > 1 ? leadCount + " 位主角 · " : "";
     $("castSummary").textContent = images || voices || roles.length > 1
-      ? `${billing}每段引用 ${roles.length} 位人物、${images} 张附图、${voices} 段声音。附图和绑定声音排在普通引用后。` : "";
+      ? `${billing}共选 ${roles.length} 位人物、${images} 张附图、${voices} 段声音。可逐段指定出场，绑定素材跟随人物。` : "";
   }
   function sceneButton(card, asset) {
     const action = document.createElement("button");

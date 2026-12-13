@@ -88,6 +88,7 @@ def attach(chosen: dict, index: dict) -> None:
     subjects = [item for item in chosen["image"] if item.get("character")]
     occupied = {item["id"] for item in subjects}
     for person in subjects:
+        person["cast_owner"] = person["subject"]
         profile = person.get("character_profile", {})
         refs = []
         views = profile.get("views", {})
@@ -106,6 +107,7 @@ def attach(chosen: dict, index: dict) -> None:
             if slot is None:
                 pool.append(dict(item, local_path=str(config.LIBRARY_DIR / item["file"])))
                 slot = len(pool)
+            pool[slot - 1]["cast_owner"] = person["subject"]
             role = "voice" if voice else VIEWS[key]
             refs.append(f"<{label} {slot}> for the {role}")
         if refs:

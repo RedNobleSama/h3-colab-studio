@@ -957,6 +957,154 @@ class BrowserWorkflow(unittest.TestCase):
         self.assertNotIn("蓝衣", prompt)
         self.assertFalse(self.errors + self.outside)
 
+    def test_assign_and_protect_shot_cast_then_trial_only_the_first_performer(self):
+        config.save_config({"rewriter":{"gemini":{"api_key":"offline-only"}}})
+        ids = self.add_cast()
+        page = self.open(390)
+        get = page.locator
+        get("#openCast").click()
+        for aid in ids[:2]:
+            get(f'#castingGallery [data-id="{aid}"]').click()
+        get("#applyCast").click()
+        get("#promptInput").fill("@图片2 向店内说「来啦！」\n两人在柜台交换礼物\n桌上放着打开的盒子")
+        get("#secondsNumberInput").fill("30")
+        get("#btnManualStoryboard").click()
+        get("#shotPerformance2 select").select_option("empty")
+        assign = get("#shotCastTools").get_by_text("AI 分配戏份")
+        result = dict(shot_cast=[[dict(subject=2, action="推开店门", dialogue="来啦！")],
+                                 [dict(subject=1, action="双手递出盒子"),dict(subject=2, action="接住盒子")],
+                                 [dict(subject=1, action="不应改变空镜")]])
+        with patch.object(rewriter, "_call_gemini", return_value=json.dumps(result)) as model:
+            assign.click()
+            expect(get('#shotPerformance0 [data-part="dialogue"]')).to_have_value("来啦！")
+            self.assertEqual(model.call_count, 1)
+            self.assertEqual([k for k, _ in model.call_args.args[3]], ["text"])
+            expect(get("#shotPerformance2 select")).to_have_value("empty")
+            get('#shotPerformance1 [data-part="action"]').last.fill("双手托住礼盒")
+            get("#shotCastTools").get_by_text("撤销未改动的分配").click()
+            expect(get("#shotPerformance0 select")).to_have_value("auto")
+            expect(get('#shotPerformance1 [data-part="action"]').last).to_have_value("双手托住礼盒")
+            assign.click()
+            expect(get('#shotPerformance0 [data-part="dialogue"]')).to_have_value("来啦！")
+            expect(get('#shotPerformance1 [data-part="action"]').last).to_have_value("双手托住礼盒")
+            self.assertEqual(model.call_count, 2)
+        get("#shotPerformance1").get_by_text("下移").click()
+        expect(get('#shotPerformance1 [data-part="action"]').first).to_have_value("双手托住礼盒")
+        get("#shotPerformance1").get_by_text("上移").click()
+        self.assertFalse(get("#shotPerformance1").evaluate("el => el.scrollWidth > el.clientWidth + 1"))
+        expect(get("#creativeStatus")).to_contain_text("已存到本机")
+        page.reload()
+        expect(get("#shotPerformance2 select")).to_have_value("empty")
+        expect(get('#shotPerformance1 [data-part="action"]').last).to_have_value("双手托住礼盒")
+        get("#shotPerformance0 input[type=checkbox]").first.check()
+        get("#shotPerformance0 input[type=checkbox]").last.uncheck()
+        get("#btnGenerate").click()
+        expect(get("#toasts")).to_contain_text("未出场")
+        self.assertFalse(self.worker.prompts)
+        get("#shotPerformance0 input[type=checkbox]").last.check()
+        get("#shotPerformance0 input[type=checkbox]").first.uncheck()
+        get('#shotPerformance0 [data-part="dialogue"]').fill("来啦！")
+        get("#shotInteraction0").fill("握稳把手再开门")
+        self.clip(4.25)
+        get("#btnGenerate").click()
+        expect(get("#planShots")).to_contain_text("空镜")
+        expect(get("#planShots")).to_contain_text("双手托住礼盒")
+        expect(get("#planPreviewHint")).to_contain_text("首段出场安排")
+        with page.expect_request("**/generate/video") as submission:
+            get("#planPreview").click()
+        req = submission.value.post_data_json
+        self.assertEqual(req["shot_cast"], [[dict(subject=2, dialogue="来啦！")]])
+        self.assertNotIn("segment_prompts", req)
+        self.assertNotIn("action_review_consent", req)
+        get(".job-card").first.get_by_text("返回创作台").click()
+        graph = next(iter(self.worker.prompts.values()))["prompt"]
+        self.assertIn("ri0", graph)
+        self.assertNotIn("ri1", graph)
+        text = graph[fixture.workflows.N_COND]["inputs"]["prompt"]
+        self.assertIn("Match <Subject 2> to <Picture 1>", text)
+        self.assertEqual(text.count("来啦！"), 1)
+        self.assertIn("握稳把手再开门", text)
+        self.assertNotIn("双手托住礼盒", text)
+        self.assertFalse(self.errors + self.outside)
+
+    def test_single_shot_performance_rebinds_by_asset_and_does_not_shift_dialogue(self):
+        ids = self.add_cast()
+        page = self.open()
+        get = page.locator
+        get("#openCast").click()
+        for aid in ids[:3]:
+            get(f'#castingGallery [data-id="{aid}"]').click()
+        get("#applyCast").click()
+        get("#promptInput").fill("在街角停下，转向镜头。")
+        get("#singleCasting summary").click()
+        get("#singlePerformance select").select_option("select")
+        get('#singlePerformance [data-part="dialogue"]').nth(1).fill("欢迎。")
+        get("#btnRemoveCharacter").click()
+        expect(get("#singleCastTools")).to_contain_text("人物已变化")
+        get("#btnGenerate").click()
+        expect(get("#planDialog")).not_to_be_visible()
+        get("#singleCastTools").get_by_text("按原图核对").click()
+        expect(get('#singlePerformance [data-part="dialogue"]').first).to_have_value("欢迎。")
+        get("#singlePerformance input[type=checkbox]").last.uncheck()
+        self.clip(10.25)
+        get("#btnGenerate").click()
+        expect(get("#planShots")).to_contain_text("欢迎。")
+        get("#planSubmit").click()
+        expect(get(".job-card").first).to_contain_text("已完成")
+        self.assertEqual(len(self.worker.prompts), 1)
+        graph = next(iter(self.worker.prompts.values()))["prompt"]
+        self.assertNotIn("ri1", graph)
+        self.assertEqual(graph[fixture.workflows.N_COND]["inputs"]["prompt"].count("欢迎。"), 1)
+        self.assertFalse(self.errors + self.outside)
+
+    def test_one_storyboard_call_to_assembled_duet_solo_and_empty_cutaway(self):
+        config.save_config({"rewriter":{"gemini":{"api_key":"offline-only"}}})
+        ids = self.add_cast()
+        self.clip(10.25)
+        page = self.open()
+        get = page.locator
+        get("#openCast").click()
+        for aid in ids[:2]:
+            get(f'#castingGallery [data-id="{aid}"]').click()
+        get("#applyCast").click()
+        get("#promptInput").fill("@图片1 交给 @图片2 一封信。@图片2 说「收到。」随后切到信件。")
+        get("#secondsNumberInput").fill("30")
+        get("#autoReviewInput").check()
+
+        def clip(people, action):
+            return dict(subject_definitions=people, summary="The letter.", retention_analysis="Keep the same envelope.",
+                        detailed_description=action, overall_soundscape="Room ambience.", non_diegetic_music="N/A")
+
+        shots = [[dict(subject=1, action="递信"),dict(subject=2, action="接稳")],
+                 [dict(subject=2, action="打开信封", dialogue="收到。")], []]
+        response = dict(shot_cast=shots, segments=[
+            clip("<Subject 1> and <Subject 2>", "<Subject 1> hands a letter to <Subject 2>."),
+            clip("<Subject 2> from <Picture 2>", "(S2) speaks: <d>[Chinese] 收到。</d>"),
+            clip("The envelope.", "Only the open envelope is visible on the table.")])
+        with patch.object(rewriter, "_call_gemini", return_value=json.dumps(response)) as model:
+            get("#btnRewrite").click()
+            expect(get("#rewriteStatus")).to_contain_text("已按段分配戏份")
+            expect(get("#shotPerformance2 select")).to_have_value("empty")
+            expect(get("#shotPerformance1 input[type=checkbox]").first).not_to_be_checked()
+            get("#btnGenerate").click()
+            expect(get("#planShots")).to_contain_text("打开信封")
+            get("#planSubmit").click()
+            expect(page.get_by_role("button", name="衔接总览")).to_be_visible(timeout=45000)
+            self.assertEqual(model.call_count, 1)
+        graphs = [v["prompt"] for v in self.worker.prompts.values()]
+        self.assertEqual(len(graphs), 3)
+        prompts = [graph[fixture.workflows.N_COND]["inputs"]["prompt"] for graph in graphs]
+        self.assertEqual([sum(k.startswith("ri") for k in g) for g in graphs], [2,2,1])
+        self.assertIn("Match <Subject 2> to <Picture 1>", prompts[1])
+        self.assertNotIn("齐耳短发", prompts[1])
+        self.assertEqual("".join(prompts).count("收到。"), 1)
+        self.assertIn("Empty cutaway", prompts[2])
+        self.assertIn("<Picture 1> is the last frame", prompts[2])
+        done = jobs.list_jobs()[0]
+        self.assertEqual(done["shot_cast"], shots)
+        self.assertEqual(media.validate_video_output(config.OUTPUTS_DIR / done["local_file"], 720, exact=True), 720)
+        self.assertFalse(self.errors + self.outside)
+
     def test_reuse_cast_scene_across_projects_on_mobile(self):
         ids = {}
         for name, color in (("小岚", "blue"), ("店员", "white"), ("花店", "green")):

@@ -15,7 +15,7 @@ from typing import Any
 from PIL import Image
 
 from . import (__version__, action_logic, batch, direction, drafts, enhance, jobs, lora_jobs, portable_videos, postprocess, project_package, projects,
-               reference_check, rewriter, sd, storyboard)
+               performance, reference_check, rewriter, sd, storyboard)
 from .comfy_client import COMFY, MONITOR
 from .config import FPS, OUTPUTS_DIR, PROJECT_ROOT, load_config, save_config
 from .jobs import add_asset_file, refresh_jobs, run_rewrite, submit_image_job, submit_video_job
@@ -300,6 +300,17 @@ def _build_request(args: argparse.Namespace) -> dict[str, Any]:
                 raise ValueError("--segment-prompts 和 --rewrite 只能选择一个。")
             req["segment_prompts"] = _read_segment_prompts(prompt_path, len(frames))
 
+    if getattr(args, "shot_cast", None):
+        if (args.mode != "ref" or not (args.character_id or args.character or args.character_job)
+                or (req.get("segmented") and not prompt_path)):
+            raise ValueError("--shot-cast 需要 ref 人物图。分段时请同时提供 --segment-prompts。")
+        try:
+            program = json.loads(Path(args.shot_cast).read_text(encoding="utf-8"))
+        except (ValueError, UnicodeError) as exc:
+            raise ValueError("--shot-cast 请提供 UTF-8 JSON 出场表。") from exc
+        count = len(frames) if req.get("segmented") else 1
+        req["shot_cast"] = performance.plan(program, count, 1 + len(args.co_lead_id) + len(args.co_star_id))
+
     if getattr(args, "action_retries", None) is not None:
         if not req["action_logic"] or args.check_only or args.check_actions:
             raise ValueError("自动检查需要启用动作逻辑，不能与本机检查同时使用。")
@@ -498,6 +509,9 @@ def _cmd_video(args: argparse.Namespace) -> int:
         prompts = req.get("segment_prompts") or [req["prompt"]]
         if not all(p.strip() for p in prompts):
             raise ValueError("请先提供视频描述或分镜。")
+        if "shot_cast" in req:
+            prompts = [action_logic.add_visual_cues(p, [r.get("action", "") for r in shot or []])
+                       for p, shot in zip(prompts, req["shot_cast"])]
         print(json.dumps(action_logic.preview(dict(req, prompts=prompts)), ensure_ascii=False, indent=2))
         return 0
     req.update(
@@ -516,6 +530,10 @@ def _cmd_video(args: argparse.Namespace) -> int:
                 req["shot_states"] = rw["shot_states"]
             if rw.get("shot_actions"):
                 req["shot_actions"] = rw["shot_actions"]
+            if rw.get("shot_cast"):
+                req["shot_cast"] = rw["shot_cast"]
+            if rw.get("cast_warning"):
+                print(rw["cast_warning"], flush=True)
             if rw.get("action_warning"):
                 print(rw["action_warning"], flush=True)
             if rw.get("state_warning"):
@@ -913,6 +931,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_vid.add_argument("--rewrite", action="store_true", help="先用 Gemini/OpenAI 改写为 H3 规范英文提示词")
     s_vid.add_argument("--segmented", action="store_true", help="分段生成超过 15 秒的视频（Enhanced ref/text/frames，可配合 --rewrite 自动分镜）")
     s_vid.add_argument("--segment-prompts", metavar="FILE", help="使用分镜 JSON 字符串数组，自动开启分段，不能与 --rewrite 同用")
+    s_vid.add_argument("--shot-cast", metavar="FILE", help="参考视频的逐段出场、动作与台词 JSON 数组，单条视频用一段")
     _add_continuity_options(s_vid)
     review = s_vid.add_mutually_exclusive_group()
     review.add_argument("--review", action="store_true", help="每段都暂停，在网页审核通过后才继续")

@@ -843,6 +843,7 @@ function continuityError() {
 
 function updateStoryboardWarning() {
   globalThis.studioUI?.storyHint();
+  globalThis.studioPerformance?.refresh();
   if (!state.segmented || !state.storyboard) return;
   globalThis.studioContinuity?.update(state.storyboard);
   const source = rewriteSource({
@@ -904,6 +905,7 @@ function setStoryboard(segments, source, plan) {
   globalThis.studioActions?.refresh();
   state.storyboard = segments ? { segments, source } : null;
   if (segments) Object.assign(state.storyboard, globalThis.studioContinuity?.fields(plan));
+  if (segments && plan?.shot_cast) globalThis.studioPerformance?.assign(state.storyboard, plan.shot_cast, plan.cast_ids);
   const list = $("storyboardList");
   list.innerHTML = "";
   $("undoActionPlan").hidden = true;
@@ -925,6 +927,7 @@ function setStoryboard(segments, source, plan) {
         "接着上一个动作，写出故事如何收尾。" : "接着上一段，镜头跟随人物发生什么新变化？";
       input.addEventListener("input", () => { segment.prompt = input.value; updateStoryboardWarning(); });
       label.appendChild(input);
+      globalThis.studioPerformance?.decorate(label, state.storyboard, i);
       globalThis.studioContinuity?.decorate(label, input, state.storyboard, i);
       globalThis.studioWriter?.shotButton(label, input, segment, i);
       list.appendChild(label);
@@ -1165,7 +1168,7 @@ async function doRewrite() {
   const blank = !$("promptInput").value.trim();
   const rules = (Object.keys(continuityFields()).length ? "、连续镜头设置与要求" : "") +
     (state.mode !== "image" && globalThis.studioActions?.fields().action_notes ? "、全片动作要求" : "");
-  const disclosure = `${blank ? "由 AI 从零构思。" : ""}将把描述${rules}和相关参考图、人物要点、视频抽帧及音频编号发送给 ${recipient.title}，可能产生费用。`;
+  const disclosure = `${blank ? "由 AI 从零构思。" : ""}将把描述${rules}和相关参考图、人物设定、出场与台词、视频抽帧及音频编号发送给 ${recipient.title}，可能产生费用。`;
   const overwrite = replace ? "成功后将替换现有分镜。" :
     !state.segmented && $("finalPromptInput").value.trim() ? "成功后将替换已有最终提示词。" : "";
   if (!confirm(disclosure + overwrite + "确定继续吗？")) return;
@@ -1180,14 +1183,16 @@ async function doRewrite() {
     if (invalid) throw new Error(invalid);
     const source = rewriteSource(payload);
     const project = state.projectId;
-    const previous = JSON.stringify(state.storyboard);
+    if (!payload.segmented) Object.assign(payload, globalThis.studioPerformance?.fields());
+    const casting = () => JSON.stringify([state.storyboard, globalThis.studioPerformance?.snapshot()]);
+    const previous = casting();
     const text = $("finalPromptInput").value;
     const res = await api("/api/rewrite", { method: "POST", body: JSON.stringify({
       ...payload, ...recipient.params, ...(blank ? {from_scratch:true} : {}),
     }) });
     if (project !== state.projectId || recipient.title !== globalThis.studioWriter.destination(payload).title ||
         source !== rewriteSource(collectRequestPayload()) || text !== $("finalPromptInput").value ||
-        previous !== JSON.stringify(state.storyboard)) {
+        previous !== casting()) {
       status.textContent = "创作内容已变化，已保留你的修改。请重新请求改写或分镜。";
       return;
     }
@@ -1201,6 +1206,8 @@ async function doRewrite() {
       status.textContent = `分镜完成（${res.provider} · ${res.segments.length} 段 · ${res.seconds_used}s）`;
       if (res.state_warning) status.textContent += " " + res.state_warning;
       if (res.action_warning) status.textContent += " " + res.action_warning;
+      if (res.cast_warning) status.textContent += " " + res.cast_warning;
+      if (res.shot_cast) status.textContent += " 已按段分配戏份，请核对出场和台词。";
       return;
     }
     if (typeof res.prompt !== "string" || !res.prompt.trim()) throw new Error("AI 未返回提示词，已保留原稿。");
@@ -1283,6 +1290,13 @@ async function doGenerate() {
     $("finalPromptDetails").open = true;
     $("finalPromptInput").focus();
     return toast("请在主描述中用 @ 选择素材，最终提示词请使用「核对素材」中的 <Picture 1> 等模型编号。", "err");
+  }
+  try {
+    Object.assign(payload, globalThis.studioPerformance?.fields());
+  } catch (error) {
+    if (!state.segmented) $("singleCasting").open = true;
+    $(state.segmented ? "shotCastTools" : "singleCasting").scrollIntoView?.({block:"nearest"});
+    return toast(error.message, "err");
   }
   if (state.rewriteSource && payload.final_prompt.trim() && state.rewriteSource !== rewriteSource(payload)) {
     $("finalPromptDetails").open = true;
@@ -2183,6 +2197,7 @@ function init() {
     else removeCharacter();
   });
   $("btnClearTray").addEventListener("click", () => {
+    if (usingCharacter()) globalThis.studioPerformance?.restore();
     state.tray = [];
     if (usingCharacter()) removeCharacter();
     else renderTray();

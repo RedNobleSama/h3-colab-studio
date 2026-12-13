@@ -54,3 +54,25 @@
   #castControls { flex-wrap: wrap; }
   #costarSelect { flex-basis: 106px; }
 }
+
+.performance-tools:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin: 10px 0; }
+.performance-tools .btn-link:first-child { padding: 6px 10px; background: var(--tint); border-radius: 7px; }
+.performance-tools span { font-size: 12px; line-height: 1.7; }
+.performance-box:not([hidden]) { display: grid; gap: 9px; padding: 10px; border: 1px solid var(--border); border-radius: 9px; color: var(--text); background: var(--panel); }
+.performance-box small { font-size: 12px; font-weight: 400; color: var(--muted); line-height: 1.6; }
+.performance-top, .performance-pick { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.performance-top strong { font-size: 13px; font-weight: 550; }
+.performance-top select { width: auto; font-size: 13px; padding: 6px 7px; }
+.performance-pick label { display: flex; align-items: center; max-width: 100%; gap: 4px; font-size: 12px; padding: 6px 8px; background: var(--panel-2); border-radius: 6px; cursor: pointer; }
+.performance-pick label:has(:checked) { color: var(--primary); background: var(--tint); }
+.performance-pick input { margin: 0; }
+.performance-pick span { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; max-width: 10em; }
+.performance-row { display: grid; grid-template-columns: auto repeat(2, minmax(0,1fr)) auto; align-items: center; gap: 8px; font-size: 12px; }
+.performance-row input[type=text] { min-width: 0; font-size: 13px; padding: 8px; }
+.performance-row > span { color: var(--accent); }
+#singleCasting { margin-block: 0; }
+@media (max-width: 1050px) {
+  .performance-row { grid-template-columns: minmax(0,1fr) auto; }
+  .performance-row > button { grid-area: 1/2; }
+  .performance-row input { grid-column: 1/-1; }
+}

@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
-from . import batch, clips, jobs
+from . import batch, clips, jobs, performance, storyboard
 from .rewriter import CHINESE_NAME, LABEL
 
 # MiniMax H3-Base-Ref2VA model card. Community workflows may differ, so
@@ -43,7 +43,7 @@ def _check_file(item: dict) -> None:
 
 
 def _take(req: dict, index: dict) -> dict:
-    _, chosen, _, source = jobs.resolve_video_inputs(req, include_tail=False, index=index)
+    tagged, chosen, _, source = jobs.resolve_video_inputs(req, include_tail=False, index=index)
     if source:
         _check_file(source)
         if req.get("engine") == "lite":
@@ -84,9 +84,32 @@ def _take(req: dict, index: dict) -> dict:
     peak = len(rows) + int(tail)
     if peak > MAX_FILES:
         warnings.append(f"同一段最多会用到 {peak} 份参考，建议减少 {peak - MAX_FILES} 份。")
-    return dict(references=rows, durations=durations, peak_files=peak, warnings=warnings,
-                extension=source["name"] if source else None,
-                tail_label=f"<Picture {len(chosen['image']) + 1}>" if tail else None)
+    result = dict(references=rows, durations=durations, peak_files=peak, warnings=warnings,
+                  extension=source["name"] if source else None,
+                  tail_label=f"<Picture {len(chosen['image']) + 1}>" if tail else None)
+    if "shot_cast" in req:
+        seconds = req.get("seconds")
+        if type(seconds) not in (float, int):
+            raise ValueError("请先核对时长。")
+        count = len(storyboard.plan_frames(seconds)) if req.get("segmented") else 1
+        scripts = req.get("segment_prompts") if count > 1 else [req.get("final_prompt") or tagged]
+        if not isinstance(scripts, list) or len(scripts) != count or not all(isinstance(p, str) for p in scripts):
+            raise ValueError("出场安排与分镜数量不符。")
+        people = sum(bool(a.get("character")) for a in chosen["image"])
+        shots = performance.plan(req["shot_cast"], count, people)
+        owners = performance.slots(chosen)
+        counts = {LABEL[k]: len(items) for k, items in chosen.items()}
+        result["shot_references"] = []
+        for i, shot in enumerate(shots):
+            storyboard.validate_references(scripts[i], i + 1, counts, continuing=bool(i or source))
+            performance.project(scripts[i], shot, owners, i)
+            performance.check_speech(scripts[i], shot, i)
+            mapping = performance.numbers(owners, shot)
+            result["shot_references"].append([
+                f"<{LABEL[k]} {n}>" for k, pool in chosen.items() for n in range(1, len(pool) + 1)
+                if k == "video" or n in mapping[LABEL[k]]
+            ])
+    return result
 
 
 def inspect(req: dict) -> dict:

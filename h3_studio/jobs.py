@@ -14,7 +14,8 @@ from typing import Any, BinaryIO
 
 from PIL import Image, UnidentifiedImageError
 
-from . import action_logic, action_repair, cast, continuity, direction, enhance, lora_jobs, media, post_drafts, projects, sd, sequence, storyboard, transfers
+from . import (action_logic, action_repair, cast, continuity, direction, enhance, lora_jobs, media, performance,
+               post_drafts, projects, sd, sequence, storyboard, transfers)
 from .comfy_client import COMFY, MONITOR, ComfyError, PromptRejected, verify_prompt_row
 from .config import (
     ASSETS_PATH,
@@ -486,7 +487,7 @@ def _segmented(req: dict[str, Any]) -> bool:
 def prompt_config(cfg: dict, req: dict, *, draft: bool = False) -> dict:
     """Resolve selected media from trusted library kinds before confirming the destination."""
     kind = req.get("kind") if draft else None
-    if kind in ("negative", "trigger", "retake", "action"):
+    if kind in ("negative", "trigger", "retake", "action", "casting"):
         return cfg
     mode = req.get("mode", "ref")
     vision = kind in ("profile", "appearance", "caption") or mode == "frames"
@@ -537,6 +538,16 @@ def run_rewrite(req: dict[str, Any]) -> dict[str, Any]:
     if not tagged.strip():
         raise ValueError("请先输入视频描述。")
     duration = clamp_video_seconds(req.get("seconds", 10))
+    if "shot_cast" in req:
+        people = sum(bool(item.get("character")) for item in chosen["image"])
+        shot = performance.plan(req["shot_cast"], 1, people)[0]
+        owners = performance.slots(chosen)
+        performance.project(tagged, shot, owners, 0)
+        performance.check_speech(tagged, shot, 0)
+        result = rewrite_video_prompt(cfg, tagged, chosen, task, duration, extend_src, on_camera=shot, **logic)
+        performance.project(result["prompt"], shot, owners, 0)
+        performance.check_speech(result["prompt"], shot, 0)
+        return result
     return rewrite_video_prompt(cfg, tagged, chosen, task, duration, extend_src, **logic)
 
 
@@ -660,7 +671,8 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
     engine = req.get("engine", "enhanced")  # "enhanced" | "lite"
     if mode == "ref" and "segment_prompts" not in req and MENTION_RE.search(str(req.get("final_prompt") or "")):
         raise ValueError("请在主描述中用 @ 选择素材，最终提示词请使用 <Picture 1>、<Video 1>、<Audio 1> 等模型编号。")
-    tagged, chosen, task, extend_src = resolve_video_inputs(req, include_tail=not segmented and not policy)
+    journal = segmented or bool(policy) or "shot_cast" in req
+    tagged, chosen, task, extend_src = resolve_video_inputs(req, include_tail=not journal)
 
     if extend_src and engine == "lite":
         raise ValueError("视频延伸需要 Enhanced 引擎（Motion Context 节点），请切换为 SelfLift 增强引擎。")
@@ -670,11 +682,11 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
         if not tagged.strip():
             raise ValueError("请输入提示词。")
         # A journalled single extension extracts the source frame only at submission.
-        numbered = dict(chosen, image=[*chosen["image"], {}]) if policy and extend_src else chosen
+        numbered = dict(chosen, image=[*chosen["image"], {}]) if journal and extend_src else chosen
         final_prompt = raw_video_prompt(tagged, task, seconds, numbered, extend_src)
     if not segmented:
         final_prompt = with_character_reference(final_prompt, chosen)
-    if not segmented and not policy:
+    if not journal:
         if trial_for is not None and "shot_actions" in req:
             logic["action_note"] = action_logic.shot_actions(req, 1)[0]
         cue = action_logic.analyze(final_prompt, logic, logic.get("action_note", ""))["cue"]
@@ -687,11 +699,13 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
             break
     size = video_dims(str(req.get("aspect", "16:9")), str(req.get("resolution", "540p")), auto_size)
 
-    if segmented or policy:
+    if journal:
         job = sequence.create_job(req, cfg, colab_url, tagged, chosen, task, extend_src, seconds, size,
                                   single_prompt=None if segmented else final_prompt)
         if batch:
             job["video_batch_id"], job["video_index"], job["video_count"] = batch
+        if trial_for is not None:
+            job["trial_for"] = trial_for
         if req.get("review_on_warning") or req.get("review_on_unchecked"):
             job["review_on_warning"] = True
         if req.get("review_on_unchecked"):
@@ -1595,8 +1609,9 @@ def _download_worker(job_id: str) -> None:
         with file_lock(TMP_DIR / f".transfer-{job_id}.lock", blocking=False) as acquired:
             if not acquired:
                 return  # Another process owns this transfer.
-            job = _get_job(job_id)
-            if job["status"] not in LOCAL_STATES:
+            # The refresh snapshot may predate a terminal transition and deletion.
+            job = next((j for j in _read_jobs() if j["id"] == job_id), None)
+            if job is None or job["status"] not in LOCAL_STATES:
                 return
             if job.get("segmented"):
                 with transfers.track(TMP_DIR, job_id):

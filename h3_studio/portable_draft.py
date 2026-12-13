@@ -5,7 +5,7 @@ import json
 import math
 import re
 
-from . import action_logic, cast, config, sd, storyboard
+from . import action_logic, cast, config, performance, sd, storyboard
 from .portable_assets import asset_id
 
 _VIDEO_MODES = ("ref", "frames", "text")
@@ -13,7 +13,7 @@ _MODES = ("image", *_VIDEO_MODES)
 _FLAGS = {"videoAspectSelected", "segmented", "review", "reviewOnWarning", "reviewUnchecked", "longTake", "autoDirect", "actionLogic"}
 _FIELDS = _FLAGS | {
     "version", "mode", "media", "prompts", "values", "storyboard", "prompt",
-    "characterId", "coStarIds", "castRoles", "firstId", "lastId", "takeRefs", "promptRefs",
+    "characterId", "coStarIds", "castRoles", "singleCasting", "firstId", "lastId", "takeRefs", "promptRefs",
 }
 _ASPECTS = ("16:9", "9:16", "1:1", "4:3", "3:4", "21:9", "auto")
 _OPTIONS = {
@@ -95,16 +95,29 @@ def _bindings(draft):
                 yield _KINDS[label], slots, key
 
 
+def _performances(record, count):
+    ids = record.get("cast_ids")
+    if not isinstance(ids, list) or not 1 <= len(ids) <= 3:
+        raise ValueError("项目分镜缺少出场人物编号。")
+    bound = [asset_id(aid) for aid in ids if aid != ""]
+    if len(set(bound)) != len(bound):
+        raise ValueError("项目分镜中的出场人物编号重复。")
+    performance.plan(record.get("shot_cast"), count, len(ids))
+
+
 def _check_storyboard(board):
     if board is None:
         return
-    _fields(board, {"segments", "source", "shot_states", "intentional_repeats", "shot_actions"}, "分镜")
+    _fields(board, {"segments", "source", "shot_states", "intentional_repeats", "shot_actions",
+                    "cast_ids", "shot_cast"}, "分镜")
     segments = board.get("segments")
     if (not isinstance(segments, list) or not 1 <= len(segments) <= len(storyboard.plan_frames(config.MAX_VIDEO_SECONDS))
             or (board.get("source") is not None and not isinstance(board["source"], str))):
         raise ValueError("项目草稿中的分镜格式无效。")
     storyboard.shot_plan(board, len(segments))
     action_logic.shot_actions(board, len(segments))
+    if "shot_cast" in board or "cast_ids" in board:
+        _performances(board, len(segments))
     for segment in segments:
         _fields(segment, {"seconds", "prompt"}, "分镜内容")
         seconds = segment.get("seconds")
@@ -121,6 +134,9 @@ def collect(draft: dict) -> list[str]:
     _flags(draft, _FLAGS)
     _values(draft.get("values", {}))
     _check_storyboard(draft.get("storyboard"))
+    if "singleCasting" in draft:
+        _fields(draft["singleCasting"], {"cast_ids", "shot_cast"}, "单段出场安排")
+        _performances(draft["singleCasting"], 1)
     prompts = draft.get("prompts", {})
     _fields(prompts, {"video", "sdxl", "sd15", "ph3"}, "最终提示词")
     for item in prompts.values():
@@ -272,6 +288,11 @@ def remap(draft: dict, mapping: dict[str, str]) -> dict:
             result[key] = mapping[result[key]]
     if "coStarIds" in result:
         result["coStarIds"] = [mapping[aid] for aid in result["coStarIds"]]
+    # Historical assignments are never an authority to include another asset.
+    people = {draft.get("characterId"), *draft.get("coStarIds", [])}
+    for board in (result.get("storyboard"), result.get("singleCasting")):
+        if board and "cast_ids" in board:
+            board["cast_ids"] = [mapping[aid] if aid in people else "" for aid in board["cast_ids"]]
     if "prompt" in result:  # Minimal v1 API drafts can store their sole description at the root.
         editor = "image" if result["mode"] == "image" else "video"
         content = result.setdefault("media", {}).setdefault(editor, {})

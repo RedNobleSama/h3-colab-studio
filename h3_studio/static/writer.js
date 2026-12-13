@@ -10,7 +10,7 @@ globalThis.studioWriter = (() => {
     return {...rw, provider, [provider]: {...rw[provider], model}};
   }
   function needsVision(req) {
-    if (["negative", "trigger", "retake", "action"].includes(req.kind)) return false;
+    if (["negative", "trigger", "retake", "action", "casting"].includes(req.kind)) return false;
     if (["profile", "appearance", "caption"].includes(req.kind) || req.mode === "frames") return true;
     if (req.mode === "text") return false;
     return !!req.character_id || !!req.tray?.some(t =>
@@ -56,7 +56,7 @@ globalThis.studioWriter = (() => {
           destination(initial).title !== recipient.title) {
         throw new Error("内容或服务已变化，已保留你的修改。请重新生成提示词。");
       }
-      const plan = initial.kind === "action" && initial.segment_prompts;
+      const plan = initial.kind === "casting" || initial.kind === "action" && initial.segment_prompts;
       if (!plan && (typeof result.prompt !== "string" || !result.prompt.trim())) throw new Error("AI 没有返回可用的提示词，请重试。");
       apply(result);
     } catch (err) {
@@ -84,10 +84,11 @@ globalThis.studioWriter = (() => {
   }
 
   function disclose(req) {
+    if (req.kind === "casting") return "故事、分镜、时长、角色设定、外观要点、已有出场与台词及连续性要求（仅文字，不发图片或音频）";
     if (req.kind === "action" && req.segment_prompts) {
-      return "全部分镜文字、时长、已有动作要求和起止状态、连续性设置及有意重复的段号（仅文字，不发送素材）";
+      return "全部分镜文字、时长、出场与台词、已有动作要求和起止状态、连续性设置及有意重复的段号（仅文字，不发送素材）";
     }
-    if (req.kind === "action") return "当前使用的描述或分镜、已有全片动作要求（仅文字）";
+    if (req.kind === "action") return "当前使用的描述或分镜、个人动作、已有全片动作要求（仅文字）";
     const media = req.tray?.length || req.first_id || req.last_id;
     const extra = {batch: "和当前各行文字", segment: "、本段和相邻分镜、已填起止状态", shared: "和共用提示词",
       pair: req.final_prompt ? "、当前正向和负面词" : "和负面词", negative: "、正向和负面词"}[req.kind] || "";
@@ -165,7 +166,9 @@ globalThis.studioWriter = (() => {
       if (state.storyboard.source !== rewriteSource(req)) throw new Error("请先核对素材和连续镜头设置，或按当前时长重新分镜。");
       const edges = state.storyboard.shot_states?.slice(index, index + 2);
       const action = state.storyboard.shot_actions?.[index];
+      const shot = globalThis.studioPerformance?.fields().shot_cast?.[index];
       return {...req, index, text: input.value, previous: parts[index - 1]?.prompt || "", following: parts[index + 1]?.prompt || "",
+        ...(shot != null ? {shot_cast:[shot]} : {}),
         ...(action && req.action_logic !== false ? {action_note: action} : {}),
         ...(edges?.some(Boolean) ? {shot_states: edges} : {})};
     }, `第 ${index + 1} 段，保留其他段落`, ({prompt}) => {

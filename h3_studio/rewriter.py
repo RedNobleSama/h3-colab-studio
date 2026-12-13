@@ -271,17 +271,21 @@ def _remove_identity(line: str, current: list[str]) -> str:
     return "" if tail.startswith((_DETAILS, _ROLE, " For <Subject ")) else tail.lstrip()
 
 
-def with_character_reference(text: str, chosen: dict[str, list[dict[str, Any]]]) -> str:
+def with_character_reference(text: str, chosen: dict[str, list[dict[str, Any]]],
+                             *, active: set[int] | None = None) -> str:
     """Apply the same identity guidance to plain prompts and edited H3 sections."""
     if not chosen.get("image") or not chosen["image"][0].get("character"):
         return text
     people = [(i, item) for i, item in enumerate(chosen["image"], 1) if item.get("character")]
     shared = _co_leads(chosen["image"])
-    directions = [_character_direction(item, i, multiple=len(people) > 1, shared=shared) for i, item in people]
+    directions = [_character_direction(item, i, multiple=len(people) > 1, shared=shared) for i, item in people
+                  if active is None or i in active]
     # Older drafts and repeated edits may contain several separate generated
     # lines, including co-stars after a blank line or a user-written sentence.
     text = re.sub(r"(?im)^([ \t]*retention_analysis:)[ \t]*(?=\S)", r"\1\n", text, count=1)
     text = "".join(_remove_identity(line, directions) for line in text.splitlines(keepends=True))
+    if not directions:
+        return text
     section = re.search(r"(?im)^[ \t]*retention_analysis:[ \t]*\r?\n", text)
     pos = section.end() if section else 0
     return text[:pos] + "\n".join(directions) + "\n" + text[pos:]
@@ -489,24 +493,29 @@ def video_reference_parts(
     chosen: dict[str, list[dict[str, Any]]],
     *,
     h3_sections: bool = True,
+    vary_cast: bool = False,
+    active: set[int] | None = None,
 ) -> list[tuple[str, Any]]:
     """Label references once, preserving the order used by the ComfyUI graph."""
     side = int(rw.get("image_side", 768))
     parts: list[tuple[str, Any]] = []
     shared = _co_leads(chosen.get("image", []))
-    if shared:
+    if shared and active is None:
         text += ("\nTreat all co-leads as equal protagonists. Give each meaningful initiative and reactions "
                  "across the story. Respect explicit shot and dialogue assignments. Keep faces, outfits, "
                  "actions and speaking voices tied to their own reference numbers.\n")
     for kind in ("image", "video", "audio"):
         for idx, item in enumerate(chosen.get(kind, []), start=1):
+            if active is not None and item.get("cast_owner") and item["cast_owner"] not in active:
+                continue
             label = f"<{LABEL[kind]} {idx}>"
             text += f"{CHINESE_NAME[kind]}{idx} / reference {kind} {idx}: {label}."
             if kind == "image" and item.get("character"):
                 text += f" {_character_direction(item, idx, shared=shared)}\n"
                 if h3_sections:
+                    scope = "only in clips where this person appears" if vary_cast else "for every clip"
                     text += (f"Define this person as <Subject {idx}> in subject_definitions "
-                             f"and link them to <Picture {idx}> in retention_analysis for every clip. ")
+                             f"and link them to <Picture {idx}> in retention_analysis {scope}. ")
                 text += "The portrait does not prescribe a starting frame.\n"
             local_path = Path(item["local_path"])
             if kind == "image" and local_path.is_file():
@@ -535,6 +544,7 @@ def rewrite_video_prompt(
     *,
     action_logic: bool = True,
     action_notes: str = "",
+    on_camera: list | None = None,
 ) -> dict[str, Any]:
     logic = actions.options({"action_logic": action_logic, "action_notes": action_notes})
     rw = cfg["rewriter"]
@@ -583,13 +593,20 @@ def rewrite_video_prompt(
 
     if logic.get("action_notes"):
         text += f"action_notes: {logic['action_notes']}\n"
-    parts = video_reference_parts(rw, text, chosen)
+    if on_camera is not None:
+        text += "On-camera assignments: " + json.dumps(on_camera, ensure_ascii=False) + "\n"
+    active = None if on_camera is None else {row["subject"] for row in on_camera}
+    parts = video_reference_parts(rw, text, chosen, active=active)
 
     if task == "Ref2VA":
         system = SYSTEM_REF + get_guide_text("ref")
     else:
         system = SYSTEM_BASE.format(task=task) + get_guide_text("base")
     system += actions.instructions(logic)
+    if on_camera is not None:
+        system += ("\nUse only the specified performers, in order. An empty cast means an empty cutaway. "
+                   "Keep original reference numbers even if there are gaps. Keep spoken words and speakers "
+                   "exact. Do not repeat separately assigned lines.")
 
     t0 = time.time()
     if provider == "openai":

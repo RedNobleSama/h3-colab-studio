@@ -141,7 +141,8 @@ def video_prompts(req: dict[str, Any]) -> list[str]:
         not isinstance(text, str) or not text.strip() for text in prompts
     ):
         raise ValueError("请提供 2–8 条独立视频描述。")
-    if req.get("mode") not in ("ref", "text", "frames") or req.get("segmented") or req.get("review") or "segment_prompts" in req:
+    if (req.get("mode") not in ("ref", "text", "frames") or req.get("segmented") or req.get("review")
+            or "segment_prompts" in req or "shot_cast" in req):
         raise ValueError("独立视频批量模式不支持自动分段和逐段审核。")
     return [text.strip() for text in prompts]
 

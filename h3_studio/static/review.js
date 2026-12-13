@@ -362,6 +362,7 @@
         button: writeRetake,
         read: () => ({
           kind: "retake", original: take.prompt, text: prompt.value,
+          ...(job.shot_cast?.[index] != null ? {shot_cast:[job.shot_cast[index]]} : {}),
           seconds: job.segments[Number(segment.value)].seconds, ...neighbors,
           ...(job.long_take ? { long_take: true } : {}),
           ...(job.continuity_notes ? { continuity_notes: job.continuity_notes } : {}),
@@ -399,7 +400,8 @@
       const check = globalThis.studioContinuity?.check(take, index, job, true) ?? take.continuity?.warning;
       warning.textContent = [edges?.some(Boolean) && "起点 · " + (edges[0] || "随画面") +
         " → 终点 · " + (edges[1] || "随画面"), job.action_notes && "全片动作要求 · " + job.action_notes,
-        take.action_note && "本段要求 · " + take.action_note, check].filter(Boolean).join("　");
+        take.action_note && "本段要求 · " + take.action_note,
+        job.shot_cast && "出场 · " + studioPerformance.describe(job.shot_cast[index]), check].filter(Boolean).join("　");
       warning.classList?.toggle("muted", !!take.continuity?.available && !take.continuity.warning);
       warning.hidden = !warning.textContent;
       const observation = field("observation");

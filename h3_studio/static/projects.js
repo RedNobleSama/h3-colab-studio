@@ -24,6 +24,7 @@ globalThis.studioProjects = (() => {
       values,
       characterId: state.characterId, coStarIds: state.coStarIds,
       ...(state.castRoles ? {castRoles:state.castRoles} : {}),
+      ...globalThis.studioPerformance?.snapshot(),
       takeRefs: state.takeRefs, promptRefs: state.promptRefs,
       firstId: state.firstId, lastId: state.lastId, videoAspectSelected: state.videoAspectSelected,
       segmented: state.segmented, review: $("reviewInput").checked, storyboard: state.storyboard,
@@ -101,6 +102,7 @@ globalThis.studioProjects = (() => {
     state.characterId = exists(data.characterId) ? data.characterId : null;
     state.coStarIds = state.characterId ? (data.coStarIds || []).filter(exists) : [];
     state.castRoles = rolesFor(castIds(), [data.characterId, ...(data.coStarIds || [])], data.castRoles || null);
+    globalThis.studioPerformance?.restore(data.singleCasting);
     state.firstId = exists(data.firstId) ? data.firstId : null;
     state.lastId = exists(data.lastId) ? data.lastId : null;
     state.videoAspectSelected = !!data.videoAspectSelected;

@@ -498,6 +498,11 @@
           <span class="muted" id="rewriteStatus" role="status">选用外部 AI 优化描述，也可以直接生成。</span>
         </div>
 
+        <details class="panel-drawer" id="singleCasting" hidden>
+          <summary>出场与台词<span>按人分配动作和对白</span></summary>
+          <div id="singleCastTools" class="performance-tools"></div>
+          <div id="singlePerformance" class="performance-box"></div>
+        </details>
         <details class="final-prompt-details" id="finalPromptDetails">
           <summary>
             <span id="finalPromptLabel">最终送出提示词（可手动微调，留空则使用上方描述）</span>
@@ -525,6 +530,7 @@
             <button id="keepStoryboard" class="btn-link">保留分镜并应用当前设置</button>
           </div>
           <div class="muted" id="shotSummary" role="status"></div>
+          <div id="shotCastTools" class="performance-tools" hidden></div>
           <div class="action-tools" id="shotActionTools">
             <button class="btn-link" id="fillActionPlan">AI 补齐动作与起止状态</button>
             <span class="muted">只填空白，保留已有分镜</span>
@@ -1366,6 +1372,7 @@
   <script src="/static/packages.js"></script>
   <script src="/static/projects.js"></script>
   <script src="/static/cast.js"></script>
+  <script src="/static/performance.js"></script>
   <script src="/static/training.js"></script>
   <script src="/static/portraits.js"></script>
   <script src="/static/review.js"></script>

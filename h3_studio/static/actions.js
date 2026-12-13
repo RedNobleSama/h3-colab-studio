@@ -27,8 +27,14 @@ globalThis.studioActions = (() => {
   }
   function prompts(payload) {
     if (payload.prompts) return payload.prompts;
-    if (payload.segment_prompts) return payload.segment_prompts;
-    return [payload.final_prompt?.trim() || payload.prompt?.trim() || ""];
+    const parts = payload.segment_prompts || [payload.final_prompt?.trim() || payload.prompt?.trim() || ""];
+    return parts.map((text, i) => {
+      const moves = payload.shot_cast?.[i]?.map(p => p.action).filter(Boolean);
+      if (!moves?.length || !text.trim()) return text;
+      const sound = text.search(/^[ \t]*(?:overall_soundscape|non_diegetic_music)[ \t]*:/im);
+      const end = sound < 0 ? text.length : sound;
+      return text.slice(0,end) + "\n" + moves.join(" ") + "\n" + text.slice(end);
+    });
   }
   function current() {
     const payload = collectRequestPayload();
@@ -41,7 +47,7 @@ globalThis.studioActions = (() => {
       const beats = storyBeats(payload.prompt, count);
       if (beats.length === count) payload.segment_prompts = beats;
     }
-    const list = prompts(payload);
+    const list = prompts({...payload, ...globalThis.studioPerformance?.fields()});
     if (list.some(p => !p.trim())) throw new Error("请先写下视频内容，补齐每一段的动作。");
     return {prompts: list, action_notes: payload.action_notes, shot_actions: payload.shot_actions};
   }
@@ -122,7 +128,7 @@ globalThis.studioActions = (() => {
       throw new Error("动作和起止状态已填满。请先清空想重新补充的字段。");
     }
     return {kind:"action", segment_prompts, seconds:payload.seconds, action_notes:payload.action_notes,
-      ...continuityFields(), ...plan};
+      ...continuityFields(), ...plan, ...globalThis.studioPerformance?.fields()};
   }
   function put(input, value) {
     input.value = value;

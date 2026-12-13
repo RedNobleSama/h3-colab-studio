@@ -95,10 +95,11 @@ globalThis.studioFlow = (() => {
   function trial(payload) {
     if (!payload.segmented || !["ref", "text"].includes(payload.mode) || payload.tray?.some(t => t.extend)) return null;
     const {segmented, segment_prompts, review, review_on_warning, review_on_unchecked, long_take, continuity_notes,
-      shot_states, intentional_repeats, shot_actions,
+      shot_states, intentional_repeats, shot_actions, shot_cast,
       auto_direct, director_consent, action_review_consent, ...short} = payload;
     return {...short, seconds: 4, trial_for: payload.seconds,
       ...(shot_actions?.[0] ? {shot_actions: [shot_actions[0]]} : {}),
+      ...(shot_cast?.[0] != null ? {shot_cast: [shot_cast[0]]} : {}),
       final_prompt: segment_prompts?.[0] || payload.final_prompt || ""};
   }
   function materials(payload, report) {
@@ -107,6 +108,7 @@ globalThis.studioFlow = (() => {
       const lines = take.references.map(ref => [ref.label, ref.role, ref.name].filter(Boolean).join(" · "));
       if (take.extension) lines.push("接续原片 · " + take.extension);
       if (take.tail_label) lines.push(take.tail_label + " · 自动接入上一段末帧");
+      if (take.shot_references) lines.push("这里显示全片编号。各段只上传出场者的绑定素材，按段重新编号。上一段的衔接画面仍会保留。");
       return lines;
     }
     const name = id => state.assets.find(a => a.id === id)?.name || "素材已移除";
@@ -174,6 +176,13 @@ globalThis.studioFlow = (() => {
         row.append(edge);
       }
       if (payload.intentional_repeats?.includes(i + 1)) row.append(el("div", "已标记有意重复，仍检查画面。"));
+      if (payload.shot_cast) {
+        const cast = el("div", "出场 · " + studioPerformance.describe(payload.shot_cast[i]));
+        cast.className = "plan-edge";
+        row.append(cast);
+        const labels = report?.takes?.[0]?.shot_references?.[i];
+        if (labels) row.append(el("small", "原素材编号 · " + (labels.join("  ") || "无独立参考")));
+      }
       row.append(document.createTextNode(prompt || "尚未填写"));
       if (payload.shot_actions?.[i]) row.append(el("div", "本段要求 · " + payload.shot_actions[i]));
       const action = actions[i] || actions[0];
@@ -193,7 +202,7 @@ globalThis.studioFlow = (() => {
       : "同种子对照 · 第一张只用底模，第二张加上 LoRA。"));
     $("planShots").replaceChildren(...rows);
     $("planPreviewHint").textContent = preview
-      ? "试拍使用" + (payload.segment_prompts ? "首段描述" : "共用描述") +
+      ? "试拍使用" + (payload.segment_prompts ? "首段描述" : "共用描述") + (payload.shot_cast ? "和首段出场安排" : "") +
         "，单独生成 4 秒，不附带长片起止状态，不调用 AI 导演或自动检查。不会续拍或覆盖分镜。之后正式拍摄需另生成 " + count + " 段。" : "";
     $("planPreview").hidden = !preview;
     $("planSubmit").textContent = isImage ? "生成 " + count + " 张" : "正式拍摄 " + payload.seconds + " 秒";
@@ -221,7 +230,7 @@ globalThis.studioFlow = (() => {
     });
   }
   async function choose(payload) {
-    const stamp = () => JSON.stringify([collectRequestPayload(), state.storyboard, state.projectId,
+    const stamp = () => JSON.stringify([collectRequestPayload(), state.storyboard, globalThis.studioPerformance?.snapshot(), state.projectId,
       $("colabUrlInput").value.trim(), $("autoDirectInput").checked, globalThis.studioAutoActions?.mode()]);
     const before = stamp();
     let chosen;

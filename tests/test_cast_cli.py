@@ -86,6 +86,28 @@ class TestCastCLI(StudioTestCase):
             self.invoke("rewrite", "--character-id", "lead", "--co-lead-id", "lead", "--prompt", "test", expected=1)
             self.assertEqual(rewrite.call_count, 1)
 
+    def test_short_and_segmented_performer_preflight_and_ai_storyboard(self):
+        path, board = config.DATA_DIR / "roles.json", config.DATA_DIR / "story.json"
+        base = ("video", "--mode", "ref", "--character-id", "lead", "--co-lead-id", "a")
+        path.write_text('[[{"subject": 2}]]', encoding="utf-8")
+        opts = ("--shot-cast", str(path), "--check-only")
+        take = json.loads(self.invoke(*base, *opts, "--prompt", "读信"))["takes"][0]
+        self.assertEqual(take["shot_references"], [["<Picture 2>"]])
+        board.write_text('["one", "two"]', encoding="utf-8")
+        long = (*base, "--seconds", "20")
+        self.invoke(*long, *opts, "--segment-prompts", str(board), expected=1)
+        shots = [[dict(subject=1), dict(subject=2)], []]
+        path.write_text(json.dumps(shots), encoding="utf-8")
+        take = json.loads(self.invoke(*long, *opts, "--segment-prompts", str(board)))["takes"][0]
+        self.assertEqual(take["shot_references"], [["<Picture 1>", "<Picture 2>"], []])
+        response = dict(provider="gemini", seconds_used=1, shot_cast=shots, segments=[{"prompt":"a"}, {"prompt":"b"}])
+        video = dict(id="clip", width=480, height=480, seconds=20, task="Ref2VA", seed=1)
+        with (patch.object(cli, "run_rewrite", return_value=response),
+              patch.object(cli, "submit_video_job", return_value=video) as submit,
+              patch.object(cli, "_finish", return_value=0)):
+            self.invoke(*long, "--segmented", "--rewrite", "--prompt", "走进书店")
+            self.assertEqual(submit.call_args.args[0]["shot_cast"], shots)
+
     def test_resume_stops_at_review_without_monitoring_or_queueing(self):
         job = dict(id="series", segmented=True, status="review", segment_index=1, segments=[{}, {}])
         config.save_json(config.JOBS_PATH, [job])

@@ -36,6 +36,12 @@ class TestImageDownload(StudioTestCase):
         transfer.start()
         self.addCleanup(transfer.stop)
 
+    def test_late_worker_after_job_deleted_does_not_download_or_recreate_it(self):
+        config.save_json(config.JOBS_PATH, [])
+        jobs._download_worker(self.job["id"])
+        self.remote.download_view.assert_not_called()
+        self.assertFalse(jobs.list_jobs())
+
     def test_invalid_success_response_then_retry_downloads_same_candidate(self):
         self.payload = b"<html>temporary worker error</html>"
         with self.assertLogs(jobs.logger, level="WARNING"):

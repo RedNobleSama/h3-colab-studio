@@ -102,6 +102,8 @@ def reserve(policy: dict, index: int) -> dict:
 def _context(job: dict, index: int) -> dict:
     take = job["segments"][index]
     context = {"prompt": take["prompt"]}
+    if job.get("shot_cast") and job["shot_cast"][index] is not None:
+        context["on_camera"] = job["shot_cast"][index]
     for key in ("action_notes", "continuity_notes"):
         if job.get(key):
             context[key] = job[key]

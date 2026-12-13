@@ -75,6 +75,8 @@ def _selection(job_id: str, req: dict) -> _Selection:
         if take.get("action_note"):
             context["action_note"] = take["action_note"]
         context["prompt"] = take["prompt"]
+        if job.get("shot_cast") and job["shot_cast"][index] is not None:
+            context["on_camera"] = job["shot_cast"][index]
     else:
         # Never send any part of the user's source video with a new extension.
         allowed = job.get("clip_file") if job.get("extend") else job.get("local_file")

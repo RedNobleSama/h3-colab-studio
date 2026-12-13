@@ -8,6 +8,7 @@ globalThis.studioReferences = (() => {
   function selection(p) {
     const {mode, engine, segmented, tray, character_id, co_star_ids, cast_roles, expected_cast} = p;
     return JSON.stringify({mode, engine, segmented, tray, character_id, co_star_ids, cast_roles, expected_cast,
+      ...(p.shot_cast ? {shot_cast:p.shot_cast, seconds:p.seconds, segment_prompts:p.segment_prompts, final_prompt:p.final_prompt} : {}),
       ...(p.prompts ? {prompts: p.prompts} : {prompt: p.prompt})});
   }
 
@@ -92,7 +93,7 @@ globalThis.studioReferences = (() => {
     pending = true;
     try {
       const body = selection(payload);
-      const current = () => JSON.stringify([collectRequestPayload(), state.storyboard, state.projectId,
+      const current = () => JSON.stringify([collectRequestPayload(), state.storyboard, globalThis.studioPerformance?.snapshot(), state.projectId,
         payload.prompts && lines(), $("colabUrlInput").value.trim(), $("autoDirectInput").checked]);
       const before = current();
       const report = await api("/api/references/check", {method: "POST", body});

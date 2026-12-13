@@ -10,7 +10,7 @@ from typing import Any
 
 from PIL import Image
 
-from . import action_logic as actions, rewriter
+from . import action_logic as actions, performance, rewriter
 from .config import FPS, MAX_VIDEO_SECONDS
 
 FRAME_TASKS = ("I2VA", "L2VA", "FL2VA")
@@ -173,13 +173,17 @@ def validate_references(prompt: str, index: int, refs: dict[str, int], *, contin
             raise ValueError(f"第 {index} 段引用了不存在的素材 <{label} {number}>，请检查分镜和素材顺序。")
 
 
-def _parse_storyboard(raw: str, schedule: list[dict[str, Any]], refs: dict[str, int], *, logic: bool = True) -> dict:
+def _parse_storyboard(raw: str, schedule: list[dict[str, Any]], refs: dict[str, int], *, logic: bool = True,
+                      people: int = 0, owners: dict | None = None, story: str = "") -> dict:
     fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", raw.strip(), re.I | re.S)
     try:
         result = json.loads(fenced.group(1) if fenced else raw)
     except json.JSONDecodeError as exc:
         raise ValueError("AI 分镜返回的 JSON 不完整或格式错误，请重试或提高模型输出长度。") from exc
-    if (not isinstance(result, dict) or set(result) - {"segments", "shot_states", "shot_actions"}
+    allowed = {"segments", "shot_states", "shot_actions"}
+    if people:
+        allowed.add("shot_cast")
+    if (not isinstance(result, dict) or set(result) - allowed
             or not isinstance(result.get("segments"), list)):
         raise ValueError("AI 分镜必须返回包含 segments 数组的 JSON 对象。")
     items = result["segments"]
@@ -210,6 +214,12 @@ def _parse_storyboard(raw: str, schedule: list[dict[str, Any]], refs: dict[str, 
                 plan["shot_actions"] = notes
         except ValueError:
             plan["action_warning"] = "AI 的动作要求格式有误，已保留分镜，拍摄时仍会加入本机动作提示。"
+    if people and "shot_cast" in result:
+        shots = performance.plan(result["shot_cast"], len(segments), people, generated=True)
+        performance.validate_suggestion(shots, [s["prompt"] for s in segments], owners, story)
+        plan["shot_cast"] = shots
+    elif people:
+        plan["cast_warning"] = "AI 未返回出场表。可点「AI 分配戏份」补充，或逐段指定。"
     return {"segments": segments, **plan}
 
 
@@ -272,6 +282,8 @@ def rewrite_storyboard(
     if provider not in ("gemini", "openai"):
         raise ValueError(f"不支持的改写后端：{provider}")
     system = _SYSTEM + continuity_instructions(options)
+    actors = [a for a in chosen.get("image", []) if a.get("character")]
+    people = len(actors) if len(actors) > 1 or any(a.get("cast_role") for a in actors) else 0
     if action_logic:
         system = system.replace('"shot_states" and "segments"', '"shot_states", "shot_actions" and "segments"', 1)
         system += actions.instructions(logic) + """
@@ -280,15 +292,22 @@ For N clips also give N shot_actions as single-line Simplified Chinese strings u
 one per clip, outside segments. Name the concrete object, intended contact or destination and visible
 result of this clip only. Use an empty string for no interaction. No dialogue or numbered labels.
 """
+    if people:
+        system = system.replace('and "segments"', ', "shot_cast" and "segments"', 1)
+        system += performance.INSTRUCTIONS + """
+Keep the speaker and exact <d> line in the matching shot and copy the same words, without
+language or markup tags, to that person's dialogue field. These are two records of ONE utterance.
+"""
     if task in FRAME_TASKS:
         system += FRAME_RULES
         parts = frame_parts(rw, text, chosen, task)
     else:
-        parts = rewriter.video_reference_parts(rw, text, chosen)
+        parts = rewriter.video_reference_parts(rw, text, chosen, vary_cast=bool(people))
     call = rewriter._call_openai if provider == "openai" else rewriter._call_gemini
     started = time.monotonic()
     raw = call(rw[provider], rw, system, parts)
     return {
         "task": task, "provider": provider, "seconds_used": round(time.monotonic() - started, 1),
-        **_parse_storyboard(raw, schedule, refs, logic=action_logic),
+        **_parse_storyboard(raw, schedule, refs, logic=action_logic, people=people,
+                            owners=performance.slots(chosen), story=tagged_text),
     }

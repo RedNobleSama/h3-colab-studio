@@ -182,6 +182,8 @@ def suggest_next(job: dict[str, Any], cfg: dict[str, Any], *,
     if automatic and len(images) != 3:
         raise ValueError("无法获取完整的三帧剪辑点画面。")
     options = storyboard.continuity_options(job)
+    if job.get("shot_cast"):
+        options["preceding_cast"], options["next_cast"] = job["shot_cast"][index:index + 2]
     if job.get("shot_states"):
         options["next_start"], options["next_end"] = job["shot_states"][index + 1:index + 3]
     if job.get("action_logic"):
@@ -204,6 +206,10 @@ def suggest_next(job: dict[str, Any], cfg: dict[str, Any], *,
         before_send()
     try:
         system = _SYSTEM + ("\n" + storyboard.continuity_instructions(options) if options else "")
+        if job.get("shot_cast"):
+            system += ("\nFollow next_cast exactly, including assigned actions, entrances and speakers. "
+                       "A null cast is unrestricted, [] means an empty scene. The renderer adds assigned "
+                       "lines separately. Do not copy them into the draft or add absent people.")
         if job.get("action_logic"):
             system += action_logic.instructions(job)
             system += ("Prefer the observed object locations and ownership at the cut over preceding_action. "
