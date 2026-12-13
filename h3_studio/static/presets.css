@@ -1,0 +1,25 @@
+.tray-header { flex-wrap: wrap; gap: 6px; }
+#trayTitle { margin-right: auto; }
+#openCastPresets { color: var(--primary); }
+.studio-dialog.preset-dialog { width: min(520px, 94vw); font-size: 13px; }
+.preset-dialog[open] { display: flex; flex-direction: column; }
+.preset-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 16px 18px; overflow-y: auto; }
+.preset-body p { line-height: 1.55; margin: 0; overflow-wrap: anywhere; }
+.preset-body select, .preset-body input { min-width: 0; font-size: 13px; }
+.preset-save { padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-2); display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); }
+.preset-tools { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+.preset-tools input { flex: 1; }
+.preset-item { display: flex; align-items: center; gap: 10px; padding: 6px 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.preset-item img, .preset-item > span { width: 42px; height: 42px; object-fit: cover; border-radius: 7px; flex: none; }
+.preset-item > span { display: grid; place-content: center; color: var(--muted); background: var(--panel-2); font-size: 12px; }
+.preset-item small { display: block; color: var(--muted); margin-top: 4px; }
+#castPresetStatus:not(.post-error) { color: var(--primary); }
+#castPresetStatus:empty, #castPresetPreview:empty { display: none; }
+#castPresetDelete { color: #fca5a5; margin-right: auto; }
+.preset-dialog button:disabled { opacity: .55; cursor: default; }
+.preset-dialog .modal-footer { flex-wrap: wrap; }
+@media (max-width: 540px) {
+  .preset-dialog .modal-footer, .preset-body { padding: 12px; gap: 6px; }
+  .preset-dialog .btn { font-size: 12px; padding: 10px 7px; }
+  .preset-dialog .btn-link { padding-block: 8px; }
+}

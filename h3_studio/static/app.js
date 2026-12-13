@@ -502,6 +502,7 @@ async function updateProfile(remove = false) {
 }
 
 function renderTray() {
+  globalThis.studioPresets?.refresh();
   syncTakeReferences();
   syncPromptReferences();
   globalThis.studioUI?.refresh();
@@ -2009,6 +2010,7 @@ function init() {
   globalThis.studioEnhance?.init();
   globalThis.studioReferences?.init();
   globalThis.studioCast?.init();
+  globalThis.studioPresets?.init();
   globalThis.studioTraining?.init();
   globalThis.studioPortraits?.init();
   $("forgetToken").addEventListener("click", async () => {

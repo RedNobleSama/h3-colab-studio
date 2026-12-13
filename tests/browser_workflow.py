@@ -13,6 +13,7 @@ from http.server import ThreadingHTTPServer
 from urllib.parse import urlparse
 
 from playwright.sync_api import expect, sync_playwright
+from PIL import Image
 
 from h3_studio import config, edit_queue, jobs, media, recovery, rewriter, server
 from tests import test_character_pipeline as fixture
@@ -157,6 +158,61 @@ class BrowserWorkflow(unittest.TestCase):
         get("#historyReset").click()
         expect(get(".job-card")).to_have_count(50)
         self.assertNotIn("/api/jobs", calls)
+        self.assertFalse(self.errors + self.outside)
+
+    def test_reuse_cast_scene_across_projects_on_mobile(self):
+        ids = {}
+        for name, color in (("小岚", "blue"), ("店员", "white"), ("花店", "green")):
+            path = config.DATA_DIR / (name + ".png")
+            Image.new("RGB", (96, 120), color).save(path)
+            ids[name] = jobs.add_asset_file(path)["id"]
+        jobs.set_character_profile(ids["小岚"], "小岚", "蓝外套")
+        jobs.set_character_profile(ids["店员"], "店员", "白围裙")
+        jobs.set_scene(ids["花店"], "花店")
+        page = self.open(390)
+        get = page.locator
+        get('button[data-pane="library"]').click()
+        get(".asset-card").filter(has_text="小岚").locator(".asset-character").click()
+        get("#costarSelect").select_option(ids["店员"])
+        get("#addCostar").click()
+        get('button[data-pane="library"]').click()
+        get(".asset-card").filter(has_text="花店").locator(".asset-thumb").click()
+        get("#openCastPresets").click()
+        get("#castPresetName").fill("买花")
+        get("#castPresetSave").click()
+        expect(get("#castPresetPreview")).to_contain_text("主角 · 小岚")
+        expect(get("#castPresetPreview")).to_contain_text("配角 1 · 店员")
+        expect(get("#castPresetPreview")).to_contain_text("场景 · 花店")
+        self.assertFalse(get("#castPresets").evaluate("d => d.scrollWidth > d.clientWidth + 2"))
+        get('#castPresets [data-dismiss]').click()
+        other = self.open(390)
+        get = other.locator
+        get('button[data-pane="library"]').click()
+        get(".asset-card").filter(has_text="花店").locator(".asset-thumb").click()
+        get("#promptInput").fill("推开 @图片1 的门。")
+        get("#openCastPresets").click()
+        expect(get("#castPresetPreview")).to_contain_text("配角 1")
+        jobs.set_character_profile(ids["小岚"], "小岚", "蓝色长外套")
+        get("#castPresetApply").click()
+        expect(get("#castPresetStatus")).to_contain_text("预览后人物档案或素材已变化")
+        get("#castPresetRefresh").click()
+        expect(get("#castPresetStatus")).to_contain_text("最新内容")
+        expect(get("#castPresetPreview")).to_contain_text("蓝色长外套")
+        get("#castPresetApply").click()
+        expect(get("#characterDescription")).to_have_text("蓝色长外套")
+        expect(get("#promptInput")).to_have_value("推开 @图片3 的门。")
+        get("#openCastPresets").click()
+        get("#castPresetUpdate").click()
+        expect(get("#castPresetStatus")).to_contain_text("已保存")
+        get("#castPresetDelete").click()
+        expect(get("#castPresetApply")).to_be_disabled()
+        get('#castPresets [data-dismiss]').click()
+        expect(get("#characterTitle")).to_have_text("小岚")
+        get("#btnGenerate").click()
+        expect(get("#planMaterials")).to_contain_text("配角 1")
+        expect(get("#planMaterials")).to_contain_text("花店.png")
+        get("#planBack").click()
+        self.assertFalse(self.worker.prompts)
         self.assertFalse(self.errors + self.outside)
 
     def test_recovery_across_tabs(self):

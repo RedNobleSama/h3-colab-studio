@@ -14,6 +14,7 @@
   <link rel="stylesheet" href="/static/references.css" />
   <link rel="stylesheet" href="/static/editing.css" />
   <link rel="stylesheet" href="/static/flow.css" />
+  <link rel="stylesheet" href="/static/presets.css" />
 </head>
 <body>
   <header class="topbar">
@@ -250,6 +251,7 @@
         <div class="tray-box" id="trayBox">
           <div class="tray-header">
             <span id="trayTitle">已选素材</span>
+            <button class="btn-link" id="openCastPresets" aria-haspopup="dialog">常用组合</button>
             <button class="btn-link hidden" id="checkRefs">核对素材</button>
             <button class="btn-link" id="btnClearTray">清空</button>
           </div>
@@ -1135,6 +1137,36 @@
     </div>
   </div>
 
+  <dialog id="castPresets" class="studio-dialog preset-dialog" aria-labelledby="castPresetTitle">
+    <div class="modal-header">
+      <h3 id="castPresetTitle">常用组合</h3>
+      <button class="btn-icon" data-dismiss aria-label="关闭常用组合">×</button>
+    </div>
+    <div class="preset-body">
+      <p class="muted">把同一组人物和场景用于其他故事。只在本机保存素材的引用和顺序。</p>
+      <section class="preset-save">
+        <strong>当前选择</strong>
+        <p class="muted" id="castCurrent"></p>
+        <div class="preset-tools">
+          <input id="castPresetName" aria-label="新组合名称" maxlength="48" placeholder="例如 小岚与花店">
+          <button class="btn btn-secondary btn-sm" id="castPresetSave">存为新组合</button>
+        </div>
+      </section>
+      <div class="preset-tools">
+        <strong>已保存</strong>
+        <button id="castPresetRefresh" class="btn-link">刷新</button>
+      </div>
+      <select id="castPresetList" aria-label="选择已保存的组合"></select>
+      <div id="castPresetPreview"></div>
+      <p class="muted" id="castPresetNote">载入会替换已选素材，保留故事和分镜。写有 @ 编号时，请在生成前核对实际引用。</p>
+      <p id="castPresetStatus" role="status"></p>
+    </div>
+    <div class="modal-footer">
+      <button id="castPresetDelete" class="btn-link">删除组合</button>
+      <button id="castPresetUpdate" class="btn btn-secondary btn-sm">用当前选择更新</button>
+      <button id="castPresetApply" class="btn btn-primary btn-sm">载入组合</button>
+    </div>
+  </dialog>
   <div class="toast-container" id="toasts" role="status"></div>
   <script src="/static/recovery.js"></script>
   <script src="/static/continuity.js"></script>
@@ -1155,6 +1187,7 @@
   <script src="/static/writer.js"></script>
   <script src="/static/references.js"></script>
   <script src="/static/history.js"></script>
+  <script src="/static/presets.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>
