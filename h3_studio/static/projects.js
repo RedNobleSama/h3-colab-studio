@@ -4,7 +4,8 @@ globalThis.studioProjects = (() => {
   const fields = [
     "engineInput", "fastInput", "intensityInput", "secondsNumberInput", "aspectInput", "resInput", "seedInput",
     "imgEngineInput", "imgAspectInput", "imgSizeInput", "imgSeedInput", "sdStepsInput", "sdCfgInput",
-    "sdDenoiseInput", "sdNegativeInput", "sdCheckpointInput", "sdLora", "sdLoraWeight", "videoTakes", "continuityNotes",
+    "sdDenoiseInput", "sdNegativeInput", "sdCheckpointInput", "sdLora", "sdLoraWeight", "sdStyleLora",
+    "sdStyleLoraWeight", "videoTakes", "continuityNotes",
   ];
   let revision, blank, baseline, lastCache, busy = false;
   const note = msg => { $("projectStatus").textContent = msg; };
@@ -15,9 +16,11 @@ globalThis.studioProjects = (() => {
     media[mediaKind()] = {prompt: $("promptInput").value, tray: state.tray};
     const prompts = Object.fromEntries(promptDrafts);
     prompts[promptContext] = {text: $("finalPromptInput").value, source: state.rewriteSource};
+    const values = Object.fromEntries(fields.map(key => [key, $(key).value]));
+    if (values.imgEngineInput === "ph3" || !values.sdLora) values.sdStyleLora = "";
     return {
       version: 1, mode: state.mode, media, prompts,
-      values: Object.fromEntries(fields.map(key => [key, $(key).value])),
+      values,
       characterId: state.characterId, coStarIds: state.coStarIds,
       takeRefs: state.takeRefs, promptRefs: state.promptRefs,
       firstId: state.firstId, lastId: state.lastId, videoAspectSelected: state.videoAspectSelected,
@@ -78,6 +81,7 @@ globalThis.studioProjects = (() => {
     // Clear both menus before applying a saved model, even when the family hasn't changed.
     $("sdCheckpointInput").dataset.engine = "";
     $("sdLora").dataset.engine = "";
+    $("sdStyleLora").dataset.engine = "";
     $("sdCountInput").value = "1";
     $("writePair").checked = false;
     $("sdBatchNotice").textContent = "";
@@ -117,11 +121,11 @@ globalThis.studioProjects = (() => {
     syncSecondsUI(values.secondsNumberInput);
     updateEngineUI();
     setMode(data.mode);
-    for (const key of ["sdCheckpointInput", "sdLora"]) {
+    for (const key of ["sdCheckpointInput", "sdLora", "sdStyleLora"]) {
       $(key).dataset.engine = imageEngine();
       globalThis.studioCast.modelOption($(key), values[key]);
     }
-    $("sdLoraWeightParam").classList.toggle("hidden", !usingSD() || !$("sdLora").value);
+    globalThis.studioCast.syncLoras();
     setStoryboard(data.storyboard?.segments || null, data.storyboard?.source, data.storyboard);
     updateWordCount();
     bind(id, rev);

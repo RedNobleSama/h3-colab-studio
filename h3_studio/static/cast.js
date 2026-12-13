@@ -13,13 +13,26 @@ globalThis.studioCast = (() => {
     select.value = name;
   }
   function loras(caps) {
-    const input = $("sdLora"), prior = input.value;
     const other = imageEngine() === "sdxl" ? "sd15/" : "sdxl/";
     const items = (caps?.sd_loras || []).filter(n => !n.toLowerCase().startsWith(other));
-    choices(input, items.length ? "不加载" : "未发现可用 LoRA", items.map(id => ({id, label:id})));
-    if (input.dataset.engine === imageEngine() && prior) modelOption(input, prior);
-    input.dataset.engine = imageEngine();
-    $("sdLoraWeightParam").classList.toggle("hidden", !input.value);
+    for (const id of ["sdLora", "sdStyleLora"]) {
+      const input = $(id), prior = input.value;
+      const empty = id === "sdLora" ? "不加载" : "不叠加";
+      choices(input, items.length ? empty : "未发现可用 LoRA", items.map(id => ({id, label:id})));
+      if (input.dataset.engine === imageEngine() && prior) modelOption(input, prior);
+      input.dataset.engine = imageEngine();
+    }
+    syncLoras();
+  }
+  function syncLoras() {
+    const first = $("sdLora").value, second = $("sdStyleLora");
+    if (!first) second.value = "";
+    const hide = !usingSD() || !first;
+    $("sdLoraWeightParam").classList.toggle("hidden", hide);
+    $("sdStyleLoraParam").classList.toggle("hidden", hide);
+    $("sdStyleLoraWeightParam").classList.toggle("hidden", hide || !second.value);
+    for (const opt of second.options) opt.disabled = !!first && opt.value === first;
+    updateImageCount();
   }
   function recipe(job) {
     if (!confirm("将这张图的模型、提示词、种子与底图载入生图编辑区？会替换该编辑区当前草稿，不会提交。")) return;
@@ -34,11 +47,14 @@ globalThis.studioCast = (() => {
       imgAspectInput:job.aspect, imgSeedInput:job.seed, sdCfgInput:job.cfg, sdStepsInput:job.steps,
       sdNegativeInput:job.negative_prompt || "", promptInput:job.prompt || "", finalPromptInput:final,
       sdCountInput:1, sdDenoiseInput:job.task === "I2I" ? job.denoise : 0.7, sdLoraWeight:job.lora_strength ?? 1,
+      sdStyleLoraWeight:job.style_lora_strength ?? 0.5,
     })) $(key).value = value;
     modelOption($("sdCheckpointInput"), job.checkpoint);
     $("sdLora").value = "";
     modelOption($("sdLora"), job.lora_name);
-    $("sdLoraWeightParam").classList.toggle("hidden", !job.lora_name);
+    $("sdStyleLora").value = "";
+    modelOption($("sdStyleLora"), job.style_lora_name);
+    syncLoras();
     $("finalPromptDetails").open = !!final;
     state.rewriteSource = final ? rewriteSource(collectRequestPayload()) : null;
     updateWordCount();
@@ -189,7 +205,11 @@ globalThis.studioCast = (() => {
       if (id && state.coStarIds.length < 2 && !castIds().includes(id)) setMode("ref", state.characterId, [...state.coStarIds, id]);
     };
     $("costarSelect").onchange = () => { $("addCostar").disabled = !$("costarSelect").value; };
-    $("sdLora").onchange = () => $("sdLoraWeightParam").classList.toggle("hidden", !$("sdLora").value);
+    $("sdLora").onchange = () => {
+      if ($("sdStyleLora").value === $("sdLora").value) $("sdStyleLora").value = "";
+      syncLoras();
+    };
+    $("sdStyleLora").onchange = syncLoras;
   }
-  return {init, render, edit, links, sceneButton, loras, modelOption};
+  return {init, render, edit, links, sceneButton, loras, syncLoras, modelOption};
 })();

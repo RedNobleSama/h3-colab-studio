@@ -2082,6 +2082,34 @@ test("SD LoRA 只列兼容模型，提交保留强度 0，切换算力清空旧�
   assert.equal($("sdLoraWeightParam").classList.hidden, true);
 });
 
+test("对照必须选择非零 LoRA，隐藏风格和切换底模后不带旧权重", async () => {
+  const {ctx, $, setUrl} = await studio({workspace: true});
+  setUrl("https://worker.invalid");
+  ctx.setMode("image");
+  chooseImageEngine($, "sdxl");
+  ctx.studioCast.loras({sd_loras:["lead.safetensors", "ink.safetensors"]});
+  $("sdCountInput").value = "compare";
+  $("sdCountInput").onchange();
+  assert.match(ctx.sdInputError(ctx.collectRequestPayload()), /LoRA/);
+  $("sdLora").value = "lead.safetensors";
+  $("sdLora").onchange();
+  $("sdStyleLora").value = "ink.safetensors";
+  $("sdStyleLora").onchange();
+  $("sdStyleLoraWeight").value = "0";
+  assert.match(ctx.sdInputError(ctx.collectRequestPayload()), /不能为 0/);
+  $("sdStyleLoraWeight").value = "0.35";
+  const payload = ctx.collectRequestPayload();
+  assert.equal(payload.count, 2);
+  assert.equal(payload.compare_loras, true);
+  assert.equal(payload.style_lora_strength, .35);
+  $("sdLora").value = "";
+  $("sdLora").onchange();
+  assert.equal($("sdStyleLora").value, "");
+  assert.equal($("sdStyleLoraWeightParam").classList.hidden, true);
+  chooseImageEngine($, "sd15");
+  assert.equal(ctx.collectRequestPayload().style_lora_name, undefined);
+});
+
 test("30 秒示例完全离线，未连接时显示连接引导，替换示例可取消", async () => {
   const { ctx, $, calls, state } = await studio();
   $("exampleStory").click();

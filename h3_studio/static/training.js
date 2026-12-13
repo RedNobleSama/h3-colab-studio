@@ -269,9 +269,12 @@ globalThis.studioTraining = (() => {
     $("finalPromptDetails").open = false;
     $("sdCountInput").value = "1";
     $("sdLoraWeight").value = "0.7";
+    $("sdStyleLora").value = "";
+    $("sdStyleLoraWeight").value = "0.5";
     globalThis.studioCast.modelOption($("sdCheckpointInput"), job.checkpoint);
     globalThis.studioCast.modelOption($("sdLora"), job.lora_name);
     $("sdLoraWeightParam").classList.remove("hidden");
+    globalThis.studioCast.syncLoras?.();
     updateWordCount();
     updateImageCount();
     renderTray();

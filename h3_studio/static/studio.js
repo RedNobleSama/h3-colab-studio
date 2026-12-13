@@ -86,7 +86,8 @@ globalThis.studioUI = (() => {
     const director = $("autoDirectInput").checked && "AI 导演";
     const options = state.segmented ? [review, shot, director] : [];
     $("submitSummary").textContent = img
-      ? [IMAGE_ENGINES[imageEngine()].label, format, usingSD() ? `${$("sdCountInput").value || 1} 张` : $("imgSizeInput").value].join(" · ")
+      ? [IMAGE_ENGINES[imageEngine()].label, format, usingSD() ?
+        ($("sdCountInput").value === "compare" ? "同种子对照 2 张" : `${$("sdCountInput").value || 1} 张`) : $("imgSizeInput").value].join(" · ")
       : [`${seconds} 秒`, format, $("resInput").value, ...options].filter(Boolean).join(" · ");
     if (state.segmented) {
       $("reviewHint").textContent = $("reviewInput").checked ? "每段完成后暂停，可核对画面、重拍或确认继续。"

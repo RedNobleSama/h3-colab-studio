@@ -14,7 +14,7 @@ from typing import Any
 
 from PIL import Image
 
-from . import (__version__, direction, drafts, enhance, jobs, lora_jobs, portable_videos, postprocess, project_package, projects,
+from . import (__version__, batch, direction, drafts, enhance, jobs, lora_jobs, portable_videos, postprocess, project_package, projects,
                reference_check, rewriter, sd, storyboard)
 from .comfy_client import COMFY, MONITOR
 from .config import FPS, OUTPUTS_DIR, PROJECT_ROOT, load_config, save_config
@@ -491,7 +491,8 @@ def _cmd_image(args: argparse.Namespace) -> int:
     engine = _image_engine(args)
     label = sd.LABELS.get(engine, "P-H3-Image")
     req: dict[str, Any] = {"mode": "image", "engine": engine, "aspect": args.aspect, "seed": args.seed}
-    sd_keys = ("checkpoint", "negative_prompt", "steps", "cfg", "denoise", "lora_name", "lora_strength")
+    sd_keys = ("checkpoint", "negative_prompt", "steps", "cfg", "denoise", "lora_name", "lora_strength",
+               "style_lora_name", "style_lora_strength")
     params = {key: getattr(args, key) for key in sd_keys if getattr(args, key) is not None}
     if engine in sd.SD_ENGINES:
         if args.size is not None:
@@ -503,6 +504,13 @@ def _cmd_image(args: argparse.Namespace) -> int:
             flags = ", ".join("--" + key.replace("_", "-") for key in params)
             raise ValueError(f"{flags} 仅适用于 --engine sdxl 或 sd15。")
         req["image_size"] = args.size or "1.3K"
+    if args.compare_loras:
+        sd.comparison_prefix(req)
+        if args.out:
+            raise ValueError("同种子对照会保存两张图，请省略单文件选项 --out。")
+        if args.seed >= 2**53:
+            raise ValueError("同种子对照的种子不能超过 9007199254740991。")
+        req.update(compare_loras=True, count=2)
     req["prompt"] = Path(args.prompt_file).read_text(encoding="utf-8") if args.prompt_file else args.prompt
     req["tray"] = [{"id": add_asset_file(Path(p))["id"]} for p in (args.image or [])]
     if args.rewrite:
@@ -511,6 +519,24 @@ def _cmd_image(args: argparse.Namespace) -> int:
         req["final_prompt"] = rw["prompt"]
         print(f"改写完成 ({rw['provider']}, {rw['seconds_used']}s)", flush=True)
 
+    if args.compare_loras:
+        if args.url is not None:
+            req["colab_url"] = args.url
+        print(f"将向 Colab {label} 提交同种子对照，生成 2 张图片。", flush=True)
+        result = batch.submit_images(req)
+        if args.url:
+            try:
+                save_config({"colab_url": result["job"]["colab_url"]})
+            except OSError:
+                print("对照已提交，保存默认 Colab 地址失败。", file=sys.stderr)
+        for job in result["jobs"]:
+            print(f"已入队 {job['lora_variant']} job_id={job['id']} seed={job['seed']}", flush=True)
+        if result.get("batch_error"):
+            print(result["batch_error"], file=sys.stderr)
+        _monitor(result["job"])
+        for job in result["jobs"]:
+            _finish(job, args)
+        return int(bool(result.get("batch_error")))
     print(f"提交至 Colab {label}...", flush=True)
     job = _submit(req, args.url)
     print(f"已入队 job_id={job['id']} ({job['task']}, {job['width']}x{job['height']}, seed={job['seed']})", flush=True)
@@ -854,6 +880,9 @@ def build_parser() -> argparse.ArgumentParser:
     sd_args.add_argument("--checkpoint", help="Colab models/checkpoints 下的 .safetensors 相对路径")
     sd_args.add_argument("--lora-name", help="Colab models/loras 下的 SD LoRA 相对路径（.safetensors）")
     sd_args.add_argument("--lora-strength", type=float, help="模型和 CLIP 的 LoRA 强度（-2 至 2，默认 1）")
+    sd_args.add_argument("--style-lora-name", help="在第一项 LoRA 后叠加的风格 LoRA，相同模型系列")
+    sd_args.add_argument("--style-lora-strength", type=float, help="风格 LoRA 强度（-2 至 2，默认 0.5）")
+    sd_args.add_argument("--compare-loras", action="store_true", help="同种子生成 2 张，对照最后一个 LoRA 的效果")
     sd_args.add_argument("--negative-prompt", help="反向提示词（默认留空）")
     sd_args.add_argument("--steps", type=int, help="采样步数（1–100，默认 25）")
     sd_args.add_argument("--cfg", type=float, help="提示词引导强度（0–30，默认 7）")

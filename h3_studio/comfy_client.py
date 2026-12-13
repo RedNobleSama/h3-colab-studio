@@ -285,10 +285,12 @@ class ComfyClient:
                 "或将完整模型放入 ComfyUI/models/checkpoints 后重新检测。"
             )
 
-    def ensure_sd_lora(self, url: str, name: str) -> None:
+    def ensure_sd_lora(self, url: str, name: str, *additional: str) -> None:
         catalog = self.request_json(url, "/object_info/LoraLoader", timeout=20)
-        if not isinstance(catalog, dict) or name not in _sd_loras(catalog):
-            raise ComfyError("当前 Colab 缺少该 SD LoRA 或 LoraLoader 节点。请检查 models/loras 后重新连接。")
+        choices = _sd_loras(catalog) if isinstance(catalog, dict) else []
+        for filename in (name, *additional):
+            if filename not in choices:
+                raise ComfyError(f"当前 Colab 缺少 SD LoRA「{filename}」或 LoraLoader 节点。请检查 models/loras 后重新连接。")
 
     def upload_file(self, url: str, local_path: Path, remote_name: str | None = None, force: bool = False) -> str:
         """Upload an image, video, or audio file to ComfyUI's input directory via /upload/image."""

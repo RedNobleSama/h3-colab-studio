@@ -131,7 +131,10 @@ class LocalComfyHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urllib.parse.urlparse(self.path)
         if url.path.startswith("/object_info"):
-            self.respond({**h3_catalog(), **catalog(self.server.models, combo=True)})
+            info = {**h3_catalog(), **catalog(self.server.models, combo=True)}
+            if getattr(self.server, "loras", None):
+                info["LoraLoader"] = {"input": {"required": {"lora_name": [self.server.loras]}}}
+            self.respond(info)
         elif url.path == "/system_stats":
             self.respond({"devices": [{"name": "Offline test"}]})
         elif url.path == "/queue":

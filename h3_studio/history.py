@@ -17,7 +17,8 @@ _CARD = """
 id mode status engine task project_id project_name created local_file clip_file
 worker_seconds width height seconds seed character_id character_name co_star_ids
 batch_id batch_index batch_count video_batch_id video_index video_count
-trial_for view_label view_caption checkpoint lora_name name trigger image_count
+trial_for view_label view_caption checkpoint lora_name lora_strength style_lora_name style_lora_strength lora_variant
+name trigger image_count
 steps rank drive_saved backup segmented segment_index long_take review_on_warning
 review_on_unchecked review review_revision review_reason auto_direct director_target
 pause_after_retake stop_after_segment parent_id retake_from retake_only match_next

@@ -24,6 +24,7 @@ class TestPortableAssets(unittest.TestCase):
                          sd_recipe=recipe(task="I2I", denoise=0.65, steps=25, seed=0, cfg=7.5, aspect="3:4",
                                           tray=[dict(id="base", remote_name="secret")],
                                           lora_name="sdxl/衣服.safetensors", lora_strength=0.5,
+                                          style_lora_name="sdxl/水墨.safetensors", style_lora_strength=.35,
                                           sampler=sd.SAMPLER, scheduler=sd.SCHEDULER,
                                           prompt="主角走到窗前\n回头", final_prompt="portrait", negative_prompt="blur",
                                           settings={"token": "secret"}, width=896, height=1152))
@@ -31,6 +32,8 @@ class TestPortableAssets(unittest.TestCase):
         self.assertNotIn("secret", json.dumps(result))
         self.assertEqual(set(result), {"id", "kind", "name", "scene_name", "character_profile", "sd_recipe"})
         self.assertEqual(result["sd_recipe"]["tray"], [{"id": "base"}])
+        self.assertEqual(result["sd_recipe"]["style_lora_strength"], .35)
+        self.assertEqual(result["sd_recipe"]["style_lora_name"], "sdxl/水墨.safetensors")
         self.assertEqual(result["sd_recipe"]["prompt"], original["sd_recipe"]["prompt"])
         self.assertEqual(result, portable_assets.describe(result))
         result["character_profile"]["views"].clear()

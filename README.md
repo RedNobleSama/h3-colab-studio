@@ -233,7 +233,9 @@ python3 -m pip install -e .  # 首次使用时安装依赖
 
 **自定义模型**。把包含模型、CLIP 和 VAE 的 SDXL 或 SD 1.5 单文件 `.safetensors` 放入 Colab 的 `/content/ComfyUI/models/checkpoints/`，点击「连接检测」刷新下拉列表。请自行选择匹配的模型系列，文件清单无法识别任意自定义模型的架构。LoRA、独立 VAE 或单独的 UNet 权重不能直接当作 checkpoint 使用。标准工作流使用 ComfyUI 的[文生图](https://docs.comfy.org/tutorials/basic/text-to-image)和[图生图](https://docs.comfy.org/tutorials/basic/image-to-image)节点。
 
-**SD LoRA**。在 Colab ② 完成后，将一个与所选基础模型匹配的 `.safetensors` 文件上传到 `/content/ComfyUI/models/loras/sdxl/` 或 `/content/ComfyUI/models/loras/sd15/`。点击 **连接检测** 刷新列表，在生图面板选择 **SD LoRA**。文生图和图生图均支持单个 LoRA，强度范围 −2 到 2，默认 1，同时作用于模型与 CLIP。已知 H3 权重会被过滤，目录与引擎不匹配会被拒绝。自定义权重的真实架构仍需根据发布者说明确认。
+**SD LoRA** 支持在文生图和图生图中依次加载两项权重。完成 Colab ② 后，把同系列的 `.safetensors` 上传到 `/content/ComfyUI/models/loras/sdxl/` 或 `/content/ComfyUI/models/loras/sd15/`。点击 **连接检测** 刷新列表。在生图高级设置里先选 **SD LoRA**，例如人物权重，再按需选 **叠加风格 LoRA**。只用风格时放在第一项。两项强度分别默认 1 和 0.5，均可在 −2 到 2 之间调整，同时作用于模型和 CLIP。两项须选不同文件。已知 H3 权重会被过滤，目录与引擎不匹配会被拒绝。自定义权重的真实架构仍需根据发布者说明确认。
+
+想看风格对人物的影响，在 **候选图片数量** 选 **2 张 · 同种子对照 LoRA**。两张共用底模、提示词、底图和种子，随机种子也只抽取一次。第一张关闭最后一项，第二张使用完整设置。只选一项时，第一张仅用底模。最后一项强度不能为 0。提交前会检查两项文件，确认后会分别排队并使用两次 GPU。任务中点 **对比本组** 可看两张图和权重，再点 **用作人物参考**。在人物档案点 **载入这张图的 SD 参数** 会恢复所选图的实际配方，数量回到 1 张。项目包只包含参数和素材，不包含模型文件。
 
 **显存与依赖**。SD 与 H3 共用一条队列。显存紧张时，可在队列空闲后点 **释放显存**。也可在 **设置** 中勾选 **切换模型且队列空闲时自动释放显存**（默认关闭）。系统根据本地记录识别同一地址的引擎或 checkpoint 切换，仅在远端确认没有运行中或排队任务时请求卸载。若显存仍不足，尝试 SD 1.5、Lite 视频、480p、缩短时长或更大的 GPU。把鼠标悬停在缺少依赖的能力标签上可查看具体名称。节点缺失时检查 ① 的安装日志，模型缺失时检查 ② 的选项、文件路径和剩余磁盘。运行时回收后，本地任务和已下载成品仍保留，新运行时需要重新准备模型。
 
@@ -588,6 +590,11 @@ python3 colab/smoke_worker.py --require seedvr2 --require rife
 ```bash
 ./h3 image --engine sdxl --lora-name sdxl/style.safetensors --lora-strength 0.7 \
   --prompt "A coastal lighthouse in watercolor, pale morning sky" --out styled.png
+
+# 同种子生成两张，保存在本机成品目录。省略 --compare-loras 可只生成叠加后的图。
+./h3 image --engine sdxl --lora-name sdxl/lead.safetensors --lora-strength 0.7 \
+  --style-lora-name sdxl/ink.safetensors --style-lora-strength 0.35 --compare-loras \
+  --prompt "Adult traveler, blue jacket, morning light" --seed 123
 ```
 
 ### 从素材库训练 SD 人物 LoRA

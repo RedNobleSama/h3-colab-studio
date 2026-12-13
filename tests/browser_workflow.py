@@ -160,6 +160,43 @@ class BrowserWorkflow(unittest.TestCase):
         self.assertNotIn("/api/jobs", calls)
         self.assertFalse(self.errors + self.outside)
 
+    def test_dual_loras_same_seed_and_reuse_on_mobile(self):
+        lead, style = self.worker.loras = ["sdxl/lead.safetensors", "sdxl/ink.safetensors"]
+        page = self.open(390)
+        get = page.locator
+        get('[data-start="person"]').click()
+        get("#promptInput").fill("adult traveler, forest, blue jacket")
+        get("#sdCountInput").select_option("compare")
+        expect(get("#sdCountHint")).to_contain_text("选一项")
+        get("#imageAdvanced summary").first.click()
+        get("#sdLora").select_option(lead)
+        get("#sdLoraWeight").fill("0.7")
+        get("#sdStyleLora").select_option(style)
+        get("#sdStyleLoraWeight").fill("0.35")
+        expect(get("#sdCountHint")).to_contain_text("叠加风格")
+        get("#btnGenerate").click()
+        expect(get("#planBudget")).to_contain_text("GPU 生成 2 次")
+        expect(get("#planShots")).to_contain_text(style + " × 0.35")
+        expect(get("#planShots")).to_contain_text("同种子对照")
+        self.assertEqual(len(self.worker.prompts), 0)
+        get("#planSubmit").click()
+        get(".job-card").first.get_by_text("对比本组").click()
+        expect(get("#batchTitle")).to_contain_text("2/2")
+        cards = get("#batchCandidates .candidate")
+        expect(cards.first).to_contain_text("仅第一项")
+        expect(cards.nth(1)).to_contain_text(style + " × 0.35")
+        cards.nth(1).get_by_role("button").click()
+        expect(get("#characterReference")).to_be_visible()
+        get("#btnEditCharacter").click()
+        get("#reuseRecipe").click()
+        expect(get("#sdLora")).to_have_value(lead)
+        expect(get("#sdStyleLora")).to_have_value(style)
+        expect(get("#sdStyleLoraWeight")).to_have_value("0.35")
+        expect(get("#sdCountInput")).to_have_value("1")
+        self.assertEqual(len(self.worker.prompts), 2)
+        self.assertEqual(len({p["prompt"]["isamp"]["inputs"]["seed"] for p in self.worker.prompts.values()}), 1)
+        self.assertFalse(self.errors or self.outside, (self.errors, self.outside))
+
     def test_reuse_cast_scene_across_projects_on_mobile(self):
         ids = {}
         for name, color in (("小岚", "blue"), ("店员", "white"), ("花店", "green")):

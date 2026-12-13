@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import random
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 from . import jobs, sd
@@ -28,6 +29,12 @@ def submit_images(req: dict[str, Any]) -> dict[str, Any]:
     count = req.get("count", 1)
     if type(count) is not int or not 1 <= count <= 4:
         raise ValueError("生图数量须为 1 到 4 之间的整数。")
+    if type(req.get("compare_loras", False)) is not bool:
+        raise ValueError("请检查同种子对照选项。")
+    if req.get("compare_loras"):
+        if count != 2:
+            raise ValueError("同种子对照必须明确选择生成 2 张图片。")
+        return _compare_loras(req)
     if count == 1:
         return {"job": jobs.submit_image_job(req)}
     if req.get("engine") not in sd.SD_ENGINES:
@@ -36,6 +43,29 @@ def submit_images(req: dict[str, Any]) -> dict[str, Any]:
     params = req.copy()
     params.pop("count")
     return _submit_candidates([dict(params, seed=seed) for seed in _seeds(req.get("seed", -1), count)])
+
+
+def _compare_loras(req: dict) -> dict:
+    prefix = sd.comparison_prefix(req)
+    seed = _seeds(req.get("seed", -1), 1)[0]
+    # Prepare both graphs from the same checkpoint, resolved prompt and (if supplied)
+    # uploaded image. A missing adapter must stop the pair before even the control is queued.
+    full, graph = jobs.prepare_image_job(dict(req, seed=seed))
+    control = full.copy()
+    del control[prefix + "lora_name"], control[prefix + "lora_strength"]
+    control["lora_variant"] = "primary" if prefix else "base"
+    full["lora_variant"] = "stack" if prefix else "primary"
+    baseline, _ = jobs.build_sd_image_workflow(
+        full["final_prompt"], (full["width"], full["height"]), control,
+        source_image=full["refs"][0] if full["refs"] else None, seed=seed)
+
+    def submit(batch, _url):
+        group, number, count = batch
+        item, workflow = (control, baseline) if number == 1 else (full, graph)
+        item.update(batch_id=group, batch_index=number, batch_count=count)
+        return jobs._queue_single(item, workflow, jobs.COMFY)
+
+    return _image_group(2, submit)
 
 
 _VIEWS = {
@@ -74,15 +104,21 @@ def submit_views(req: dict[str, Any]) -> dict[str, Any]:
 
 
 def _submit_candidates(requests: list[dict[str, Any]]) -> dict[str, Any]:
+    def submit(batch, url):
+        params = requests[batch[1] - 1]
+        if url:
+            params["colab_url"] = url
+        return jobs.submit_image_job(params, batch=batch)
+
+    return _image_group(len(requests), submit)
+
+
+def _image_group(count: int, submit: Callable) -> dict:
     batch_id = uuid.uuid4().hex
-    count = len(requests)
     submitted = []
-    for i, params in enumerate(requests, 1):
-        if submitted:
-            # Keep all members of the batch on the first worker.
-            params["colab_url"] = submitted[0]["colab_url"]
+    for i in range(1, count + 1):
         try:
-            job = jobs.submit_image_job(params, batch=(batch_id, i, count))
+            job = submit((batch_id, i, count), submitted[0]["colab_url"] if submitted else None)
         except Exception:
             if not submitted:
                 raise

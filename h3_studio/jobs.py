@@ -777,7 +777,8 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
     return _queue_single(job, wf, COMFY)
 
 
-def submit_image_job(req: dict[str, Any], *, batch: tuple[str, int, int] | None = None) -> dict[str, Any]:
+def prepare_image_job(req: dict[str, Any]) -> tuple[dict, dict]:
+    """Check the entire stack and upload the optional source once before any image submission."""
     if _segmented(req) or "segment_prompts" in req:
         raise ValueError("图片任务不支持分段生成。")
     cfg = load_config()
@@ -802,9 +803,9 @@ def submit_image_job(req: dict[str, Any], *, batch: tuple[str, int, int] | None 
         size = sd.image_dims(engine, aspect, first_size)
         COMFY.ensure_sd_checkpoint(colab_url, params["checkpoint"])
         if params.get("lora_name"):
-            COMFY.ensure_sd_lora(colab_url, params["lora_name"])
+            COMFY.ensure_sd_lora(colab_url, *(params[key] for key in ("lora_name", "style_lora_name") if key in params))
     else:
-        if req.get("lora_name") or "lora_strength" in req:
+        if req.get("lora_name") or req.get("style_lora_name") or "lora_strength" in req or "style_lora_strength" in req:
             raise ValueError("可选 LoRA 仅支持 SDXL 或 SD 1.5。")
         size = image_dims(aspect, str(req.get("image_size", "1.3K")), first_size)
 
@@ -838,10 +839,15 @@ def submit_image_job(req: dict[str, Any], *, batch: tuple[str, int, int] | None 
         "refs": [r["remote_name"] for r in refs],
     }
     job.update(project)
+    return job, wf
+
+
+def submit_image_job(req: dict[str, Any], *, batch: tuple[str, int, int] | None = None) -> dict[str, Any]:
+    job, wf = prepare_image_job(req)
     if batch:
         job["batch_id"], job["batch_index"], job["batch_count"] = batch
         caption = req.get("view_caption")
-        if is_sd and refs and isinstance(caption, str) and 1 <= len(caption) <= 300:
+        if job["engine"] in sd.SD_ENGINES and job["refs"] and isinstance(caption, str) and 1 <= len(caption) <= 300:
             job["view_caption"] = caption
             label = req.get("view_label")
             if isinstance(label, str) and 1 <= len(label) <= 20:
@@ -1914,7 +1920,8 @@ def _existing_image_asset(job_id: str, label: str, src: Path) -> dict[str, Any] 
 
 
 SD_RECIPE_FIELDS = (
-    "engine", "checkpoint", "lora_name", "lora_strength", "sampler", "scheduler", "steps",
+    "engine", "checkpoint", "lora_name", "lora_strength", "style_lora_name", "style_lora_strength",
+    "sampler", "scheduler", "steps",
     "cfg", "denoise", "task", "aspect", "seed", "negative_prompt", "final_prompt", "prompt",
     "width", "height", "view_caption",
 )

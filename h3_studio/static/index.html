@@ -436,6 +436,7 @@
               <option value="2">2 张</option>
               <option value="3">3 张</option>
               <option value="4">4 张</option>
+              <option value="compare">2 张 · 同种子对照 LoRA</option>
             </select>
           </label>
           <label class="param hidden" id="sdDenoiseParam">
@@ -518,11 +519,17 @@
               <select id="sdCheckpointInput" aria-describedby="sdCheckpointHint"></select>
             </label>
             <div class="muted" id="sdCheckpointHint" role="status"></div>
-            <label class="param hidden" id="sdLoraParam">SD LoRA（可选）
+            <label class="param hidden" id="sdLoraParam">SD LoRA（人物或风格，可选）
               <select id="sdLora"><option value="">不加载</option></select>
             </label>
             <label class="param hidden" id="sdLoraWeightParam">LoRA 强度（−2 到 2）
               <input type="number" min="-2" max="2" step="0.05" value="1" id="sdLoraWeight" />
+            </label>
+            <label class="param hidden" id="sdStyleLoraParam">叠加风格 LoRA（可选）
+              <select id="sdStyleLora"><option value="">不叠加</option></select>
+            </label>
+            <label class="param hidden" id="sdStyleLoraWeightParam">风格强度（−2 到 2）
+              <input type="number" min="-2" max="2" step="0.05" value="0.5" id="sdStyleLoraWeight" />
             </label>
             <label class="param">
               <span>随机种子 (-1 随机)</span>

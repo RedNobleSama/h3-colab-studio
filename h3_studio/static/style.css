@@ -994,6 +994,13 @@ textarea {
   color: var(--muted);
 }
 
+.candidate-settings {
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.6;
+  padding: 10px 12px 0;
+}
+
 .candidate-footer {
   display: flex;
   gap: 8px;

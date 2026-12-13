@@ -71,6 +71,42 @@ def _number(value: Any, label: str, low: float, high: float) -> float:
     return float(value)
 
 
+def adapters(req: dict[str, Any], engine: str) -> dict[str, Any]:
+    """Preserve the original single-adapter fields. An optional second adapter runs last."""
+    result = {}
+    for prefix, label in (("", "LoRA"), ("style_", "风格 LoRA")):
+        file_key, weight_key = prefix + "lora_name", prefix + "lora_strength"
+        name = req.get(file_key, "")
+        if name == "":
+            if weight_key in req:
+                raise ValueError(f"请先选择一项 SD {label}。")
+            continue
+        if not valid_lora(name):
+            raise ValueError(f"请选择 models/loras 中适用于 SD 的 {label} .safetensors 文件。")
+        family = name.split("/", 1)[0].lower()
+        if family in SD_ENGINES and family != engine:
+            raise ValueError(f"该 {label} 位于 {LABELS[family]} 目录，请切换到对应的生图引擎。")
+        if prefix and "lora_name" not in result:
+            raise ValueError("叠加风格前请先选择第一项 LoRA。只用一种时请放在第一项。")
+        if name == result.get("lora_name"):
+            raise ValueError("两项 LoRA 请使用不同的文件。")
+        result[file_key] = name
+        result[weight_key] = _number(req.get(weight_key, 0.5 if prefix else 1.0), label + " 强度", -2, 2)
+    return result
+
+
+def comparison_prefix(req: dict[str, Any]) -> str:
+    """The control omits exactly the final adapter. Validate before any paid processing."""
+    engine = req.get("engine")
+    if engine not in SD_ENGINES:
+        raise ValueError("同种子对照只适用于 SDXL 和 SD 1.5。")
+    stack = adapters(req, engine)
+    prefix = "style_" if "style_lora_name" in stack else ""
+    if not stack.get(prefix + "lora_strength"):
+        raise ValueError("同种子对照需要选择 LoRA，最后一项强度不能为 0。")
+    return prefix
+
+
 def options(req: dict[str, Any], has_image: bool) -> dict[str, Any]:
     """Validate all settings before uploading a source image or queuing any work."""
     engine = req.get("engine")
@@ -93,19 +129,8 @@ def options(req: dict[str, Any], has_image: bool) -> dict[str, Any]:
         raise ValueError("SD 种子须为 -1 或无符号 64 位整数。")
     if not has_image and "denoise" in req:
         raise ValueError("只有图生图可以调整重绘幅度，请先选择一张图片。")
-    adapter = {}
-    name = req.get("lora_name", "")
-    if name != "":
-        if not valid_lora(name):
-            raise ValueError("请选择 models/loras 中适用于 SD 的 .safetensors 文件。")
-        family = name.split("/", 1)[0].lower()
-        if family in SD_ENGINES and family != engine:
-            raise ValueError(f"该 LoRA 位于 {LABELS[family]} 目录，请切换到对应的生图引擎。")
-        adapter = {"lora_name": name, "lora_strength": _number(req.get("lora_strength", 1.0), "LoRA 强度", -2, 2)}
-    elif "lora_strength" in req:
-        raise ValueError("请先选择一项 SD LoRA。")
     return {
-        **adapter,
+        **adapters(req, engine),
         "checkpoint": checkpoint,
         "negative_prompt": negative.strip(),
         "steps": steps,

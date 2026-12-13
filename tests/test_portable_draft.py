@@ -48,6 +48,15 @@ class TestPortableDraft(unittest.TestCase):
                           film={"kind": "video"}, sound={"kind": "audio"}, voice={"kind": "audio"})
         self.mapping = {aid: "new_" + aid for aid in self.index}
 
+    def test_portable_sdxl_stack_is_validated_even_in_video_mode(self):
+        params = self.draft["values"]
+        params.update(sdStyleLora="sdxl/ink.safetensors", sdStyleLoraWeight="-0.4")
+        self.assertEqual(portable.remap(self.draft, self.mapping)["values"], params)
+        for change in [dict(sdStyleLoraWeight="3"), dict(sdStyleLora=params["sdLora"]), dict(imgEngineInput="ph3"),
+                       dict(sdLora=""), dict(sdStyleLora="sd15/oil.safetensors")]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                portable.collect(dict(self.draft, values=dict(params, **change)))
+
     def test_keep_shot_states_and_strict_review_when_remapping_assets(self):
         self.draft["storyboard"].update(shot_states=["起点", "抬手", "双手空着", ""], intentional_repeats=[3])
         self.draft.update(reviewUnchecked=True, reviewOnWarning=False)

@@ -81,7 +81,7 @@ function onColabUrlChanged() {
   colabCheckId++;
   $("workerToken").value = "";
   $("workerToken").placeholder = "Colab 口令";
-  for (const id of ["sdCheckpointInput", "sdLora"]) {
+  for (const id of ["sdCheckpointInput", "sdLora", "sdStyleLora"]) {
     $(id).dataset.engine = "";
     $(id).value = "";
   }
@@ -651,12 +651,20 @@ const defaultPlaceholder = $("promptInput").placeholder;
 
 function updateImageCount() {
   globalThis.studioUI?.refresh();
-  const count = Number($("sdCountInput").value || 1);
+  const compare = $("sdCountInput").value === "compare";
+  const count = compare ? 2 : Number($("sdCountInput").value || 1);
   const batch = usingSD() && count > 1;
   $("sdCountHint").classList.toggle("hidden", !batch);
+  if (batch) {
+    const hint = !$("sdLora").value ? "请先在下方高级设置选一项 LoRA。"
+      : $("sdStyleLora").value ? "第一张只用第一项，第二张叠加风格。" : "第一张只用底模，第二张加上 LoRA。";
+    $("sdCountHint").textContent = compare
+      ? hint + "两张使用相同种子和提示词，分别排队使用 GPU。"
+      : "每张图单独排队并使用 GPU。固定种子会逐张加 1，随机种子每张不同。可在任务卡点击「对比本组」选人。";
+  }
   $("sdBatchNotice").classList.toggle("hidden", !usingSD() || !$("sdBatchNotice").textContent);
   if (state.mode === "image" && !$("btnGenerate").disabled) {
-    $("btnGenerate").textContent = batch ? `生成 ${count} 张候选图` : "生成图片";
+    $("btnGenerate").textContent = batch ? (compare ? "生成 2 张对照图" : `生成 ${count} 张候选图`) : "生成图片";
   }
 }
 
@@ -683,6 +691,7 @@ function updateImageUI() {
   $("imageAdvancedInfo").textContent = sd ? "模型、LoRA、负面提示词、种子" : "随机种子";
   $("imgSizeParam").classList.toggle("hidden", sd);
   $("sdLoraWeightParam").classList.toggle("hidden", !sd || !$("sdLora").value);
+  globalThis.studioCast?.syncLoras?.();
   for (const id of ["sdCheckpointParam", "sdCheckpointHint", "sdLoraParam", "sdStepsParam", "sdCfgParam", "sdCountParam", "sdNegativeField"]) {
     $(id).classList.toggle("hidden", !sd);
   }
@@ -1042,11 +1051,16 @@ function collectRequestPayload() {
     if ($("sdLora").value) {
       payload.lora_name = $("sdLora").value;
       payload.lora_strength = Number($("sdLoraWeight").value || NaN);
+      if ($("sdStyleLora").value) {
+        payload.style_lora_name = $("sdStyleLora").value;
+        payload.style_lora_strength = Number($("sdStyleLoraWeight").value || NaN);
+      }
     }
     payload.negative_prompt = $("sdNegativeInput").value.trim();
     payload.steps = Number($("sdStepsInput").value || NaN);
     payload.cfg = Number($("sdCfgInput").value || NaN);
-    const count = Number($("sdCountInput").value || 1);
+    if ($("sdCountInput").value === "compare") payload.compare_loras = true;
+    const count = payload.compare_loras ? 2 : Number($("sdCountInput").value || 1);
     if (count !== 1) payload.count = count;
     if (payload.tray.length === 1) payload.denoise = Number($("sdDenoiseInput").value);
     return payload;
@@ -1078,6 +1092,13 @@ function sdInputError(payload, rewriting = false) {
   if (payload.tray.length > 1) return "SD 图生图只支持一张底图，请移除多余的参考图。";
   if (rewriting) return "";
   if (payload.lora_name && !(payload.lora_strength >= -2 && payload.lora_strength <= 2)) return "LoRA 强度须在 −2 与 2 之间。";
+  if (payload.style_lora_name) {
+    if (payload.lora_name === payload.style_lora_name) return "两项 LoRA 请使用不同的文件。";
+    if (!(payload.style_lora_strength >= -2 && payload.style_lora_strength <= 2)) return "风格强度须在 −2 与 2 之间。";
+  }
+  if (payload.compare_loras && !(payload.style_lora_strength ?? payload.lora_strength)) {
+    return "同种子对照需要在高级设置选择 LoRA，最后一项强度不能为 0。";
+  }
   if (payload.count !== undefined && ![2, 3, 4].includes(payload.count)) return "候选图片数量须为 1 至 4 张。";
   const caps = state.colabInfo?.capabilities;
   if (caps?.sd_image === false) return "请在 Colab 安装 SD 模型并重新检测连接。";
@@ -1271,7 +1292,7 @@ async function doGenerate() {
     if (state.config) state.config.colab_url = res.job.colab_url || topUrl;
     if (payload.count) {
       $("sdBatchNotice").textContent = res.batch_error || "";
-      if (Number($("sdCountInput").value) === payload.count) $("sdCountInput").value = "1";
+      if ($("sdCountInput").value === (payload.compare_loras ? "compare" : String(payload.count))) $("sdCountInput").value = "1";
       toast(res.batch_error || `已提交 ${res.jobs.length} 张候选图。点击「对比本组」挑选人物。`, res.batch_error ? "err" : "ok");
     } else {
       toast(`任务已提交 Colab GPU（${res.job.task} · ${res.job.width}×${res.job.height}）`, "ok");
@@ -1485,6 +1506,10 @@ function showBatch(job) {
   $("batchDialog").showModal();
 }
 
+function loraVariant(job) {
+  return ({base: "仅底模", primary: "仅第一项 LoRA", stack: "两项叠加"})[job?.lora_variant] || "";
+}
+
 function renderBatch() {
   if (!comparison) return;
   let jobs = state.jobs.filter((j) => j.batch_id === comparison.id);
@@ -1505,7 +1530,8 @@ function renderBatch() {
   const list = $("batchCandidates");
   const total = comparison.count;
   const finished = jobs.filter((j) => j.status === "done" && j.local_file).length;
-  $("batchTitle").textContent = `对比候选图片 · 已完成 ${finished}/${total}`;
+  const label = jobs.some(loraVariant) ? "同种子对照 LoRA" : "对比候选图片";
+  $("batchTitle").textContent = `${label} · 已完成 ${finished}/${total}`;
   for (let i = 1; i <= total; i++) {
     const job = jobs.find((j) => j.batch_index === i);
     const card = list.children[i - 1] || document.createElement("div");
@@ -1516,9 +1542,13 @@ function renderBatch() {
     const url = job?.status === "done" && job.local_file ? `/media/outputs/${encodeURIComponent(job.local_file)}` : "";
     const message = !job ? "暂无任务记录" : job.sync_error ? "等待恢复连接"
       : { unconfirmed: "待确认，请查找原任务", queued: "排队中", running: "生成中", downloading: "下载中", cancelled: "已取消", error: "生成失败，请查看任务卡" }[job.status] || "准备中";
+    const variant = loraVariant(job);
+    const settings = variant ? [job.checkpoint, job.lora_name && `${job.lora_name} × ${job.lora_strength}`,
+      job.style_lora_name && `${job.style_lora_name} × ${job.style_lora_strength}`].filter(Boolean) : [];
     card.innerHTML = `
       ${url ? `<a href="${url}" target="_blank" rel="noopener"><img alt="候选图 ${i}，打开原图" src="${url}" /></a>`
         : `<div class="candidate-state">${message}</div>`}
+      ${variant ? `<div class="candidate-settings"><strong>${escapeHtml(variant)}</strong><br>${settings.map(escapeHtml).join("<br>")}</div>` : ""}
       <div class="candidate-footer">
         <span>${job?.view_label ? escapeHtml(job.view_label) : `第 ${i} 张`}${job ? ` · 种子 ${escapeHtml(String(job.seed))}` : ""}</span>
         ${url ? '<button class="btn btn-sm btn-primary">用作人物参考</button>' : ""}
@@ -1555,6 +1585,7 @@ function showJobPrompts(job, sd, imageModel) {
       (job.task === "I2I" ? ` · 降噪 ${job.denoise}` : ""),
     job.sampler && job.scheduler ? `采样器 ${job.sampler} · 调度器 ${job.scheduler}` : "",
     job.lora_name ? `LoRA · ${job.lora_name} × ${job.lora_strength}` : "",
+    job.style_lora_name ? `风格 LoRA · ${job.style_lora_name} × ${job.style_lora_strength}` : "",
     `负面提示词 · ${job.negative_prompt || "未填写"}`,
   ] : [
     job.long_take && "连续长镜头",
@@ -1662,6 +1693,7 @@ function renderJobs() {
       job.project_name ? `<span class="badge">${escapeHtml(job.project_name)}</span>` : "",
       job.worker_seconds != null ? `<span class="badge">执行 ${fmtTime(job.worker_seconds)}</span>` : "",
       job.batch_id ? `<span class="badge">候选 ${job.batch_index}/${job.batch_count}</span>` : "",
+      loraVariant(job) ? `<span class="badge">${escapeHtml(loraVariant(job))}</span>` : "",
       imageModel ? `<span class="badge">${imageModel.label}</span>` : "",
       isTraining ? `<span class="badge">${escapeHtml(IMAGE_ENGINES[job.engine]?.label)}</span>` : `<span class="badge">${job.width}×${job.height}</span>`,
       !isImg && job.seconds ? `<span class="badge">${job.seconds}s</span>` : "",

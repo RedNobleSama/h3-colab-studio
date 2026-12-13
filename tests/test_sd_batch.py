@@ -49,6 +49,63 @@ class TestSDBatch(StudioTestCase):
                 self.assertEqual(set(body), {"ok", "job"})
                 self.assertFalse(any(key.startswith("batch") for key in body["job"]))
 
+    def test_comparison_holds_seed_prompt_and_optional_image_constant(self):
+        primary, style = self.worker.loras = ["sdxl/lead.safetensors", "ink.safetensors"]
+        source = self.data_dir / "portrait.png"
+        Image.new("RGB", (32, 64), "red").save(source)
+        asset = jobs.add_asset_file(source)
+        body = self.generate(count=2, compare_loras=True, seed=-1, tray=[asset["id"]], denoise=0.55,
+                             lora_name=primary, lora_strength=.75, style_lora_name=style, style_lora_strength=-.4,
+                             final_prompt="blue jacket", negative_prompt="blurry")
+        a, b = body["jobs"]
+        self.assertEqual((a["lora_variant"], b["lora_variant"]), ("primary", "stack"))
+        self.assertNotIn("style_lora_name", a)
+        self.assertNotIn("style_lora_strength", a)
+        self.assertEqual(a["seed"], b["seed"])
+        self.assertTrue(0 <= a["seed"] < 2**53)
+        self.assertEqual(len(self.worker.uploads), 1)
+        first, second = [self.worker.prompts[j["id"]]["prompt"] for j in (a, b)]
+        self.assertNotIn("sd_style_lora", first)
+        self.assertEqual(second["sd_style_lora"]["inputs"], dict(model=["sd_lora", 0], clip=["sd_lora", 1],
+                         lora_name=style, strength_model=-.4, strength_clip=-.4))
+        for key in ("ckpt", "source", "scale", "latent", "sd_lora", "decode"):
+            self.assertEqual(first[key], second[key])
+        for graph, last in ((first, "sd_lora"), (second, "sd_style_lora")):
+            self.assertEqual(graph["isamp"]["inputs"]["seed"], a["seed"])
+            self.assertEqual(graph["isamp"]["inputs"]["model"], [last, 0])
+            self.assertEqual(graph["pos"]["inputs"], {"text": "blue jacket", "clip": [last, 1]})
+            self.assertEqual(graph["neg"]["inputs"], {"text": "blurry", "clip": [last, 1]})
+            self.assertEqual(graph["decode"]["inputs"]["vae"], ["ckpt", 2])
+        self.assertEqual(config.load_json(config.JOBS_PATH, []), [b, a])
+
+    def test_single_lora_vs_base_and_ordinary_stacking(self):
+        lead, ink = self.worker.loras = ["sd15/lead.safetensors", "ink.safetensors"]
+        pair = self.generate(engine="sd15", seed=0, lora_name=lead, compare_loras=True, count=2)["jobs"]
+        self.assertEqual([(j["lora_variant"], j["seed"]) for j in pair], [("base", 0), ("primary", 0)])
+        self.assertNotIn("lora_name", pair[0])
+        self.assertNotIn("sd_lora", self.worker.prompts[pair[0]["id"]]["prompt"])
+        normal = self.generate(engine="sd15", lora_name=lead, style_lora_name=ink)["job"]
+        self.assertNotIn("lora_variant", normal)
+        self.assertEqual(normal["style_lora_strength"], .5)
+        self.assertEqual(normal["lora_strength"], 1)
+
+    def test_invalid_or_unavailable_stack_cannot_submit_even_the_baseline(self):
+        primary, style = "sdxl/lead.safetensors", "sdxl/sketch.safetensors"
+        self.worker.loras = [primary]
+        source = self.data_dir / "portrait.png"
+        Image.new("RGB", (32, 64), "teal").save(source)
+        item = jobs.add_asset_file(source)
+        params = dict(count=2, compare_loras=True, lora_name=primary, style_lora_name=style, tray=[item["id"]])
+        for delta in [dict(compare_loras=1), dict(count=1), dict(count=3), dict(engine="ph3"),
+                      dict(style_lora_name=primary), dict(lora_name=""), dict(style_lora_name="sd15/x.safetensors"),
+                      dict(style_lora_name="../ink.safetensors"), dict(style_lora_strength=2.1),
+                      dict(style_lora_strength=True), dict(style_lora_strength=0), dict(seed=2**53),
+                      dict(style_lora_name="", lora_strength=0)]:
+            with self.subTest(delta=delta):
+                self.generate(expected=400, **dict(params, **delta))
+        self.assertIn(style, self.generate(expected=502, **params)["error"])
+        self.assertFalse(self.worker.uploads or self.worker.prompts or jobs.list_jobs())
+
     def test_invalid_batch_does_not_contact_worker(self):
         with patch.object(COMFY, "request_json") as remote:
             for count in [None, True, False, 0, 5, 1.0, 2.5, "2", [], {}]:

@@ -41,6 +41,24 @@ class TestSDCLI(StudioTestCase):
         self.assertEqual(self.submit_image_job.call_args.args[0]["image_size"], "2K")
         self.run_rewrite.assert_not_called()
 
+    def test_compare_two_loras_rewrites_once_and_finishes_both(self):
+        args = ("image", "--engine", "sdxl", "--compare-loras", "--rewrite", "--prompt", "旅人",
+                "--lora-name", "lead.safetensors", "--style-lora-name", "ink.safetensors", "--seed", "123")
+        first, second = [dict(self.submit_image_job.return_value, id=v, lora_variant=v, seed=123)
+                         for v in ("primary", "stack")]
+        with patch.object(cli.batch, "submit_images", return_value={"jobs": [first, second], "job": first}) as group:
+            for extras in [("--style-lora-strength", "0"), ("--out", "result.png"), ("--seed", str(2**53))]:
+                self.invoke(*args, *extras, expected=1)
+            self.run_rewrite.assert_not_called()
+            group.assert_not_called()
+            output = self.invoke(*args)
+            self.assertEqual(output.count("[DONE]"), 2)
+            self.run_rewrite.assert_called_once()
+            self.submit_image_job.assert_not_called()
+            self.assertEqual(group.call_args.args[0], dict(mode="image", engine="sdxl", count=2, compare_loras=True,
+                             prompt="旅人", final_prompt="snowy sky", aspect="auto", seed=123, tray=[],
+                             lora_name="lead.safetensors", style_lora_name="ink.safetensors"))
+
     def test_sd_defaults_are_shared_with_backend_and_skip_llm(self):
         for engine in ("sdxl", "sd15"):
             with self.subTest(engine=engine):

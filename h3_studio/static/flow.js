@@ -172,6 +172,10 @@ globalThis.studioFlow = (() => {
     if (payload.negative_prompt) rows.push(el("div", "负面词 · " + payload.negative_prompt));
     if (payload.checkpoint) rows.push(el("div", "底模 · " + payload.checkpoint));
     if (payload.lora_name) rows.push(el("div", "LoRA · " + payload.lora_name + " × " + payload.lora_strength));
+    if (payload.style_lora_name) rows.push(el("div", "风格 LoRA · " + payload.style_lora_name + " × " + payload.style_lora_strength));
+    if (payload.compare_loras) rows.push(el("div", payload.style_lora_name
+      ? "同种子对照 · 第一张只用第一项，第二张叠加风格。"
+      : "同种子对照 · 第一张只用底模，第二张加上 LoRA。"));
     $("planShots").replaceChildren(...rows);
     $("planPreviewHint").textContent = preview
       ? "试拍使用" + (payload.segment_prompts ? "首段描述" : "共用描述") +

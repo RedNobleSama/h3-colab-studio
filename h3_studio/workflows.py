@@ -448,13 +448,16 @@ def build_sd_image_workflow(
     graph = {
         "ckpt": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": params["checkpoint"]}},
     }
-    if params.get("lora_name"):
-        graph["sd_lora"] = {
+    for prefix, node in (("", "sd_lora"), ("style_", "sd_style_lora")):
+        if not params.get(prefix + "lora_name"):
+            continue
+        strength = params[prefix + "lora_strength"]
+        graph[node] = {
             "class_type": "LoraLoader",
-            "inputs": {"model": model, "clip": clip, "lora_name": params["lora_name"],
-                       "strength_model": params["lora_strength"], "strength_clip": params["lora_strength"]},
+            "inputs": {"model": model, "clip": clip, "lora_name": params[prefix + "lora_name"],
+                       "strength_model": strength, "strength_clip": strength},
         }
-        model, clip = ["sd_lora", 0], ["sd_lora", 1]
+        model, clip = [node, 0], [node, 1]
     graph["pos"] = {"class_type": "CLIPTextEncode", "inputs": {"text": prompt, "clip": clip}}
     graph["neg"] = {"class_type": "CLIPTextEncode", "inputs": {"text": params["negative_prompt"], "clip": clip}}
     if source_image:

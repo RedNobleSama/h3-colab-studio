@@ -23,8 +23,9 @@ _OPTIONS = {
     "imgSizeInput": ("1K", "1.3K", "1.6K", "2K", "2.7K"),
 }
 _NUMBERS = {"secondsNumberInput", "seedInput", "imgSeedInput", "sdStepsInput", "sdCfgInput",
-            "sdDenoiseInput", "sdLoraWeight"}
-_VALUES = _OPTIONS.keys() | _NUMBERS | {"sdNegativeInput", "videoTakes", "continuityNotes", "sdCheckpointInput", "sdLora"}
+            "sdDenoiseInput", "sdLoraWeight", "sdStyleLoraWeight"}
+_VALUES = _OPTIONS.keys() | _NUMBERS | {"sdNegativeInput", "videoTakes", "continuityNotes", "sdCheckpointInput",
+                                       "sdLora", "sdStyleLora"}
 _KINDS = {"Picture": "image", "Video": "video", "Audio": "audio"}
 _STALE = "stale"  # Truthy for the warning, distinct from every JSON.stringify(array).
 
@@ -51,8 +52,15 @@ def _values(values):
         if key in _NUMBERS and (not re.fullmatch(r"-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", value)
                                 or not math.isfinite(float(value))):
             raise ValueError("项目草稿中的数字参数无效。")
-        if key in ("sdCheckpointInput", "sdLora") and not sd.valid_checkpoint(value):
+        if key in ("sdCheckpointInput", "sdLora", "sdStyleLora") and not sd.valid_checkpoint(value):
             raise ValueError("项目草稿中的 SD 模型或 LoRA 名称无效。")
+    if values.get("sdStyleLora"):
+        if values.get("imgEngineInput") not in sd.SD_ENGINES:
+            raise ValueError("风格 LoRA 仅适用于 SDXL 和 SD 1.5。")
+        sd.adapters(dict(lora_name=values.get("sdLora"), style_lora_name=values["sdStyleLora"],
+                         lora_strength=float(values.get("sdLoraWeight") or 1),
+                         style_lora_strength=float(values.get("sdStyleLoraWeight") or .5)),
+                    values.get("imgEngineInput"))
 
 
 def _tray(items):
