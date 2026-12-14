@@ -309,7 +309,7 @@ def conform_video(
         "-map", "0:v:0",
         "-map", "0:a:0" if has_audio else "1:a:0",
         "-shortest",
-        "-c:v", "libx264", "-crf", "12", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+        "-c:v", "libx264", "-crf", "6" if tail else "12", "-preset", "veryfast", "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
         str(dest_path),
     ]
@@ -487,7 +487,7 @@ def _encode_segments(
         filters.append(f"{audios}concat=n={len(paths)}:v=0:a=1,asettb=1/48000,asetpts=N[a]")
     cmd += [
         "-filter_complex", ";".join(filters), "-map", "[v]", *(["-an"] if mute else ["-map", "[a]"]),
-        "-r", str(FPS), "-c:v", "libx264", "-crf", "12" if tail_frames else "17",
+        "-r", str(FPS), "-c:v", "libx264", "-crf", "6" if tail_frames else "17",
         "-preset", "veryfast", "-threads:v", "4",
         "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
         "-movie_timescale", "48000", "-movflags", "+faststart",

@@ -106,11 +106,24 @@ globalThis.studioUI = (() => {
     const img = mode === "image";
     const unboundMention = !img && (mode === "text" || (!usingCharacter() && !state.tray.length))
       && $("promptInput").value.match(/[@＠](?!\s*(?:图片|圖片|视频|視頻|影片|音频|音頻|音訊|Picture|Image|Video|Audio)\s*\d)([\u4e00-\u9fa5A-Za-z_][\u4e00-\u9fa5A-Za-z0-9_-]{0,15})/);
+    const frameCropWarn = (() => {
+      if (mode !== "frames") return "";
+      const aspectVal = $("aspectInput")?.value || "";
+      const ratios = { "16:9": 16 / 9, "9:16": 9 / 16, "1:1": 1, "4:3": 4 / 3, "3:4": 3 / 4, "21:9": 21 / 9 };
+      const targetRatio = ratios[aspectVal];
+      if (!targetRatio) return "";
+      const frames = [state.firstId, state.lastId]
+        .filter(Boolean)
+        .map(id => (state.assets || []).find(a => a.id === id))
+        .filter(a => a?.width && a?.height);
+      const bad = frames.find(a => Math.max((a.width / a.height) / targetRatio, targetRatio / (a.width / a.height)) > 1.2);
+      return bad ? `首/尾帧原图（${bad.width}×${bad.height}）与当前画幅（${aspectVal}）比例不符，生成时会居中裁切，建议画幅选「跟随参考/首帧」。` : "";
+    })();
     $("modeNote").textContent = unboundMention
       ? `检测到 @${unboundMention[1]}，但当前未绑定人物参考图（纯文字模式），长视频可能出现人物漂移。建议先选素材或点「用 SD 生成人物图」。`
-      : usingCharacter() ? (castIds().length > 1
+      : frameCropWarn || (usingCharacter() ? (castIds().length > 1
         ? "点击各人的 @图片 编号写动作和对白。点「多人选角」可改主次、造型和性格。"
-        : "已选主角。点「多人选角」加人，或直接写动作和对白。") : notes[mode];
+        : "已选主角。点「多人选角」加人，或直接写动作和对白。") : notes[mode]);
     $("useExample").textContent = usingCharacter() && castIds().length > 1
       ? (castIds().length === 2 ? "填入双人示例" : "填入三人示例") : "填入示例";
     $("promptTitle").textContent = img ? "描述图片" : state.segmented ? "写下故事" : "描述画面";

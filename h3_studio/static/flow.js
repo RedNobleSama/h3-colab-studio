@@ -155,6 +155,23 @@ globalThis.studioFlow = (() => {
     fix.textContent = !fixShots ? "补充动作" : state.storyboard ? "查看重复段" : "手动分镜";
     if (payload.segmented && caps?.motion_context === false) warnings.push("缺少 Motion Context，无法分段接续。");
     if (payload.segmented && payload.last_id && caps?.end_guide === false) warnings.push("缺少尾帧引导节点。");
+    if (payload.mode === "frames" && payload.aspect && payload.aspect !== "auto") {
+      const ratios = { "16:9": 16 / 9, "9:16": 9 / 16, "1:1": 1, "4:3": 4 / 3, "3:4": 3 / 4, "21:9": 21 / 9 };
+      const targetRatio = ratios[payload.aspect];
+      if (targetRatio) {
+        const frames = [payload.first_id, payload.last_id]
+          .filter(Boolean)
+          .map(id => (state.assets || []).find(a => a.id === id))
+          .filter(a => a?.width && a?.height);
+        const mismatched = frames.find(a => {
+          const r = a.width / a.height;
+          return Math.max(r / targetRatio, targetRatio / r) > 1.2;
+        });
+        if (mismatched) {
+          warnings.push(`首/尾帧原图（${mismatched.width}×${mismatched.height}）与所选画幅（${payload.aspect}）比例差异较大，生成时将居中裁切，可能切掉人物头顶或手部。建议改为「跟随参考/首帧」。`);
+        }
+      }
+    }
     const activeSeries = (state.jobs || []).filter(j => j.segmented && ["queued", "running", "preparing", "submitting", "downloading"].includes(j.status)).length;
     if (payload.segmented && activeSeries > 0) {
       warnings.push(`当前已有 ${activeSeries} 条长视频正在排队或执行，建议等其完成或先存节点暂停后再提交，避免断线波及多条任务。`);

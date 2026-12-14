@@ -61,10 +61,15 @@ def _validate(raw: str, draft: str) -> str:
     return prompt
 
 
+_MEDIA_LABEL = re.compile(r"<\s*(?:Picture|Video|Audio)\s*\d+\s*>", re.I)
+
+
 def validate_directed(raw: str, draft: str) -> str:
     """Apply the stricter checks to the final text after restoring the cast."""
     prompt = _validate(raw, draft)
-    if _LABEL.findall(prompt) != _LABEL.findall(draft):
+    # Preserve the first-appearance order of numbered media references, while allowing
+    # natural edits to how many times the same <Subject N> / <Picture N> is mentioned.
+    if list(dict.fromkeys(_MEDIA_LABEL.findall(prompt))) != list(dict.fromkeys(_MEDIA_LABEL.findall(draft))):
         raise ValueError("AI 导演改变了素材引用顺序。")
     return prompt
 

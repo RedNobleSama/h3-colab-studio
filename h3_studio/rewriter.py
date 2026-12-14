@@ -301,6 +301,55 @@ def continuation_prompt(text: str, frame_number: int) -> str:
     return f"{text}\n{line}"
 
 
+_DIALOGUE_MASK = re.compile(r'<d\b[^<>]*>(?:(?!<d\b).)*?</d\s*>|“[^”]*”|「[^」]*」|『[^』]*』|"[^"\n]*"', re.S | re.I)
+_RANGE_SEC_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*([-–])\s*(\d+(?:\.\d+)?)\s*s\b")
+_BEAT_SEC_RE = re.compile(r"\b(at|by|around|from|to|until|after)\s+(\d+(?:\.\d+)?)\s*s\b", re.I)
+_MMSS_RE = re.compile(r"\b(\d{2}):(\d{2})\.(\d{1,3})\b")
+
+
+def shift_continuation_timestamps(text: str, offset_seconds: float) -> str:
+    """Offset local visual timestamps by MotionContext's leading context duration."""
+    if not text or not offset_seconds or offset_seconds <= 0:
+        return text
+    sound = re.search(r"(?im)^[ \t]*(?:overall_soundscape|non_diegetic_music)[ \t]*:", text)
+    visual = text[:sound.start()] if sound else text
+    suffix = text[sound.start():] if sound else ""
+
+    saved: list[str] = []
+
+    def mask(m: re.Match[str]) -> str:
+        saved.append(m.group(0))
+        return f"\ue001{len(saved) - 1}\ue002"
+
+    def fmt_num(raw: str, value: float) -> str:
+        decimals = len(raw.split(".")[1]) if "." in raw else 1
+        return f"{value:.{decimals}f}"
+
+    body = _DIALOGUE_MASK.sub(mask, visual)
+
+    def shift_range(m: re.Match[str]) -> str:
+        a, dash, b = m.group(1), m.group(2), m.group(3)
+        return f"{fmt_num(a, float(a) + offset_seconds)}{dash}{fmt_num(b, float(b) + offset_seconds)}s"
+
+    def shift_beat(m: re.Match[str]) -> str:
+        prep, val = m.group(1), m.group(2)
+        return f"{prep} {fmt_num(val, float(val) + offset_seconds)}s"
+
+    def shift_mmss(m: re.Match[str]) -> str:
+        mins, secs, frac = int(m.group(1)), int(m.group(2)), m.group(3)
+        total = mins * 60 + secs + float("0." + frac) + offset_seconds
+        new_m = int(total // 60)
+        rem = total - new_m * 60
+        width = len(frac)
+        return f"{new_m:02d}:{rem:0{3 + width}.{width}f}"
+
+    body = _RANGE_SEC_RE.sub(shift_range, body)
+    body = _BEAT_SEC_RE.sub(shift_beat, body)
+    body = _MMSS_RE.sub(shift_mmss, body)
+    body = re.sub(r"\ue001(\d+)\ue002", lambda m: saved[int(m.group(1))], body)
+    return body + suffix
+
+
 def raw_video_prompt(tagged_text: str, task: str, duration: float, chosen: dict[str, list[dict[str, Any]]], extend_src: dict[str, Any] | None) -> str:
     if task == "Ref2VA":
         if extend_src:

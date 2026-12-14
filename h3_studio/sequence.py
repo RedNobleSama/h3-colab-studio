@@ -9,7 +9,7 @@ from typing import Any
 
 from . import action_logic, cast, config, media, performance, sound_prompt, soundtrack, storyboard, workflows
 from .config import FPS
-from .rewriter import LABEL, alignment_line, continuation_prompt, with_character_reference
+from .rewriter import LABEL, alignment_line, continuation_prompt, shift_continuation_timestamps, with_character_reference
 
 
 def duration(req: dict[str, Any]) -> float:
@@ -530,8 +530,11 @@ def build_workflow(job: dict[str, Any], assets: dict[str, dict[str, Any]], clien
                             )
                     except Exception:
                         pass
+        # Shift local visual timestamps so beats land after MotionContext's pinned leading frames.
+        ctx_frames = int(cfg["extend"]["context_length"])
+        prompt = shift_continuation_timestamps(prompt, ctx_frames / FPS)
         # MotionContextTrim removes the carried frames before the worker saves the clip.
-        frames += int(cfg["extend"]["context_length"])
+        frames += ctx_frames
     return workflows.build_enhanced_video_workflow(
         cfg, prompt, task, chosen, seconds=frames / FPS, size=size, fast=job["fast"],
         intensity=job["intensity"], seed=part["seed"], extend_tail_remote=tail_remote, last_frame_remote=last_remote,

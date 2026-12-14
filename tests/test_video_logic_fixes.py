@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from h3_studio import config, jobs, media, rewriter, sequence, storyboard, workflows
+from h3_studio import config, direction, jobs, media, rewriter, sequence, storyboard, workflows
 
 
 class TestVideoLogicFixes(unittest.TestCase):
@@ -76,6 +76,38 @@ class TestVideoLogicFixes(unittest.TestCase):
             self.assertNotIn("ref_images.ref_image_1", cond_in)
             self.assertIn("mc", wf)
             self.assertNotIn("400", wf)
+    def test_validate_directed_allows_subject_count_edits_but_blocks_media_reordering(self):
+        draft = (
+            "summary:\n<Subject 1> from <Picture 1> enters <Picture 2>.\n"
+            "detailed_description:\n<Subject 1> walks, <Subject 1> turns.\n"
+            "<d>[Chinese] 你好。</d>"
+        )
+        # Mentioning <Subject 1> one fewer time during natural bridging should succeed.
+        edited = (
+            "summary:\n<Subject 1> from <Picture 1> continues toward <Picture 2>.\n"
+            "detailed_description:\nShe keeps walking and turns smoothly.\n"
+            "<d>[Chinese] 你好。</d>"
+        )
+        self.assertEqual(direction.validate_directed(edited, draft), edited)
+        # Reordering <Picture 1> and <Picture 2> must still fail.
+        swapped = edited.replace("<Picture 1>", "<TMP>").replace("<Picture 2>", "<Picture 1>").replace("<TMP>", "<Picture 2>")
+        with self.assertRaisesRegex(ValueError, "引用顺序"):
+            direction.validate_directed(swapped, draft)
+
+    def test_shift_continuation_timestamps_offsets_visual_beats_only(self):
+        prompt = (
+            "detailed_description:\n"
+            "0.0-12.0s: Riding forward. At 1.5s he grabs the pole. At 00:05.000 he raises it, "
+            'saying <d>[English] At 2.0s hold!</d>.\n\n'
+            "overall_soundscape:\nAt 1.0s wind blows."
+        )
+        shifted = rewriter.shift_continuation_timestamps(prompt, 22 / 24)
+        self.assertIn("0.9-12.9s:", shifted)
+        self.assertIn("At 2.4s he grabs the pole.", shifted)
+        self.assertIn("At 00:05.917 he raises it", shifted)
+        self.assertIn("<d>[English] At 2.0s hold!</d>", shifted)
+        self.assertIn("overall_soundscape:\nAt 1.0s wind blows.", shifted)
+
     def test_continuation_prompt_inserts_before_soundscape_not_inside_music(self):
         structured = (
             "subject_definitions:\n<Subject 1> rider.\n\n"
