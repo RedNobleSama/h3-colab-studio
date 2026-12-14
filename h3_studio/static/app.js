@@ -47,6 +47,29 @@ function updateSoundHint() {
   $("soundHint").textContent = SOUND_HINTS[soundMode()];
 }
 
+const STORY_STYLE_LABELS = {
+  cinematic: "电影写实细腻",
+  action: "强动作与运镜调度",
+  atmosphere: "情绪氛围慢镜",
+  suspense: "悬疑戏剧张力",
+  anime: "精致动画演出",
+};
+const STORY_STYLE_HINTS = {
+  cinematic: "AI 写故事和分镜时细化景别、方向光影、微表情、道具动作因果与拟音。",
+  action: "突出动作节拍、重心与受力反馈、低机位跟拍/快摇镜头与干脆音效。",
+  atmosphere: "侧重情绪留白、天气光影质感、慢推与焦点切换、细腻呼吸与环境底噪。",
+  suspense: "强化明暗对比、前景遮挡与紧逼特写、停顿眼神、细微声响与紧张递进。",
+  anime: "强调剪影构图、光晕逆光、发丝衣摆动态、夸张透视与鲜明演出节拍。",
+};
+function storyStyle() {
+  const el = $("storyStyle");
+  return el && Object.hasOwn(STORY_STYLE_LABELS, el.value) ? el.value : "cinematic";
+}
+function updateStoryStyleHint() {
+  const el = $("storyStyleHint");
+  if (el) el.textContent = STORY_STYLE_HINTS[storyStyle()];
+}
+
 function soundCheck(job) {
   const parts = (job.segments || []).map((s, i) => [`第 ${i + 1} 段`, s.audio_report]);
   const checks = [["成片", job.audio_report], ...(job.single_take && job.audio_report && !job.extend ? [] : parts)]
@@ -885,6 +908,7 @@ function updateStoryboardWarning() {
   const source = rewriteSource({
     mode: state.mode, ...videoReferences(), prompt: $("promptInput").value, segmented: true, ...continuityFields(),
     ...globalThis.studioActions?.fields(), sound_mode: soundMode(),
+    ...(storyStyle() !== "cinematic" ? { story_style: storyStyle() } : {}),
     first_id: state.firstId, last_id: state.lastId,
     seconds: clampSeconds($("secondsNumberInput").value || $("secondsInput").value),
   });
@@ -956,7 +980,7 @@ function setStoryboard(segments, source, plan) {
       label.textContent = `第 ${i + 1} 段 · ${+start.toFixed(2)}–${+end.toFixed(2)} 秒`;
       start = end;
       const input = document.createElement("textarea");
-      input.rows = 3;
+      input.rows = 7;
       input.setAttribute?.("aria-label", label.textContent);
       input.value = segment.prompt;
       input.placeholder = !i ? "开场在哪里？人物正在做什么？" : i === segments.length - 1 ?
@@ -1131,6 +1155,7 @@ function collectRequestPayload() {
     prompt: $("promptInput").value,
     final_prompt: activePrompt() === "finalPromptInput" ? $("finalPromptInput").value : "",
     ...globalThis.studioActions?.fields(), sound_mode: soundMode(),
+    ...(storyStyle() !== "cinematic" ? { story_style: storyStyle() } : {}),
     ...(state.segmented ? { segmented: true, ...continuityFields() } : {}),
     ...(state.segmented && $("reviewInput").checked ? { review: true } : {}),
     ...(state.segmented && !$("reviewInput").checked && $("reviewFirstInput")?.checked ? { review_first: true } : {}),
@@ -1179,7 +1204,7 @@ function sdInputError(payload, rewriting = false) {
 
 // 仅跟踪改写实际用到的输入。种子、分辨率等生成参数变化无需重新改写。
 function rewriteSource({ mode, engine, prompt, seconds, tray, character_id, expected_character_description, cast_roles,
-                         expected_cast, first_id, last_id, segmented, long_take, continuity_notes, action_logic, action_notes, sound_mode }) {
+                         expected_cast, first_id, last_id, segmented, long_take, continuity_notes, action_logic, action_notes, sound_mode, story_style }) {
   const refs = mode === "frames" ? [first_id, last_id] : mode === "text" ? [] : tray;
   const inputs = [mode, mode === "image" ? engine : null, prompt, seconds, refs, character_id,
     expected_character_description, cast_roles ? expected_cast.map((person, i) => [...person, cast_roles[i]]) : expected_cast,
@@ -1190,6 +1215,7 @@ function rewriteSource({ mode, engine, prompt, seconds, tray, character_id, expe
     inputs.push(["actions", action_logic !== false, action_notes || ""]);
   }
   if (mode !== "image" && sound_mode && sound_mode !== "clean") inputs.push(["sound", sound_mode]);
+  if (mode !== "image" && story_style && story_style !== "cinematic") inputs.push(["style", story_style]);
   return JSON.stringify(inputs);
 }
 
@@ -2376,6 +2402,11 @@ function init() {
   updateSoundHint();
   $("soundMode").addEventListener("change", () => {
     updateSoundHint();
+    updateStoryboardWarning();
+  });
+  updateStoryStyleHint();
+  $("storyStyle")?.addEventListener("change", () => {
+    updateStoryStyleHint();
     updateStoryboardWarning();
   });
   for (const id of reviewModes) $(id).addEventListener("change", () => {

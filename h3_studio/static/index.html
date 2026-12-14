@@ -334,8 +334,8 @@
           </div>
           <textarea
             id="promptInput"
-            rows="4"
-            placeholder="可以留空让 AI 构思，或写几个关键词。例如，清晨的咖啡馆，店员推门进来，镜头从身后跟随。"
+            rows="6"
+            placeholder="可以留空让 AI 从零构思，或写几句大纲后点「AI 写故事/描述」扩写成细腻画面（含光影、神态、道具动作、运镜与音效）。"
           ></textarea>
           <div id="promptRefsWarning" role="status" class="hidden">
             <span id="promptRefsIssue"></span>
@@ -423,6 +423,17 @@
               <option value="original">保留原声</option>
             </select>
             <span class="muted" id="soundHint" role="status"></span>
+          </div>
+          <div class="sound-choice">
+            <label for="storyStyle">叙事分镜风格</label>
+            <select id="storyStyle" aria-describedby="storyStyleHint">
+              <option value="cinematic" selected>电影写实细腻（默认）</option>
+              <option value="action">强动作与运镜调度</option>
+              <option value="atmosphere">情绪氛围慢镜</option>
+              <option value="suspense">悬疑戏剧张力</option>
+              <option value="anime">精致动画演出</option>
+            </select>
+            <span class="muted" id="storyStyleHint" role="status"></span>
           </div>
           <div class="segment-option hidden" id="segmentOption">
             <label class="segment-toggle">

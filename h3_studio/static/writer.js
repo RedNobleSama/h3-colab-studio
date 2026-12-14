@@ -75,11 +75,11 @@ globalThis.studioWriter = (() => {
     if (!syncPromptReferences()) throw new Error("请先核对主描述中的素材编号。");
     const invalidNotes = continuityError();
     if (invalidNotes) throw new Error(invalidNotes);
-    const {mode, engine, prompt, seconds, aspect, segmented, long_take, continuity_notes, action_logic, action_notes, sound_mode, tray, first_id, last_id,
+    const {mode, engine, prompt, seconds, aspect, segmented, long_take, continuity_notes, action_logic, action_notes, sound_mode, story_style, tray, first_id, last_id,
       character_id, co_star_ids, cast_roles, expected_character_description, expected_cast} = collectRequestPayload();
     const base = {kind, mode, engine, prompt, seconds, aspect};
     if (kind === "negative") return {...base, final_prompt: $("finalPromptInput").value, negative_prompt: $("sdNegativeInput").value};
-    return {...base, segmented, long_take, continuity_notes, action_logic, action_notes, sound_mode, tray, first_id, last_id, character_id, co_star_ids, cast_roles,
+    return {...base, segmented, long_take, continuity_notes, action_logic, action_notes, sound_mode, ...(story_style ? {story_style} : {}), tray, first_id, last_id, character_id, co_star_ids, cast_roles,
       expected_character_description, expected_cast};
   }
 
@@ -184,7 +184,7 @@ globalThis.studioWriter = (() => {
     $("writeShared").classList.toggle("hidden", !state.segmented);
     $("writeIdea").textContent = state.segmented ? "AI 写故事" : "AI 写描述";
     $("writeIdea").title = usingSD() ? "根据关键词或底图写英文正向提示词，也可留空让 AI 构思。"
-      : "可以留空，让 AI 从头构思，也可以填几个关键词。";
+      : "可留空让 AI 从零构思，或输入简短大纲扩写成包含光影、神态、动作、运镜与音效的细腻描述。";
   }
 
   function init() {

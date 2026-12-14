@@ -132,26 +132,43 @@ def plan_frames_aligned(seconds: float, *, context_length: int = 22, has_extend:
     return frames
 
 
-_SYSTEM = """Write a continuous MiniMax H3 video storyboard. Return only a JSON object with keys
-"shot_states" and "segments". For N clips give N+1 short single-line shot_states in Simplified Chinese.
-They describe the opening, each shared cut once, and the ending. Record the subject's position,
-pose, held props and motion direction, without numbered labels or dialogue, under 100 characters each.
+_SYSTEM = """Write a continuous, highly detailed MiniMax H3 film storyboard. Return only a JSON object with keys
+"shot_states" and "segments". For N clips give N+1 vivid single-line shot_states in Simplified Chinese
+(50–150 characters each, under 180). They describe the opening, each shared cut once, and the ending.
+Record exact subject position and facing direction, body posture and facial expression, held or contacted
+props and their states, motion trajectory, plus camera framing and key lighting, without numbered labels or dialogue.
 "segments" is an array in the supplied schedule order. Each entry is an object containing exactly the
-section_keys for that clip. Give every key a nonempty English prose string. Omit headings inside strings,
-metadata and markdown. Use "N/A" for absent music. Aim for 120–190 words per clip.
+section_keys for that clip. Give every key a rich, nonempty English prose string. Omit headings inside
+strings, metadata and markdown. Use "N/A" for absent music. Aim for 240–360 words per clip.
 
-Distribute the requested story and dialogue across the whole timeline. Only the final clip ends the story.
-Make each prompt self-contained, restating character traits, clothing, setting, lighting and visual style.
-Start each continuation in the exact pose, camera motion, action, ambience, voice and musical phrase
-where the preceding clip ends. Advance the scene without repeating previous actions or lines. Keep each
-spoken line verbatim in the original language inside <d>[Language] ...</d>, with its speaker identified.
-Use local shot times from 0 to the scheduled seconds within each clip. Put the timed shots, camera,
-movement and sound cues in integrated_multimodal_description for T2VA/I2VA or detailed_description for Ref2VA.
+Distribute the requested story, dramatic beats, and dialogue naturally across the whole timeline. Only the
+final clip resolves the story. Make each clip self-contained, re-anchoring concrete character facial traits,
+hairstyle, clothing cut/fabric/color, accessories, architectural/environmental setting, directional lighting,
+color palette, and visual style. Start each continuation in the exact pose, gaze, camera motion, action,
+ambience, voice, and musical phrase where the preceding clip ends, and end each clip on a clear visual pose
+and composition that bridges cleanly into the next clip. Advance the scene without repeating previous actions
+or lines. Keep each spoken line verbatim in the original language inside <d>[Language] ...</d>, with its
+speaker, vocal emotion, tone, and pacing identified.
 
-For Ref2VA, keep <Subject N> identities stable in subject_definitions. State what each subject and
-reference preserves in retention_analysis. Use only the supplied <Picture N>, <Video N> and <Audio N>
-labels, preserving their exact numbering and roles. Video frames are sparse samples in source time.
-Audio files are referenced by label only. Never guess their contents. A continuation frame always
+Inside integrated_multimodal_description (for T2VA/I2VA) or detailed_description (for Ref2VA), break each
+clip into 2–4 explicit timestamped beats covering 0.0s to the clip's exact scheduled seconds (e.g.
+[Shot 1, 0.0-3.5s], [Shot 2, 3.5-7.5s], [Shot 3, 7.5-10.0s]; when long_take is enabled, use continuous
+timed phases [0.0-3.5s], [3.5-7.5s], [7.5-10.0s] with zero cuts). For every beat, specify:
+1. Camera grammar: exact shot scale (ECU/CU/MCU/MS/WS/OTS), angle, depth of field, and motivated camera
+   movement with speed and direction (slow push-in, lateral tracking, rack focus, subtle handheld breath).
+2. Lighting, palette & atmosphere: key/rim light direction, color temperature, shadow/highlight contrast,
+   practical light sources, atmospheric particles or weather, and foreground/midground/background textures.
+3. Performance & physical micro-detail: facial micro-expressions, eye-line shifts, posture and weight
+   transfer, step-by-step hand-to-prop mechanics, cloth/hair motion, and exact opening/closing posture.
+4. Synchronized sound: concrete diegetic foley tied to visible actions inside the beat, layered foreground
+   SFX and spatial room tone in overall_soundscape, and specific instrumentation/tempo/dynamics in
+   non_diegetic_music (or "N/A").
+
+For Ref2VA, define every recurring visual subject richly in subject_definitions with stable <Subject N>
+numbers, summarize the clip's visual arc and atmosphere in summary, and list exact appearance, wardrobe,
+prop, and acoustic traits to preserve in retention_analysis. Use only the supplied <Picture N>, <Video N>
+and <Audio N> labels, preserving their exact numbering and roles. Video frames are sparse samples in source
+time. Audio files are referenced by label only. Never guess their contents. A continuation frame always
 represents the immediately preceding clip's final frame. The renderer adds the frame alignment instruction.
 """
 
@@ -265,6 +282,7 @@ def rewrite_storyboard(
     action_notes: str = "",
     sound_mode: str = "original",
     align_grid: bool = False,
+    story_style: str = "cinematic",
 ) -> dict[str, Any]:
     """Rewrite all clips together. Only the local plan controls the cut points."""
     options = continuity_options({"long_take": long_take, "continuity_notes": continuity_notes})
@@ -315,16 +333,22 @@ def rewrite_storyboard(
     provider = rw.get("provider", "gemini")
     if provider not in ("gemini", "openai"):
         raise ValueError(f"不支持的改写后端：{provider}")
-    system = _SYSTEM + continuity_instructions(options) + sound_prompt.instruction(sound_mode)
+    system = (
+        _SYSTEM
+        + rewriter.story_style_instruction(story_style)
+        + continuity_instructions(options)
+        + sound_prompt.instruction(sound_mode)
+    )
     actors = [a for a in chosen.get("image", []) if a.get("character")]
     people = len(actors) if len(actors) > 1 or any(a.get("cast_role") for a in actors) else 0
     if action_logic:
         system = system.replace('"shot_states" and "segments"', '"shot_states", "shot_actions" and "segments"', 1)
         system += actions.instructions(logic) + """
-In shot_states carry the exact resulting locations, quantities and ownership into the next clip.
-For N clips also give N shot_actions as single-line Simplified Chinese strings under 90 characters,
-one per clip, outside segments. Name the concrete object, intended contact or destination and visible
-result of this clip only. Use an empty string for no interaction. No dialogue or numbered labels.
+In shot_states carry the exact resulting locations, quantities, ownership, posture and lighting into the next clip.
+For N clips also give N shot_actions as single-line Simplified Chinese strings under 140 characters,
+one per clip, outside segments. Name the acting subject, prerequisite preparation, concrete object,
+exact contact or destination, and visible physical result of this clip only. Use an empty string for
+no interaction. No dialogue or numbered labels.
 """
     if people:
         system = system.replace('and "segments"', ', "shot_cast" and "segments"', 1)
@@ -339,7 +363,10 @@ language or markup tags, to that person's dialogue field. These are two records 
         parts = rewriter.video_reference_parts(rw, text, chosen, vary_cast=bool(people))
     call = rewriter._call_openai if provider == "openai" else rewriter._call_gemini
     started = time.monotonic()
-    raw = call(rw[provider], rw, system, parts)
+    max_tokens = None
+    if provider == "gemini" and len(schedule) >= 5:
+        max_tokens = max(int(rw.get("max_length", 8192)), min(16384, len(schedule) * 1400 + 1500))
+    raw = call(rw[provider], rw, system, parts, max_tokens=max_tokens)
     result = _parse_storyboard(raw, schedule, refs, logic=action_logic, people=people,
                                owners=performance.slots(chosen), story=tagged_text)
     for part in result["segments"]:

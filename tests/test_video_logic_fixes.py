@@ -1,6 +1,7 @@
 """Tests for H3 video prompt placement, LoRA hygiene, seam loudness matching, T2VA anchor, and first-segment review."""
 from __future__ import annotations
 
+import json
 import subprocess
 import tempfile
 import unittest
@@ -8,7 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from colab import ai_enhance
-from h3_studio import config, direction, enhance_graph, jobs, media, rewriter, sequence, storyboard, workflows
+from h3_studio import config, direction, drafts, enhance_graph, jobs, media, rewriter, sequence, storyboard, workflows
 
 
 class TestVideoLogicFixes(unittest.TestCase):
@@ -275,6 +276,54 @@ class TestVideoLogicFixes(unittest.TestCase):
                 patch.object(ai_enhance, "_upscale_sharpen", side_effect=lambda imgs, r: (calls.append(("up", r)), imgs)[1]):
             ai_enhance._restore("img", 1440, None, None)
         self.assertEqual(calls, [(1440, True), (1080, False), ("up", 1440)])
+
+    def test_rich_story_and_storyboard_detail_and_styles(self):
+        self.assertEqual(rewriter.validate_story_style(None), "cinematic")
+        self.assertEqual(rewriter.validate_story_style("suspense"), "suspense")
+        with self.assertRaises(ValueError):
+            rewriter.validate_story_style("unknown-style")
+
+        cfg = config.load_config()
+        cfg["rewriter"]["gemini"]["api_key"] = "test-key"
+        base_seg = {
+            "integrated_multimodal_description": "[Shot 1, 0.0-6.0s] Morning mist curls over the dock.",
+            "overall_soundscape": "Soft ripples against wooden pilings.",
+            "non_diegetic_music": "N/A",
+        }
+        ref_seg = {
+            "subject_definitions": "<Subject 1> wears a weathered wool coat from <Picture 1>.",
+            "summary": "Atmospheric continuation across the pier.",
+            "retention_analysis": "Keep coat weave, lantern brass, and warm amber rim light.",
+            "detailed_description": "[Shot 1, 0.0-6.0s] Slow push-in as fog drifts past the lamp.",
+            "overall_soundscape": "Distant foghorn and wet footsteps on timber.",
+            "non_diegetic_music": "N/A",
+        }
+        # 5 segments (60s) on Gemini should scale maxOutputTokens > 8192 and include rich 240-360 word + style cues.
+        five = json.dumps({"shot_states": ["s"] * 6, "shot_actions": [""] * 5, "segments": [base_seg, *([ref_seg] * 4)]})
+        with patch.object(rewriter, "_http_json", return_value={"candidates": [{"content": {"parts": [{"text": five}]}}]}) as http:
+            res = storyboard.rewrite_storyboard(cfg, "清晨码头", {}, "T2VA", 60, story_style="suspense")
+        self.assertEqual(len(res["segments"]), 5)
+        payload = http.call_args.args[1]
+        sys_text = payload["system_instruction"]["parts"][0]["text"]
+        self.assertIn("240–360 words", sys_text)
+        self.assertIn("chiaroscuro", sys_text)
+        self.assertGreaterEqual(payload["generationConfig"]["maxOutputTokens"], 8500)
+
+        # Drafts should inject style guidance and use 4096 max_tokens for rich story expansion.
+        lines = json.dumps({"lines": ["第一段清晨雾气弥漫的码头细节", "第二段推门回望的微表情细节", "第三段灯火渐亮的收尾细节"]}, ensure_ascii=False)
+        with patch.object(config, "load_config", return_value=cfg), \
+                patch.object(rewriter, "_http_json", return_value={"candidates": [{"content": {"parts": [{"text": lines}]}}]}) as http:
+            out = drafts.generate({
+                "consent": True, "expected_provider": "gemini", "kind": "description",
+                "mode": "text", "segmented": True, "seconds": 30, "prompt": "码头晨雾",
+                "story_style": "atmosphere",
+            })
+        self.assertEqual(len(out["prompt"].splitlines()), 3)
+        draft_payload = http.call_args.args[1]
+        self.assertEqual(draft_payload["generationConfig"]["maxOutputTokens"], 4096)
+        draft_sys = draft_payload["system_instruction"]["parts"][0]["text"]
+        self.assertIn("120–240 Simplified Chinese characters", draft_sys)
+        self.assertIn("unhurried atmospheric cinema", draft_sys)
 
 
 if __name__ == "__main__":

@@ -67,59 +67,106 @@ CHINESE_NAME = {"image": "图片", "video": "视频", "audio": "音频"}
 BASE_SECTIONS = ("integrated_multimodal_description", "overall_soundscape", "non_diegetic_music")
 REF_SECTIONS = ("subject_definitions", "summary", "retention_analysis", "detailed_description") + BASE_SECTIONS[1:]
 
+STORY_STYLES: dict[str, str] = {
+    "cinematic": (
+        "Visual & narrative style: grounded cinematic realism with rich atmospheric lighting, "
+        "layered foreground/midground/background depth, tactile material textures, nuanced facial "
+        "micro-expressions, motivated camera movement, and natural spatial foley."
+    ),
+    "action": (
+        "Visual & narrative style: kinetic action filmmaking with crisp beat-by-beat physical choreography, "
+        "clear weight transfer and impact reactions, dynamic tracking/low-angle/whip-pan camera energy, "
+        "wind/cloth/debris dynamics, and punchy rhythmic foley."
+    ),
+    "atmosphere": (
+        "Visual & narrative style: unhurried atmospheric cinema prioritizing mood, lingering directional "
+        "light and weather textures (mist, rain, golden hour, reflections), subtle eye-line and breathing "
+        "micro-expressions, gentle dolly/rack-focus camera moves, and spacious room-tone ambience."
+    ),
+    "suspense": (
+        "Visual & narrative style: taut dramatic suspense with high-contrast chiaroscuro lighting, "
+        "tight close-ups and foreground framing that builds tension, deliberate pauses, guarded eye-lines, "
+        "heightened micro-sounds (footsteps, breathing, creaks), and rising dramatic stakes."
+    ),
+    "anime": (
+        "Visual & narrative style: refined theatrical animation direction with expressive silhouettes, "
+        "luminous rim lighting and light bloom, wind-swept hair and fabric motion, bold perspective angles, "
+        "crisp emotional beat accents, and vivid synchronized sound design."
+    ),
+}
+
+
+def validate_story_style(value: object) -> str:
+    if value is None or value == "":
+        return "cinematic"
+    if not isinstance(value, str) or value not in STORY_STYLES:
+        raise ValueError("不支持的叙事与分镜风格。")
+    return value
+
+
+def story_style_instruction(style: str = "cinematic") -> str:
+    return "\n" + STORY_STYLES[validate_story_style(style)] + "\n"
+
+
 SYSTEM_REF = (
     "You enhance prompts for reference-conditioned video and audio generation (Ref2VA). "
     "Infer reference roles from the user's prompt and supplied media. "
-    "Preserve intent and explicit constraints while adding relevant visual and sound details. "
-    "Keep any spoken dialogue in its original language inside <d>[Language] ...</d> tags. "
+    "Preserve intent, core plot, and explicit constraints while enriching the scene with vivid, film-grade "
+    "visual and acoustic detail: timestamped sub-shots covering the exact duration, shot scale and motivated "
+    "camera movement, directional lighting and color atmosphere, character micro-expressions and concrete "
+    "hand-to-prop cause-and-effect, vocal tone/pacing around verbatim <d>[Language] ...</d> dialogue, and "
+    "layered diegetic foley and ambience. "
     "Follow the guide below and return only its six sections in order, "
     "with plain-text headers on separate lines and no Markdown fences.\n\n"
 )
 
 SYSTEM_BASE = (
     "You enhance prompts for video and audio generation ({task}). "
-    "Preserve intent and explicit constraints while adding relevant visual and sound details. "
-    "Keep any spoken dialogue in its original language inside <d>[Language] ...</d> tags. "
+    "Preserve intent, core plot, and explicit constraints while enriching the scene with vivid, film-grade "
+    "visual and acoustic detail: timestamped sub-shots covering the exact duration, shot scale and motivated "
+    "camera movement, directional lighting and color atmosphere, character micro-expressions and concrete "
+    "hand-to-prop cause-and-effect, vocal tone/pacing around verbatim <d>[Language] ...</d> dialogue, and "
+    "layered diegetic foley and ambience. "
     "Follow the guide below. Return the alignment instruction line if the task has one, then only the three core "
     "sections integrated_multimodal_description, overall_soundscape and non_diegetic_music, "
     "with plain-text headers and no Markdown fences.\n\n"
 )
 
-FALLBACK_GUIDE_REF = """MiniMax H3 Ref2VA Prompt Specification (Concise Built-in Fallback):
+FALLBACK_GUIDE_REF = """MiniMax H3 Ref2VA Prompt Specification (Built-in Rich Fallback):
 Output exactly six plain-text sections in this exact order (no markdown code fences):
 
 subject_definitions:
-Define each visual subject referenced from <Picture N> or <Video N> as <Subject 1>, <Subject 2>, etc. Describe exact appearance, hair, clothing, accessories, and setting faithfully matching the supplied images.
+Define each visual subject referenced from <Picture N> or <Video N> as <Subject 1>, <Subject 2>, etc. Describe exact facial features, hairstyle, clothing cut/fabric/color, accessories, build, and physical props faithfully matching the supplied images.
 
 summary:
-One concise paragraph summarizing the target video style, action, pacing, and audio tone.
+One vivid paragraph summarizing the film's visual style, lighting atmosphere, narrative arc, pacing, camera grammar, and audio mood.
 
 retention_analysis:
-List each <Subject N> and reference (<Picture N>, <Video N>, <Audio N>) with what must remain visually or acoustically preserved across shots.
+List each <Subject N> and reference (<Picture N>, <Video N>, <Audio N>) with concrete visual, wardrobe, prop, and vocal traits that must remain strictly preserved across shots.
 
 detailed_description:
-Break the video into timestamped shots ([Shot 1], [Shot 2], ...) spanning 0.00s to target duration. Describe camera framing, camera movement, visible actions, lighting, facial expressions, and spoken dialogue as: (S1) speaks: <d>[Chinese] exact dialogue</d>. Aim for 300-500 English words total.
+Break the video into 2-4 timestamped shots ([Shot 1, 0.0-Xs], [Shot 2, X-Ys], ...) spanning 0.00s to the exact target duration. For each shot specify: shot size (ECU/CU/MCU/MS/WS/OTS), lens depth of field, motivated camera movement and speed, directional lighting and environment textures, facial micro-expressions, gaze shifts, step-by-step physical actions and prop interactions, synchronized diegetic foley, and vocal delivery around spoken lines formatted as: (S1) speaks: <d>[Chinese] exact dialogue</d>. Aim for 320-520 English words total.
 
 overall_soundscape:
-Describe ambient room tone, environmental sounds, and foley SFX.
+Describe layered foreground foley SFX synchronized to on-screen motion plus spatial room tone and environmental ambience.
 
 non_diegetic_music:
-Describe background score/music (or 'N/A' if no background music).
+Describe specific background score instrumentation, tempo, emotional progression, and dynamics (or 'N/A' if no background music).
 """
 
-FALLBACK_GUIDE_BASE = """MiniMax H3 Base (T2VA / I2VA / FL2VA / L2VA) Prompt Specification (Concise Built-in Fallback):
+FALLBACK_GUIDE_BASE = """MiniMax H3 Base (T2VA / I2VA / FL2VA / L2VA) Prompt Specification (Built-in Rich Fallback):
 Output plain text with no markdown fences:
 1. If I2VA, FL2VA, or L2VA, start with the exact alignment sentence on line 1.
 2. Then output exactly three sections:
 
 integrated_multimodal_description:
-Describe global visual style, lighting, color palette, camera grammar, and a timestamped shot-by-shot timeline ([Shot 1, 0.0-Xs], ...) covering the exact target duration. Describe visible actions, camera moves, sound effects, and any spoken lines using <d>[Language] exact dialogue</d>. Aim for 280-450 English words.
+Establish the global visual style, directional lighting, color palette, spatial depth, and lens feel, then write 2-4 timestamped shots ([Shot 1, 0.0-Xs], [Shot 2, X-Ys], ...) covering the exact target duration. For each shot specify shot scale, motivated camera movement, environment details, character micro-expressions, concrete step-by-step actions and prop physics, synchronized foley cues, and vocal delivery around any spoken lines using <d>[Language] exact dialogue</d>. Aim for 320-500 English words.
 
 overall_soundscape:
-Describe environmental ambience and diegetic audio.
+Describe layered environmental ambience, spatial acoustics, and synchronized diegetic foley SFX.
 
 non_diegetic_music:
-Describe background music (or 'N/A').
+Describe specific background music instrumentation, tempo, and mood shift (or 'N/A').
 """
 
 
@@ -601,6 +648,7 @@ def rewrite_video_prompt(
     action_notes: str = "",
     on_camera: list | None = None,
     sound_mode: str = "original",
+    story_style: str = "cinematic",
 ) -> dict[str, Any]:
     logic = actions.options({"action_logic": action_logic, "action_notes": action_notes})
     rw = cfg["rewriter"]
@@ -658,7 +706,7 @@ def rewrite_video_prompt(
         system = SYSTEM_REF + get_guide_text("ref")
     else:
         system = SYSTEM_BASE.format(task=task) + get_guide_text("base")
-    system += actions.instructions(logic) + sound_prompt.instruction(sound_mode)
+    system += story_style_instruction(story_style) + actions.instructions(logic) + sound_prompt.instruction(sound_mode)
     if on_camera is not None:
         system += ("\nUse only the specified performers, in order. An empty cast means an empty cutaway. "
                    "Keep original reference numbers even if there are gaps. Keep spoken words and speakers "

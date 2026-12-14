@@ -525,13 +525,18 @@ def run_rewrite(req: dict[str, Any]) -> dict[str, Any]:
     logic = action_logic.options(req) if mode != "image" else {}
     if mode != "image" and "sound_mode" in req:
         logic["sound_mode"] = sound_prompt.validate(req["sound_mode"])
+    if mode != "image" and "story_style" in req:
+        logic["story_style"] = rewriter.validate_story_style(req["story_style"])
     if req.get("from_scratch") is True and not str(req.get("prompt") or "").strip():
         if req.get("consent") is not True:
             raise ValueError("请先确认由 AI 从零构思。")
-        brief = ("Create a specific original still image with a clear subject, environment, framing and lighting."
+        brief = ("Create a vivid, original still image with rich subject detail, textured environment, "
+                 "clear foreground/background composition, directional lighting, and distinct mood."
                  if mode == "image" else
-                 "Invent an original cinematic scene with a clear opening, progressive action, camera movement "
-                 "and a satisfying ending. Keep appearance and voice consistent without repeating actions.")
+                 "Invent an original, atmospheric cinematic story with distinct character traits and wardrobe, "
+                 "tactile environmental setting and directional lighting, progressive visible actions and prop "
+                 "interactions, motivated camera movements, layered ambient/foley sound, and a resonant ending. "
+                 "Keep appearance and voice consistent without repeating actions.")
         req = dict(req, prompt=brief + " Use supplied references in their assigned roles, if any.")
     if _segmented(req):
         seconds = sequence.duration(req)
