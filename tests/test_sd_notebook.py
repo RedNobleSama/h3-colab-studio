@@ -79,7 +79,10 @@ class TestSDNotebook(unittest.TestCase):
     def test_default_and_incremental_download(self):
         state = self.install()
         self.assertTrue(state["INSTALL_IMAGE"] and state["INSTALL_ENHANCED"])
-        self.assertFalse(state["USE_DRIVE_CACHE"])
+        self.assertTrue(state["USE_DRIVE_CACHE"])
+        self.assertTrue(state["DRIVE_DIRECT"])
+        self.assertTrue(state["BACKUP_OUTPUTS_TO_DRIVE"])
+        self.assertTrue(state["USE_DRIVE_LORAS"])
         self.assertEqual(set(self.checkpoints.iterdir()), {self.checkpoints / XL})
         self.assertIn(("stabilityai/stable-diffusion-xl-base-1.0", XL), self.downloads)
         self.downloads.clear()
@@ -93,7 +96,7 @@ class TestSDNotebook(unittest.TestCase):
     def test_sd_optional_and_disk_preflight(self):
         with patch("shutil.disk_usage", return_value=SimpleNamespace(free=0)):
             with self.assertRaisesRegex(RuntimeError, "空间不足"):
-                self.install()
+                self.install(USE_DRIVE_CACHE=False, DRIVE_DIRECT=False)
         self.assertFalse(self.downloads)
         self.install(INSTALL_ENHANCED=False, INSTALL_IMAGE=False, INSTALL_SDXL=False)
         self.assertEqual(len(self.downloads), 4)
@@ -105,23 +108,23 @@ class TestSDNotebook(unittest.TestCase):
         dest.write_bytes(b"partial")
         self.corrupt.add(XL)
         with self.assertRaisesRegex(RuntimeError, "校验失败"):
-            self.install()
+            self.install(USE_DRIVE_CACHE=False, DRIVE_DIRECT=False)
         self.assertEqual(dest.read_bytes(), b"partial")
         self.corrupt.clear()
-        self.install()
+        self.install(USE_DRIVE_CACHE=False, DRIVE_DIRECT=False)
         self.assertEqual(dest.read_bytes(), XL.encode())
 
     def test_drive_restore_and_corrupt_cache_repair(self):
-        self.install(USE_DRIVE_CACHE=True)
+        self.install(USE_DRIVE_CACHE=True, DRIVE_DIRECT=False)
         self.downloads.clear()
         dest = self.checkpoints / XL
         dest.unlink()
-        self.install(USE_DRIVE_CACHE=True)
+        self.install(USE_DRIVE_CACHE=True, DRIVE_DIRECT=False)
         self.assertFalse(self.downloads)
         self.assertEqual(dest.read_bytes(), XL.encode())
         dest.unlink()
         (self.cache / XL).write_bytes(b"?" * len(XL))
-        self.install(USE_DRIVE_CACHE=True)
+        self.install(USE_DRIVE_CACHE=True, DRIVE_DIRECT=False)
         self.assertEqual(self.downloads, [("stabilityai/stable-diffusion-xl-base-1.0", XL)])
         self.assertEqual((self.cache / XL).read_bytes(), XL.encode())
         self.assertFalse(list(self.root.rglob("*.part")))

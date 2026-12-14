@@ -2,9 +2,9 @@
 
 [开发路线图](ROADMAP.md) · [版本与升级说明](CHANGELOG.md)
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/RedNobleSama/h3-colab-studio/blob/main/colab/H3_Colab_Worker.ipynb)
+[![Open In Colab (一键持久化版)](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/RedNobleSama/h3-colab-studio/blob/main/colab/H3_Quick_Start.ipynb)
 
-**日常使用推荐[一格启动版](colab/H3_Quick_Start.ipynb)**。保存到自己的 Google Drive，选择 GPU，运行唯一的代码单元。首次准备环境和模型，之后自动检查并复用。上方徽章打开的是分步版。
+**日常使用推荐[一格启动版](colab/H3_Quick_Start.ipynb)**（上方徽章直达）。一格版和[分步版](colab/H3_Colab_Worker.ipynb)均已**默认开启 Google Drive 持久化**（统一存放在 `MyDrive/h3-colab`），包含环境缓存、模型直连、LoRA 备份和成品自动落盘。保存到自己的 Google Drive，选择 GPU，运行代码单元即可。
 
 基于 [dseditor/minimax-h3-colab](https://github.com/dseditor/minimax-h3-colab) 重构的 **「本地 Web 控制台 + CLI + Google Colab GPU 算力后端」** 项目：
 
@@ -155,7 +155,7 @@ h3-colab-studio/
 | 更换 Python 主次版本、固定版本或环境归档损坏 | 重新准备环境，模型独立复用。若要主动更新节点，留空 `NODE_REVISIONS_JSON` 并勾选 `REBUILD_ENV` 运行一次。维护选项用完后取消勾选。 |
 | 挂载失败、Drive 写入失败 | 一格版挂载失败会先停止。写入模型失败会保留本地副本并暂停后续下载。检查挂载和剩余空间后重跑。只需要临时运行时，可用分步版关闭所有 Drive 选项。 |
 
-分步版默认关闭持久化。在 ① 勾选 `PERSIST_STUDIO` 即可同时缓存环境、模型并开启成品自动备份到 `MyDrive/h3-colab`，② 可另选 `DRIVE_DIRECT`。只需缓存模型时，在 ② 单独勾选 `USE_DRIVE_CACHE`。
+分步版与一格版现均**默认开启全部持久化**（`PERSIST_STUDIO=True`、`USE_DRIVE_CACHE=True`、`DRIVE_DIRECT=True`、`USE_DRIVE_LORAS=True`、`BACKUP_OUTPUTS_TO_DRIVE=True`），统一存放到 `MyDrive/h3-colab/`。若只需临时运行不挂载 Drive，在分步版取消勾选对应 Drive 选项即可。
 
 **隐私与边界**。根据 [Colab 官方说明](https://research.google.com/colaboratory/faq.html)，托管虚拟机会因空闲或寿命限制被回收。缓存不会保留 GPU、显存、运行中的任务、隧道或尚未下载的成品。环境包使用原安装路径，依赖匹配的 Colab 基础镜像，包含可执行代码。仅使用自己生成且未共享的私人缓存。SHA-256 可发现传输损坏，无法证明第三方提供的归档可信。应用的工作目录、人物素材和访问口令均不纳入环境包。人物 LoRA 仍需单独开启 `USE_DRIVE_LORAS` 和训练时的备份选项。
 

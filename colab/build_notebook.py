@@ -115,8 +115,8 @@ CELLS = [
         "ARCHIVE_SRC = " + repr(ARCHIVE_SRC) + "\n"
         "RUNTIME_SRC = " + repr(RUNTIME_SRC) + "\n"
         "INSTALLER_ID = " + repr(INSTALLER_ID) + "\n"
-        """#@markdown **持久化环境和模型** · 首次挂载私人 Drive，保存 ComfyUI、节点、Python 增量依赖和隧道程序到 `MyDrive/<DRIVE_DIR>/`。② 会同时启用模型缓存和成品备份。不要共享此目录。
-PERSIST_STUDIO = False  #@param {type:"boolean"}
+        """#@markdown **持久化环境和模型** · 默认开启。首次挂载私人 Drive，保存 ComfyUI、节点、Python 增量依赖和隧道程序到 `MyDrive/<DRIVE_DIR>/`。② 会同时启用模型缓存和成品备份。不要共享此目录。
+PERSIST_STUDIO = True  #@param {type:"boolean"}
 #@markdown **Google Drive 存储目录** · 位于 `MyDrive/` 下的相对路径，默认统一存放到 `MyDrive/h3-colab`（含环境、模型、LoRA、成品备份）。
 DRIVE_DIR = "h3-colab"  #@param {type:"string"}
 #@markdown **更新或重建环境** · 仅持久化时生效，重新安装并更新缓存，保留模型。完成后取消勾选。
@@ -218,16 +218,16 @@ INSTALL_SEEDVR2 = False  #@param {type:"boolean"}
 INSTALL_RIFE = False  #@param {type:"boolean"}
 #@markdown **口型同步** · LatentSync 1.6 使用独立 Python 环境，显存 ≥18 GB，预留 18–20 GB 磁盘。含 InsightFace buffalo_l 预训练权重，仅限非商业研究，商用请另核授权。
 INSTALL_LATENTSYNC = False  #@param {type:"boolean"}
-#@markdown **Google Drive 模型缓存** · 勾选或在 ① 启用持久化后，将模型保存到 `MyDrive/<DRIVE_DIR>/models`，口型同步缓存存入 `MyDrive/<DRIVE_DIR>/latentsync`。请预留足够空间。
-USE_DRIVE_CACHE = False  #@param {type:"boolean"}
-#@markdown **直接从 Drive 加载模型** · 需启用缓存。新运行时通过软链接免复制，首次推理可能较慢。保留已就绪的本地副本，关闭直连后重跑 ② 可恢复本地读取。
-DRIVE_DIRECT = False  #@param {type:"boolean"}
+#@markdown **Google Drive 模型缓存** · 默认开启。将模型保存到 `MyDrive/<DRIVE_DIR>/models`，口型同步缓存存入 `MyDrive/<DRIVE_DIR>/latentsync`。请预留足够空间。
+USE_DRIVE_CACHE = True  #@param {type:"boolean"}
+#@markdown **直接从 Drive 加载模型** · 默认开启（需启用缓存）。新运行时通过软链接免复制，首次推理可能较慢。保留已就绪的本地副本，关闭直连后重跑 ② 可恢复本地读取。
+DRIVE_DIRECT = True  #@param {type:"boolean"}
 #@markdown **强制重新校验 Drive 模型** · 默认首次校验后按文件大小和修改时间复用结果。缓存由他人修改或出现加载错误时建议勾选。
 VERIFY_DRIVE_MODELS = False  #@param {type:"boolean"}
-#@markdown **人物 LoRA 备份与恢复**（可选）。挂载 Drive 后，训练时可将选中的权重备份到 `MyDrive/<DRIVE_DIR>/loras`。请勿共享此目录。
-USE_DRIVE_LORAS = False  #@param {type:"boolean"}
-#@markdown **成品自动备份到 Drive** · 勾选或在 ① 启用持久化后，ComfyUI 每完成一个视频/图片/LoRA 自动落盘到 `MyDrive/<DRIVE_DIR>/outputs`，断线或换实例也能直接取回成品。
-BACKUP_OUTPUTS_TO_DRIVE = False  #@param {type:"boolean"}
+#@markdown **人物 LoRA 备份与恢复** · 默认开启。挂载 Drive 后，训练时可将选中的权重备份到 `MyDrive/<DRIVE_DIR>/loras` 并在启动时恢复。请勿共享此目录。
+USE_DRIVE_LORAS = True  #@param {type:"boolean"}
+#@markdown **成品自动备份到 Drive** · 默认开启。ComfyUI 每完成一个视频/图片/LoRA 自动落盘到 `MyDrive/<DRIVE_DIR>/outputs`，断线或换实例也能直接取回成品。
+BACKUP_OUTPUTS_TO_DRIVE = True  #@param {type:"boolean"}
 
 """ + PROFILE_APPLY + """
 import os, shutil, subprocess, sys, time
