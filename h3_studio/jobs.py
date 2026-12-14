@@ -473,10 +473,14 @@ def _segmented(req: dict[str, Any]) -> bool:
     if not isinstance(value, bool):
         raise ValueError("segmented 必须是布尔值 true 或 false。")
     for key, label in (("review", "逐段审核"), ("review_first", "首段定妆确认"), ("review_on_warning", "异常时暂停"),
-                       ("review_on_unchecked", "检测未完成也暂停"), ("auto_direct", "AI 导演")):
+                       ("review_on_unchecked", "检测未完成也暂停"), ("auto_direct", "AI 导演"),
+                       ("align_grid", "帧网格对齐")):
         enabled = req.get(key, False)
         if not isinstance(enabled, bool) or (enabled and not value):
             raise ValueError(f"{label}须为布尔值，且仅支持分段生成。")
+    if "tail_image_ref" in req:
+        if not isinstance(req["tail_image_ref"], bool) or (not req["tail_image_ref"] and not value):
+            raise ValueError("尾帧参考图开关须为布尔值，且仅支持分段生成。")
     if not value and ("shot_states" in req or "intentional_repeats" in req):
         raise ValueError("起止状态和有意重复仅支持分段生成。")
     if req.get("review") and (req.get("review_on_warning") or req.get("review_on_unchecked")):
@@ -533,7 +537,8 @@ def run_rewrite(req: dict[str, Any]) -> dict[str, Any]:
         seconds = sequence.duration(req)
         tagged, chosen, task, extend_src = resolve_video_inputs(req)
         return storyboard.rewrite_storyboard(cfg, tagged, chosen, task, seconds, extend_src,
-                                             **storyboard.continuity_options(req), **logic)
+                                             **storyboard.continuity_options(req),
+                                             align_grid=bool(req.get("align_grid", False)), **logic)
     if mode == "image":
         tagged, refs = resolve_image_inputs(req)
         if req.get("engine") in sd.SD_ENGINES:
@@ -764,6 +769,7 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
 
     fast = bool(req.get("fast", True))
     intensity = str(req.get("intensity", "off"))
+    stylized_lora = bool(req.get("stylized_lora", False))
     if engine == "lite":
         wf, seed, total_steps, transition_step = build_lite_video_workflow(
             final_prompt,
@@ -786,6 +792,7 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
             intensity=intensity,
             seed=req.get("seed", -1),
             extend_tail_remote=extend_tail_remote,
+            stylized_lora=stylized_lora,
         )
 
     _prepare_gpu(cfg, colab_url, engine)
@@ -805,6 +812,7 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
         "seconds": seconds,
         "intensity": intensity,
         "fast": fast,
+        "stylized_lora": stylized_lora,
         "steps": total_steps,
         "transition_step": transition_step,
         "tray": req.get("tray", []),
@@ -1791,6 +1799,7 @@ def _run_single_migration(job: dict[str, Any]) -> None:
                     cfg, job["final_prompt"], task, chosen, seconds=float(job["seconds"]),
                     size=size, fast=bool(job.get("fast", True)), intensity=str(job.get("intensity", "off")),
                     seed=job.get("seed", -1), extend_tail_remote=extend_tail_remote,
+                    stylized_lora=bool(job.get("stylized_lora", False)),
                 )
             _prepare_gpu(cfg, url, engine)
         else:

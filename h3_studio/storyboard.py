@@ -104,6 +104,34 @@ def plan_frames(seconds: float) -> list[int]:
     return [base + 1] * extra + [base] * (count - extra)
 
 
+def plan_frames_aligned(seconds: float, *, context_length: int = 22, has_extend: bool = False) -> list[int]:
+    """Align segment frame counts to H3's 17k+5 grid to minimize discarded tail frames."""
+    if not 15 < seconds <= MAX_VIDEO_SECONDS:
+        raise ValueError(f"分段生成时长须大于 15 秒且不超过 {MAX_VIDEO_SECONDS:g} 秒。")
+    total = round(seconds * FPS)
+    max_seg = 14 * FPS
+    count = math.ceil(total / max_seg)
+    ctx = max(0, int(context_length))
+    rems = [(5 - ctx) % 17 if (i > 0 or has_extend) else 5 for i in range(count)]
+    min_waste = (sum(rems) - total) % 17
+    target_ceil = total + min_waste
+    k_total = (target_ceil - sum(rems)) // 17
+    q, r = divmod(k_total, count)
+    ceils = [(q + (1 if i < r else 0)) * 17 + rems[i] for i in range(count)]
+    wastes = [min_waste // count + (1 if i < min_waste % count else 0) for i in range(count)]
+    frames = [c - w for c, w in zip(ceils, wastes)]
+    for _ in range(count * 2):
+        over = [i for i, f in enumerate(frames) if f > max_seg]
+        under = [i for i, f in enumerate(frames) if f + 17 <= max_seg]
+        if not over or not under:
+            break
+        frames[over[0]] -= 17
+        frames[under[-1]] += 17
+    if any(not 1 <= f <= max_seg for f in frames) or sum(frames) != total:
+        return plan_frames(seconds)
+    return frames
+
+
 _SYSTEM = """Write a continuous MiniMax H3 video storyboard. Return only a JSON object with keys
 "shot_states" and "segments". For N clips give N+1 short single-line shot_states in Simplified Chinese.
 They describe the opening, each shared cut once, and the ending. Record the subject's position,
@@ -236,6 +264,7 @@ def rewrite_storyboard(
     action_logic: bool = True,
     action_notes: str = "",
     sound_mode: str = "original",
+    align_grid: bool = False,
 ) -> dict[str, Any]:
     """Rewrite all clips together. Only the local plan controls the cut points."""
     options = continuity_options({"long_take": long_take, "continuity_notes": continuity_notes})
@@ -253,7 +282,11 @@ def rewrite_storyboard(
         raise ValueError("分段生成最多支持 8 张参考图，需预留一张用于上一段尾帧。")
 
     schedule = []
-    plan = plan_frames(duration)
+    ctx_len = int((cfg.get("extend") or {}).get("context_length", 22))
+    plan = (
+        plan_frames_aligned(duration, context_length=ctx_len, has_extend=extend_src is not None)
+        if align_grid else plan_frames(duration)
+    )
     for index, frames in enumerate(plan):
         if task in FRAME_TASKS:
             roles = frame_roles(task, index, len(plan))

@@ -444,6 +444,7 @@
                 <label><input type="radio" name="reviewMode" id="reviewInput" />逐段审核</label>
               </fieldset>
               <label class="segment-toggle"><input type="checkbox" id="reviewFirstInput" />首段定妆确认（仅第 1 段后暂停，满意后自动拍完其余段）</label>
+              <label class="segment-toggle"><input type="checkbox" id="alignGridInput" checked />对齐 H3 帧网格（减少每段结尾被硬裁的冗余帧）</label>
               <div class="muted" id="reviewHint" role="status"></div>
               <details class="continuity-options" id="continuityOptions">
                 <summary>连续镜头与 AI 导演<span id="continuitySummary"></span></summary>
@@ -457,6 +458,11 @@
                   <textarea id="continuityNotes" rows="2" maxlength="500" aria-describedby="continuityHint"
                     placeholder="例如，主角始终穿墨绿围裙，右手端白瓷杯，阳光从左侧照入。"></textarea>
                   <div class="muted" id="continuityHint">每段都会使用。请用自然语言描述，素材编号和台词写在分镜里。</div>
+                  <label class="segment-toggle">
+                    <input id="tailImageRefInput" type="checkbox" checked />
+                    <strong>续拍同时附带尾帧参考图</strong>
+                  </label>
+                  <div class="muted">已有清晰人物主图时，若觉得新段首秒容易定格或重复，可取消此项，仅用 Motion Context 衔接动作。</div>
                   <label class="segment-toggle">
                     <input id="autoDirectInput" type="checkbox" aria-describedby="directorHint" />
                     <strong>AI 导演</strong><span id="directorCalls"></span>
@@ -571,18 +577,22 @@
             <label class="param" id="speedParam">
               <span>采样步数</span>
               <select id="fastInput">
-                <option value="true" selected>快速模式（8 步：4低+4高）</option>
-                <option value="false">精细模式（12 步：6低+6高）</option>
+                <option value="true" selected>快速模式（8 步：4低+4高，适合试拍）</option>
+                <option value="false">精细模式（12 步：6低+6高，复杂动作更稳）</option>
               </select>
             </label>
             <label class="param" id="intensityParam">
               <span>动作增强 LoRA</span>
               <select id="intensityInput">
-                <option value="off" selected>关闭（对话/剧情推荐）</option>
+                <option value="off" selected>关闭（纯净默认，对话/剧情推荐）</option>
                 <option value="low">低强度 (0.6x)</option>
                 <option value="mid">中强度 (1.0x)</option>
                 <option value="high">高强度 (1.3x 动作/打斗)</option>
               </select>
+            </label>
+            <label class="param">
+              <span>风格化 LoRA</span>
+              <label class="segment-toggle"><input type="checkbox" id="stylizedLoraInput" />启用 MysticXXX（默认关闭以保持自然光影）</label>
             </label>
             <label class="param">
               <span>随机种子 (-1 随机)</span>

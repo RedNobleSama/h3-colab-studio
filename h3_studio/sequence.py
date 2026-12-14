@@ -65,7 +65,12 @@ def create_job(
         if frames[0] <= 0:
             raise ValueError("续拍时长不足，请增加生成秒数。")
     else:
-        frames = storyboard.plan_frames(seconds)
+        if req.get("align_grid"):
+            frames = storyboard.plan_frames_aligned(
+                seconds, context_length=int(cfg["extend"]["context_length"]), has_extend=source is not None,
+            )
+        else:
+            frames = storyboard.plan_frames(seconds)
     logic = action_logic.options(req)
     actions = action_logic.shot_actions(req, len(frames))
     plan = storyboard.shot_plan(req, len(frames))
@@ -108,6 +113,9 @@ def create_job(
         "aspect": req.get("aspect", "16:9"), "resolution": req.get("resolution", "540p"),
         "width": size[0], "height": size[1], "seconds": seconds, "seed": seed,
         "fast": bool(req.get("fast", True)), "intensity": str(req.get("intensity", "off")),
+        "stylized_lora": bool(req.get("stylized_lora", False)),
+        "tail_image_ref": bool(req.get("tail_image_ref", True)),
+        "align_grid": bool(req.get("align_grid", False)),
         "tray": req.get("tray", []), "references": refs, "settings": settings,
         "sound_mode": sound_mode,
         "segmented": True, "segment_index": 0, "review": req.get("review", False), "review_revision": 0,
@@ -158,10 +166,11 @@ def output_files(job: dict) -> set[str]:
 def fork_plan(job: dict) -> dict:
     """Copy only rendering fields. Never inherit previous approvals, transfers, stats or outputs."""
     keys = ("colab_url", "mode", "task", "engine", "prompt", "final_prompt", "aspect", "resolution",
-            "width", "height", "seconds", "seed", "fast", "intensity", "tray", "references", "settings",
+            "width", "height", "seconds", "seed", "fast", "intensity", "stylized_lora", "tail_image_ref", "align_grid",
+            "tray", "references", "settings",
             "segmented", "single_take", "extend", "project_id", "project_name", "character_id", "character_name",
             "co_star_ids", "cast_roles", "cast_guidance", "shot_cast", "cast_slots",
-            "first_id", "last_id", "long_take", "continuity_notes", "sound_mode",
+            "first_id", "last_id", "long_take", "continuity_notes", "sound_mode", "review_first",
             "shot_states", "intentional_repeats", "action_logic", "action_notes")
     return dict({k: job[k] for k in keys if k in job}, id=f"series_{uuid.uuid4().hex}",
                 created=time.time(), parent_id=job["id"], review_revision=0)
@@ -496,9 +505,11 @@ def build_workflow(job: dict[str, Any], assets: dict[str, dict[str, Any]], clien
             media.extract_last_frame(tail, last)
             prefix = f"h3s_{job['id']}_{index}"
             tail_remote = client.upload_file(url, tail, remote_name=f"{prefix}.mp4", force=True)
-            image = client.upload_file(url, last, remote_name=f"{prefix}.png", force=True)
-            chosen["image"].append({"remote_name": image})
-            prompt = continuation_prompt(prompt, len(chosen["image"]))
+            include_tail_image = job.get("tail_image_ref", True) or not chosen["image"]
+            if include_tail_image:
+                image = client.upload_file(url, last, remote_name=f"{prefix}.png", force=True)
+                chosen["image"].append({"remote_name": image})
+                prompt = continuation_prompt(prompt, len(chosen["image"]))
             # Pure text long videos (T2VA with no user reference images) drift across 3+ clips
             # if each clip only sees the previous tail. Pin an anchor frame from clip 1 as well.
             if job.get("task") == "T2VA" and not job.get("references") and index >= 2:
@@ -524,6 +535,7 @@ def build_workflow(job: dict[str, Any], assets: dict[str, dict[str, Any]], clien
     return workflows.build_enhanced_video_workflow(
         cfg, prompt, task, chosen, seconds=frames / FPS, size=size, fast=job["fast"],
         intensity=job["intensity"], seed=part["seed"], extend_tail_remote=tail_remote, last_frame_remote=last_remote,
+        stylized_lora=bool(job.get("stylized_lora", False)),
     )
 
 
@@ -549,7 +561,8 @@ def _single_workflow(job: dict, assets: dict, client: Any, chosen: dict, prompt:
             image = client.upload_file(job["colab_url"], last, remote_name=prefix + ".png", force=True)
             chosen["image"].append({"remote_name": image})
     return workflows.build_enhanced_video_workflow(settings, prompt, job["task"], chosen, **args, fast=job["fast"],
-                                                   intensity=job["intensity"], extend_tail_remote=tail_remote)
+                                                   intensity=job["intensity"], extend_tail_remote=tail_remote,
+                                                   stylized_lora=bool(job.get("stylized_lora", False)))
 
 
 def assemble(job: dict[str, Any], assets: dict[str, dict[str, Any]]) -> Path:

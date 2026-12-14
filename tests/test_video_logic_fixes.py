@@ -7,10 +7,75 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from h3_studio import config, jobs, media, rewriter, sequence, workflows
+from h3_studio import config, jobs, media, rewriter, sequence, storyboard, workflows
 
 
 class TestVideoLogicFixes(unittest.TestCase):
+    def test_plan_frames_aligned_minimizes_h3_grid_waste_across_durations(self):
+        def waste(frames_list, ctx=22):
+            out = []
+            for i, f in enumerate(frames_list):
+                n = f + (ctx if i > 0 else 0)
+                g = max(5, n) + (5 - (max(5, n) % 17)) % 17
+                out.append(g - n)
+            return out
+
+        for sec in (20, 30, 40, 45, 60, 90, 120, 150):
+            orig = storyboard.plan_frames(sec)
+            aligned = storyboard.plan_frames_aligned(sec, context_length=22)
+            self.assertEqual(sum(aligned), round(sec * config.FPS))
+            self.assertEqual(len(aligned), len(orig))
+            self.assertTrue(all(1 <= f <= 14 * config.FPS for f in aligned))
+            self.assertLessEqual(max(waste(aligned)), max(waste(orig)))
+        self.assertEqual(storyboard.plan_frames_aligned(20, context_length=22), [242, 238])
+        self.assertLessEqual(max(waste(storyboard.plan_frames_aligned(30, context_length=22))), 6)
+        self.assertLessEqual(max(waste(storyboard.plan_frames_aligned(90, context_length=22))), 1)
+
+    def test_tail_image_ref_false_skips_redundant_ref_image_when_portrait_exists(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_dir, lib_dir, tmp_dir = root / "outputs", root / "library", root / "tmp"
+            out_dir.mkdir()
+            lib_dir.mkdir()
+            tmp_dir.mkdir()
+            (out_dir / "s_01.mp4").write_bytes(b"clip1")
+            (lib_dir / "hero.png").write_bytes(b"png")
+            cfg = config.load_config()
+            assets = {"a1": {"id": "a1", "kind": "image", "file": "hero.png", "remote_name": "hero.png"}}
+            job = {
+                "id": "series_notail",
+                "colab_url": "https://example.trycloudflare.com",
+                "mode": "ref",
+                "task": "Ref2VA",
+                "engine": "enhanced",
+                "width": 960,
+                "height": 544,
+                "fast": True,
+                "intensity": "off",
+                "stylized_lora": False,
+                "tail_image_ref": False,
+                "references": [{"id": "a1", "use_audio": True}],
+                "settings": {k: cfg[k] for k in ("steps", "loras", "extend", "intensity_multipliers")},
+                "segmented": True,
+                "segment_index": 1,
+                "segments": [
+                    {"frames": 240, "seconds": 10.0, "prompt": "p1", "seed": 1, "file": "s_01.mp4"},
+                    {"frames": 240, "seconds": 10.0, "prompt": "p2", "seed": 2},
+                ],
+            }
+            remote = Mock()
+            remote.upload_file.side_effect = lambda url, path, remote_name, **kw: remote_name
+            with patch.object(config, "OUTPUTS_DIR", out_dir), \
+                    patch.object(config, "LIBRARY_DIR", lib_dir), \
+                    patch.object(config, "TMP_DIR", tmp_dir), \
+                    patch.object(media, "make_segment_tail"), \
+                    patch.object(media, "extract_last_frame"):
+                wf, *_ = sequence.build_workflow(job, assets, remote)
+            cond_in = wf[workflows.N_COND]["inputs"]
+            self.assertIn("ref_images.ref_image_0", cond_in)
+            self.assertNotIn("ref_images.ref_image_1", cond_in)
+            self.assertIn("mc", wf)
+            self.assertNotIn("400", wf)
     def test_continuation_prompt_inserts_before_soundscape_not_inside_music(self):
         structured = (
             "subject_definitions:\n<Subject 1> rider.\n\n"
