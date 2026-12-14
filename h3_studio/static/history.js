@@ -38,10 +38,12 @@ globalThis.studioHistory = (() => {
   async function refresh(poll) {
     const query = key();
     const validator = tag && last === query ? tag : "";
+    let reachedStudio = false;
     try {
       const response = await fetch("/api/jobs/page?" + query, {
         cache: "no-store", headers: validator ? {"If-None-Match":validator} : {},
       });
+      reachedStudio = true;
       if (query !== key() || (validator && response.status === 304)) return;
       const data = await response.json().catch(() => null);
       if (!response.ok || !data?.ok) throw new Error(data?.error || "任务列表暂时不可用。");
@@ -50,6 +52,7 @@ globalThis.studioHistory = (() => {
       globalThis.studioTraining?.syncCompleted(state.jobs, rows);
       const moved = !meta || query !== last || page !== data.page;
       page = data.page;
+      state.jobsOffline = false;
       state.jobs = rows;
       const {jobs, order, ...details} = data;
       meta = details;
@@ -63,7 +66,9 @@ globalThis.studioHistory = (() => {
     } catch (error) {
       if (query !== key()) return;
       tag = null;
-      $("jobsCount").textContent = "刷新失败，正在重试";
+      state.jobsOffline = !reachedStudio;
+      globalThis.studioUI?.connection(state.colabInfo);
+      $("jobsCount").textContent = reachedStudio ? "刷新失败，正在重试" : "工作台未响应，正在重试";
       if (!poll) toast(error.message, "err");
     }
   }

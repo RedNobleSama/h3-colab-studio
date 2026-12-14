@@ -45,8 +45,10 @@ def _wait_job(job_id: str, timeout_min: int = 40) -> dict[str, Any]:
         if st == "error":
             raise RuntimeError(f"生成失败：{job.get('error')}")
         prog = job.get("progress") or {}
-        if job.get("sync_error"):
-            label = f"同步中断，正在重试：{job['sync_error']}"
+        if job.get("sync_notice"):
+            label = f"进度延迟，正在自动重试。{job['sync_notice']}"
+        elif job.get("sync_error"):
+            label = f"同步中断，正在重试。{job['sync_error']}"
         else:
             label = prog.get("label") or st
             if prog.get("percent") is not None:

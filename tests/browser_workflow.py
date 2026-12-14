@@ -92,6 +92,51 @@ class BrowserWorkflow(unittest.TestCase):
             return json.dumps(report)
         return answer
 
+    def test_worker_recovery_mobile_recovers_original_queue_without_new_submission(self):
+        class NetworkWorker(fixture.LocalVideoHandler):
+            def do_GET(self):
+                if self.path != "/queue":
+                    return super().do_GET()
+                if self.server.offline:
+                    self.send_error(502, "test tunnel outage")
+                else:
+                    self.respond({"queue_running": [[1, "working"]], "queue_pending": []})
+
+        self.worker.offline = False
+        self.worker.RequestHandlerClass = NetworkWorker
+        page = self.open(360)
+        get = page.locator
+        get('button[data-pane="jobs"]').click()
+        self.worker.offline = True
+        jobs._record_job(dict(id="working", status="running", mode="text", seconds=8, prompt="回到原队列",
+                              colab_url=config.load_config()["colab_url"]))
+        card = get(".job-card").first
+        expect(card).to_contain_text("进度延迟")
+        expect(card).to_contain_text("HTTP 502")
+        expect(card).not_to_contain_text("仅移除本地记录")
+        expect(get("#workerLabel")).to_have_text("进度延迟")
+        expect(card).to_contain_text("同步中断", timeout=24000)
+        expect(get("#workerLabel")).to_have_text("同步中断")
+        expect(card).to_contain_text("查找原任务")
+        expect(card).to_contain_text("连续 3 次")
+        get("#workerOpen").click()
+        get("#workerRecovery summary").click()
+        expect(get("#workerRecovery")).to_contain_text("RECONNECT_TUNNEL")
+        get("#btnCheckColab").click()
+        expect(get("#workerSync")).to_contain_text("任务队列")
+        expect(get("#workerLabel")).to_have_text("队列异常")
+        self.assertFalse(get("#workerDialog").evaluate("el => el.scrollWidth > el.clientWidth + 2"))
+        self.worker.offline = False
+        get("#btnCheckColab").click()
+        expect(get("#workerLabel")).to_have_text("Colab 已连接")
+        expect(get("#workerSync")).to_be_hidden()
+        get("#workerDone").click()
+        expect(card).not_to_contain_text("查找原任务")
+        self.assertEqual(jobs._get_job("working")["status"], "running")
+        self.assertNotIn("sync_error", jobs._get_job("working"))
+        self.assertFalse(self.worker.prompts)
+        self.assertFalse(self.errors + self.outside)
+
     def sound_example(self):
         path = config.DATA_DIR / "rumble.mp4"
         subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=s=160x96:d=4:r=24",

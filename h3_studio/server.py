@@ -56,6 +56,7 @@ from .jobs import (
     set_character_profile,
     set_scene,
     submit_video_job,
+    wake_reconnected,
 )
 from .rewriter import guides_status, sync_official_guides, test_provider
 
@@ -535,7 +536,9 @@ class StudioHandler(BaseHTTPRequestHandler):
                     patch = {"colab_url": info["url"]}
                     if token:
                         patch["colab_token"] = token
-                    _save_config(patch, started=started)
+                    saved = _save_config(patch, started=started)
+                    if info.get("queue") and saved.get("colab_url") == info["url"]:
+                        wake_reconnected(info["url"])
                 self._send_json(info)
                 return
 

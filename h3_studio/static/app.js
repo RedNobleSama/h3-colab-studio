@@ -132,14 +132,11 @@ function renderColabStatus(info, errMsg = "") {
   $("workerAdvice").classList.toggle("hidden", !info?.advice?.length);
   $("workerAdviceBody").textContent = (info?.advice || []).join(" ");
   if (info?.has_colab_token) $("workerToken").placeholder = "已保存口令";
-  const dot = $("connDot");
   const summary = $("gpuSummary");
   const badges = $("capBadges");
   badges.innerHTML = "";
 
   if (!info) {
-    dot.className = errMsg ? "status-dot err" : "status-dot";
-    dot.title = errMsg ? "检测失败" : "尚未检测";
     if (errMsg) {
       summary.innerHTML = `<span style="color:#fca5a5">${escapeHtml(errMsg)}</span>`;
     } else if ($("colabUrlInput").value.trim()) {
@@ -150,9 +147,9 @@ function renderColabStatus(info, errMsg = "") {
     return;
   }
 
-  dot.className = "status-dot ok";
-  dot.title = "已连接";
-  summary.textContent = `已连接 Colab GPU：${info.gpu} · ${info.vram_total_gb} GiB VRAM（空闲 ${info.vram_free_gb} GiB）· 延迟 ${info.latency_ms}ms`;
+  const queue = Number.isInteger(info.queue?.running)
+    ? ` · 执行 ${info.queue.running} 项，排队 ${info.queue.pending} 项` : "";
+  summary.textContent = `上次检测 · ${info.gpu} · ${info.vram_total_gb} GiB VRAM（空闲 ${info.vram_free_gb} GiB）· 延迟 ${info.latency_ms}ms${queue}`;
 
   const caps = info.capabilities || {};
   const list = [
@@ -202,7 +199,8 @@ async function checkColab(save = true) {
     if (token && token === $("workerToken").value.trim()) $("workerToken").value = "";
     state.colabInfo = info;
     renderColabStatus(info);
-    toast(`已连接 ${info.gpu} (${info.vram_total_gb} GiB)`, "ok");
+    if (info.queue_error) toast("设备可用，任务队列暂时无法读取。", "err");
+    else toast(`已连接 ${info.gpu} (${info.vram_total_gb} GiB)`, "ok");
   } catch (e) {
     if (checkId !== colabCheckId) return;
     state.colabInfo = null;
@@ -1626,12 +1624,12 @@ function renderBatch() {
   for (let i = 1; i <= total; i++) {
     const job = jobs.find((j) => j.batch_index === i);
     const card = list.children[i - 1] || document.createElement("div");
-    const key = JSON.stringify([job?.id, job?.status, job?.local_file, job?.sync_error]);
+    const key = JSON.stringify([job?.id, job?.status, job?.local_file, job?.sync_error, job?.sync_notice]);
     if (card.dataset.renderKey === key) continue;
     card.dataset.renderKey = key;
     card.className = "candidate";
     const url = job?.status === "done" && job.local_file ? `/media/outputs/${encodeURIComponent(job.local_file)}` : "";
-    const message = !job ? "暂无任务记录" : job.sync_error ? "等待恢复连接"
+    const message = !job ? "暂无任务记录" : job.sync_error ? "等待恢复连接" : job.sync_notice ? "进度延迟"
       : { unconfirmed: "待确认，请查找原任务", queued: "排队中", running: "生成中", downloading: "下载中", cancelled: "已取消", error: "生成失败，请查看任务卡" }[job.status] || "准备中";
     const variant = loraVariant(job);
     const settings = variant ? [job.checkpoint, job.lora_name && `${job.lora_name} × ${job.lora_strength}`,
@@ -1708,7 +1706,14 @@ function showJobPrompts(job, sd, imageModel) {
   $("promptModal").classList.remove("hidden");
 }
 
+function syncTiming(job) {
+  const time = stamp => new Date(stamp * 1000).toLocaleTimeString("zh-CN", {hour12:false});
+  const retry = job.retry_after ? `预计 ${time(job.retry_after)} 再试` : "等待下次同步";
+  return job.sync_since ? `从 ${time(job.sync_since)} 起连续 ${job.sync_failures} 次未同步 · ${retry}` : "";
+}
+
 function renderJobs() {
+  globalThis.studioUI?.connection(state.colabInfo);
   globalThis.studioFlow?.refresh();
   globalThis.studioEditQueue?.render();
   renderBatch();
@@ -1738,13 +1743,16 @@ function renderJobs() {
     const old = cards.get(job.id);
     const segments = job.segments || [];
     const key = JSON.stringify([
-      job.status, job.local_file, job.clip_file, job.error, job.sync_error, job.sync_error ? null : job.progress,
+      job.status, job.local_file, job.clip_file, job.error, job.sync_error, job.sync_notice, !!job.sync_since,
+      job.sync_error || job.sync_notice ? null : job.progress,
       job.summary && job.prompt, job.project_name, job.worker_seconds, job.sound_mode, job.audio_report,
       job.cancel_requested, !!job.remote_output, job.segment_index, segments.map((s) => [s.file, s.continuity?.warning, s.continuity?.available]),
       job.retry_stage, job.submission_uncertain, job.invalid_video, job.colab_url, job.stop_after_segment, job.review_revision,
       job.review_reason, job.review_message, job.auto_direct, job.action_review, job.long_take, job.pause_after_retake,
     ]);
     if (old?.dataset.renderKey === key) {
+      // Preserve the recovery address and focus when only the retry time changes.
+      if (job.sync_since) old.querySelector(".sync-timing").textContent = syncTiming(job);
       if (old !== list.children[index]) list.insertBefore(old, list.children[index] || null);
       continue;
     }
@@ -1787,7 +1795,7 @@ function renderJobs() {
     }).join("");
     const metaBadges = [
       job.trial_for ? '<span class="badge ok">4 秒试拍</span>' : "",
-      `<span class="badge ${stCls}">${escapeHtml(stLabel)}</span>`,
+      `<span class="badge ${stCls}">${escapeHtml(job.sync_notice ? "进度延迟" : job.sync_error && job.status !== "unconfirmed" ? "同步中断" : stLabel)}</span>`,
       `<span class="badge">${escapeHtml(taskLabel || job.task || job.mode)}</span>`,
       job.character_id ? `<span class="badge ok">${escapeHtml(job.character_name || "人物参考")}${job.lead_count > 1 ? " · " + Number(job.lead_count) + " 位主角" : ""}</span>` : "",
       job.video_batch_id ? `<span class="badge">视频 ${job.video_index}/${job.video_count}</span>` : "",
@@ -1814,8 +1822,10 @@ function renderJobs() {
     const disconnected = (remoteActive && !!job.sync_error) || job.status === "unconfirmed";
     if (job.status === "unconfirmed") {
       bodyHtml = '<div class="param-warn">提交回执丢失，正在核对原队列和历史。请勿重复提交。更换隧道后请先在顶部连接，再点「查找原任务」。</div>';
+    } else if (job.sync_notice) {
+      bodyHtml = `<div class="sync-delay">上次状态 · ${escapeHtml(stLabel)}。正在重试，暂时无需操作。<br>${escapeHtml(job.sync_notice)}</div>`;
     } else if (disconnected) {
-      bodyHtml = `<div class="param-warn">暂时无法同步 Colab 任务进度，正在重试。<br>${escapeHtml(job.sync_error)}</div>`;
+      bodyHtml = `<div class="param-warn">上次状态 · ${escapeHtml(stLabel)}。仍在重试，请勿重复提交。<br>${escapeHtml(job.sync_error)}</div>`;
     } else if (remoteActive || localActive) {
       const prog = job.progress || { label: stLabel, percent: 5, eta: null };
       const percent = Math.max(0, Math.min(100, Number(prog.percent) || 0));
@@ -1846,6 +1856,8 @@ function renderJobs() {
       ${isEnhance ? `<div class="job-model">${escapeHtml(globalThis.studioEnhance?.summary(job.enhancement))}</div>` : ""}
       <div class="job-prompt" title="${escapeHtml(description)}">${escapeHtml(description)}</div>
       ${bodyHtml}
+      ${job.status === "unconfirmed" && job.sync_since ? `<div class="param-warn">${escapeHtml(job.sync_error)}</div>` : ""}
+      ${job.sync_since ? `<div class="sync-timing muted">${escapeHtml(syncTiming(job))}</div>` : ""}
       ${job.status === "review" && job.review_message ? `<div class="param-warn">${escapeHtml(job.review_message)}</div>` : ""}
       ${warnings}
       ${soundCheck(job)}

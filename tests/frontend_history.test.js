@@ -30,6 +30,21 @@ function result(jobs, tag, extra={}) {
     async json() { return {ok:true, jobs, page:1, pages:2, total:55, revision:tag, ...extra}; }};
 }
 
+test("本机无法访问时保留任务，恢复后刷新所有记录并清除提示", async () => {
+  const {history, state, calls, replies, $} = setup();
+  replies.push(result([{id:"saved"}],"start"));
+  await history.load();
+  replies.push(Promise.reject(new TypeError("Failed to fetch")));
+  await history.load(true);
+  assert.equal(state.jobsOffline,true);
+  assert.match($("jobsCount").textContent,/工作台未响应/);
+  assert.equal(state.jobs[0].id,"saved");
+  replies.push(result([{id:"saved"}],"after"));
+  await history.load(true);
+  assert.equal(calls[2].tag,undefined);
+  assert.equal(state.jobsOffline,false);
+});
+
 test("单行进度、完成置换、移除和无变化沿用当前页，其余任务不重建", async () => {
   const {history, state, replies, calls, draws} = setup();
   const stable = {id:"b", status:"done"};

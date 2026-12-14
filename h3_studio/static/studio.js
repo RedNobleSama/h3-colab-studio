@@ -29,10 +29,47 @@ globalThis.studioUI = (() => {
     if (message) toast(message, "err");
   }
 
-  function connection(info, error) {
-    $("workerLabel").textContent = info ? "Colab 已连接" : error ? "重新连接" : "连接 Colab";
+  let checkError = "", interruptedUrl = "";
+  function connection(info, error = checkError) {
+    checkError = error;
+    const address = $("colabUrlInput").value.trim().replace(/\/+$/, "");
+    const url = info?.url || (address.includes("://") ? address : "https://" + address);
+    const alerts = globalThis.studioHistory?.info()?.sync_alerts;
+    const alert = alerts?.[url];
+    if (interruptedUrl !== url) interruptedUrl = "";
+    if (alerts && !state.jobsOffline) {
+      const recovered = interruptedUrl && !alert;
+      interruptedUrl = alert ? url : "";
+      // A failed startup check may still be on screen after automatic recovery.
+      // Only recheck the saved URL, never an unsaved address or new token.
+      if (recovered && (error || info?.queue_error) && url === state.config?.colab_url && !$("workerToken").value) {
+        void checkColab(false);
+      }
+    }
+    const delayed = alert === "delayed";
+    let label = info ? "Colab 已连接" : error ? "重新连接" : "连接 Colab";
+    let note = "";
+    if (state.jobsOffline) {
+      label = "工作台未响应";
+      note = "浏览器无法连接本地工作台，任务列表可能已过期。请检查工作台进程和本地网络。";
+    } else if (info?.queue_error) {
+      label = "队列异常";
+      note = "设备和节点可用。" + info.queue_error;
+    } else if (alert) {
+      label = delayed ? "进度延迟" : "同步中断";
+      note = delayed ? "暂时无法更新任务进度，正在自动重试。"
+        : "当前地址有任务未能同步。请查看任务卡上的原因，先查找原任务，避免重复生成。";
+    }
+    const dot = $("connDot");
+    dot.className = "status-dot" + (error ? " err" : note ? " warn" : info ? " ok" : "");
+    dot.title = label;
+    $("workerOpen").classList.toggle("sync-warning", !!note || !!error);
+    $("workerOpen").title = note || error || info?.gpu || "设置算力地址和口令";
+    $("workerLabel").textContent = label;
     $("workerDone").classList.toggle("hidden", !info);
-    $("workerOpen").title = info?.gpu || error || "设置算力地址和口令";
+    $("workerSync").hidden = !note;
+    if ($("workerSync").textContent !== note) $("workerSync").textContent = note;
+    $("workerRecovery").hidden = !!state.jobsOffline || !(error || info?.queue_error || alert === "interrupted");
   }
 
   function promptSource() {

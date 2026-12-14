@@ -23,10 +23,10 @@ steps rank drive_saved backup segmented single_take segment_index long_take revi
 review_on_unchecked review review_revision review_reason auto_direct director_target
 pause_after_retake stop_after_segment parent_id retake_from retake_only match_next
 repair_existing reused_output sound_mode audio_report
-submission_uncertain cancel_requested retry_stage invalid_video progress
+submission_uncertain cancel_requested retry_stage invalid_video progress sync_since sync_failures retry_after
 """.split()
 _VIDEO = "id mode status task project_name project_id local_file seconds width height has_audio fps".split()
-_TEXT = dict(prompt=150, edit_title=90, restored_title=90, review_message=320, error=360, sync_error=240, warning=180)
+_TEXT = dict(prompt=150, edit_title=90, restored_title=90, review_message=320, error=360, sync_error=240, sync_notice=240, warning=180)
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _lock = threading.Lock()
 _cached = None
@@ -162,6 +162,17 @@ def page(query: str, previous: str | None, connected: bool):
     times = [t for j in rows if type(t := j.get("worker_seconds")) in (int, float) and math.isfinite(t)]
     result = dict(ok=True, total=len(rows), page=number, pages=pages, limit=limit, timed=len(times),
                   worker_seconds=sum(times), ws_connected=connected, revision=stamp)
+    # Filters and pagination may hide the affected job. Aggregate once per
+    # worker, without sending any off-page prompts, errors or job identifiers.
+    alerts = {}
+    for record in records:
+        if record["status"] not in jobs.REMOTE_STATES or not (url := record.get("colab_url")):
+            continue
+        if record.get("sync_error"):
+            alerts[url] = "interrupted"
+        elif record.get("sync_notice"):
+            alerts.setdefault(url, "delayed")
+    result["sync_alerts"] = alerts
     cards = [summary(j) for j in jobs.with_progress(rows[offset:offset + limit])]
     hashes = {j["id"]: _digest(j) for j in cards}
     scope = (project, kind, search, number, limit)

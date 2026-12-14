@@ -157,6 +157,16 @@
       <label>访问口令<input id="workerToken" type="password" placeholder="Colab 口令" aria-label="Colab 访问口令" autocomplete="off" /></label>
       <p>地址没变时可以留空，沿用已保存的口令。随机口令可在 Colab 运行 <code>show_colab_token()</code> 再查看。</p>
       <div class="cap-strip" id="capStrip"><span id="gpuSummary" role="status">尚未连接。连接前可以先准备素材和分镜。</span><div class="cap-badges" id="capBadges"></div></div>
+      <div id="workerSync" class="worker-sync" role="status" hidden></div>
+      <details id="workerRecovery" hidden>
+        <summary>怎样恢复原任务？</summary>
+        <ol>
+          <li>确认本机网络和代理正常，点「连接检测」。原地址恢复后会自动核对任务。</li>
+          <li>若原 Colab 内核还在，保持配置不变，只勾选 <code>RECONNECT_TUNNEL</code>，运行一键版或分步版 ③，获取新地址后取消勾选。不要重启算力端。</li>
+          <li>用新地址和原口令连接，再到异常任务卡点「查找原任务」。找回后自动分段会继续消耗算力。</li>
+        </ol>
+        <p>如果运行时已被回收，换隧道无法找回原队列。请先检查已下载的片段和备份。</p>
+      </details>
       <details id="workerAdvice" class="hidden worker-advice"><summary>算力配置建议</summary><div id="workerAdviceBody"></div></details>
     </div>
     <div class="dialog-toasts" role="status"></div>

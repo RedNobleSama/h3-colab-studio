@@ -18,7 +18,7 @@ from PIL import Image, UnidentifiedImageError
 
 from . import (action_logic, action_repair, cast, cast_review, continuity, direction, enhance, lora_jobs, media, performance,
                post_drafts, projects, sd, sequence, sound_prompt, soundtrack, storyboard, transfers)
-from .comfy_client import COMFY, MONITOR, ComfyError, PromptRejected, verify_prompt_row
+from .comfy_client import COMFY, MONITOR, ComfyError, PromptRejected, WorkerReadError, verify_prompt_row
 from .config import (
     ASSETS_PATH,
     DEFAULT_STATS,
@@ -66,6 +66,7 @@ TRANSFER_STATES = ("downloading", "joining")
 LOCAL_STATES = TRANSFER_STATES + ("preparing", "submitting", "directing", "checking_actions")
 POLL_STATES = REMOTE_STATES + LOCAL_STATES
 ACTIVE_STATES = POLL_STATES + ("review",)
+_SYNC_FIELDS = {"sync_failures", "sync_error", "sync_notice", "sync_since", "retry_after"}
 _SYNCING: set[str] = set()
 _TRANSFERRING: set[str] = set()
 REF_WORK = 1280 * 720 * 240  # baseline reference work unit
@@ -1013,8 +1014,7 @@ def _transition(job: dict[str, Any], *, after_cancel: bool = False, locating: bo
                 return None
         elif current != job:
             # A failed background poll can increment backoff during a manual lookup.
-            transient = {"sync_failures", "sync_error", "retry_after"}
-            if not locating or any(current.get(k) != job.get(k) for k in (current.keys() | job.keys()) - transient):
+            if not locating or any(current.get(k) != job.get(k) for k in (current.keys() | job.keys()) - _SYNC_FIELDS):
                 return None
         if "id" in changes and any(j is not current and j["id"] == changes["id"] for j in jobs):
             raise ValueError("算力端返回了重复的任务编号，无法自动关联。")
@@ -1140,7 +1140,7 @@ def with_progress(records: list[dict]) -> list[dict]:
                 label = "续传" if transfer["resumed_from"] else "已下载"
                 progress.update(download=transfer, live=True, eta=None,
                                 label=f"{progress['label']} · {label} {amount}")
-            if job.get("sync_error"):
+            if job.get("sync_error") or job.get("sync_notice"):
                 progress.update(live=False, eta=None)
             job["progress"] = progress
     return jobs
@@ -2006,7 +2006,7 @@ def locate_job(job_id: str, *, colab_url: str | None = None) -> dict[str, Any]:
         pid = COMFY.find_prompt(url, candidate, request_marker=job.get("request_marker"))
     changes = dict(colab_url=url, status="downloading" if download else "queued",
                    submission_id=None, submission_uncertain=None, error=None, finished=None,
-                   retry_stage=None, sync_error=None, sync_failures=None, retry_after=None, invalid_video=None)
+                   retry_stage=None, **dict.fromkeys(_SYNC_FIELDS), invalid_video=None)
     if job.get("segmented"):
         parts = [dict(s) for s in job["segments"]]
         parts[job["segment_index"]]["prompt_id"] = pid
@@ -2043,7 +2043,7 @@ def retry_job(job_id: str, *, colab_url: str | None = None) -> None:
             parts = [dict(s) for s in job["segments"]]
             parts[job["segment_index"]].pop("prompt_id", None)
             changes.update(status="preparing", segments=parts, colab_url=url, remote_output=None,
-                           sync_error=None, sync_failures=None, retry_after=None, cancel_requested=None,
+                           **dict.fromkeys(_SYNC_FIELDS), cancel_requested=None,
                            cancel_until=None, stop_after_segment=None, force_reupload=True,
                            attempt=job.get("attempt", 0) + 1)
         elif colab_url is not None:
@@ -2081,22 +2081,45 @@ def _queue_snapshot(url: str) -> tuple[dict, dict]:
     if not url:
         raise ValueError("任务缺少原 Colab 地址，无法同步。")
     queue = COMFY.get_queue(url)
-    if not isinstance(queue, dict) or not any(k in queue for k in ("queue_running", "queue_pending")):
-        raise ValueError("无法识别远端队列状态。")
+    if not isinstance(queue, dict) or not all(isinstance(queue.get(k), list) for k in ("queue_running", "queue_pending")):
+        raise WorkerReadError("任务队列", "无法识别远端队列状态，请检查 ComfyUI。")
     return _queue_rows(queue, "queue_running"), _queue_rows(queue, "queue_pending")
 
 
-def _sync_failed(job: dict[str, Any], reason: str) -> None:
-    failures = min(5, job.get("sync_failures", 0) + 1)
-    _transition(job, sync_error=reason[:300] or "连接超时，请检查 Colab 算力地址。", sync_failures=failures,
-                retry_after=time.time() + min(60, 4 * 2 ** (failures - 1)))
+def _sync_failed(job: dict[str, Any], reason: str | Exception) -> None:
+    now = time.time()
+    failures = job.get("sync_failures", 0) + 1
+    message = str(reason)[:300] or "连接超时，请检查 Colab 算力地址。"
+    # Only a known transient read can enter the grace period. Never downgrade
+    # a lost submission receipt, a pending cancellation or an existing alert.
+    delayed = (isinstance(reason, WorkerReadError) and reason.transient and failures < 3
+               and job["status"] in ("queued", "running") and not job.get("cancel_requested")
+               and not job.get("sync_error"))
+    delay = (4, 8, 16, 32, 60)[min(failures - 1, 4)]
+    if isinstance(reason, WorkerReadError) and reason.status == 429:
+        delay = 60
+    _transition(job, sync_error=None if delayed else message, sync_notice=message if delayed else None,
+                sync_since=job.get("sync_since", now), sync_failures=failures, retry_after=now + delay)
+
+
+def wake_reconnected(url: str) -> None:
+    """Allow the next normal poll to check this verified endpoint. Do not move or replay jobs."""
+    with storage_transaction():
+        records = load_json(JOBS_PATH, [])
+        changed = False
+        for job in records:
+            if (job["status"] in REMOTE_STATES and job.get("colab_url") == url
+                    and job.get("retry_after", 0) > time.time()):
+                job.pop("retry_after")
+                changed = True
+        if changed:
+            save_json(JOBS_PATH, records)
 
 
 def _reconcile(job: dict[str, Any], running: dict, pending: dict) -> None:
     """History wins if the job finished while the user was cancelling it."""
     job_id = _remote_id(job)
-    clear = {"sync_error": None, "sync_failures": None, "retry_after": None,
-             "submission_uncertain": None, "submission_id": None}
+    clear = dict.fromkeys(_SYNC_FIELDS | {"submission_uncertain", "submission_id"})
     if job_id in running or job_id in pending:
         verify_prompt_row(running.get(job_id) or pending.get(job_id), job_id, job.get("request_marker"))
         status = "running" if job_id in running else "queued"
@@ -2142,13 +2165,13 @@ def _sync_endpoint(url: str, jobs: list[dict[str, Any]]) -> None:
             running, pending = _queue_snapshot(url)
         except Exception as exc:
             for job in jobs:
-                _sync_failed(job, str(exc))
+                _sync_failed(job, exc)
             return
         for job in jobs:
             try:
                 _reconcile(job, running, pending)
             except Exception as exc:
-                _sync_failed(job, str(exc))
+                _sync_failed(job, exc)
     finally:
         with STORAGE_LOCK:
             _SYNCING.discard(url)
@@ -2232,7 +2255,7 @@ def cancel_job(job_id: str) -> None:
 
     # HTTP success only acknowledges the request. Confirm against queue and history.
     requested = _transition(job, after_cancel=True, status=action, cancel_requested=True, cancel_until=time.time() + 30,
-                            sync_error=None, sync_failures=None, retry_after=None)
+                            **dict.fromkeys(_SYNC_FIELDS))
     if not requested:
         return
     try:

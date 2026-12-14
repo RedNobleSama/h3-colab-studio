@@ -209,6 +209,78 @@ test("轮询不重叠，更新其他任务时保留已有视频，删除需确�
   ]);
 });
 
+test("轻微波动保留状态，持续中断后引导查找，重试期间保留新地址", async () => {
+  const {ctx, $, responses, calls} = await studio();
+  const job = {id:"network", status:"running", sync_notice:"TLS <test>", sync_failures:1, sync_since:100,
+    retry_after:104, segments:[{frames:96}], segment_index:0, colab_url:"https://offline.invalid"};
+  responses["/api/jobs"] = {jobs:[job]};
+  const card = () => $("jobList").children[0];
+  const actions = () => card().querySelector(".job-actions").children;
+  await ctx.loadJobs();
+  assert.match(card().markup, /进度延迟/);
+  assert.match(card().markup, /TLS &lt;test&gt;/);
+  assert.match(card().markup, /上次状态 · 生成中/);
+  assert.ok(!actions().some(a => ["换地址继续生成", "仅移除本地记录"].includes(a.textContent)));
+  delete job.sync_notice;
+  Object.assign(job,{sync_error:"任务队列 · TLS EOF",sync_failures:3,retry_after:128});
+  await ctx.loadJobs();
+  assert.match(card().markup, /同步中断/);
+  assert.ok(actions().some(a => a.textContent === "查找原任务"));
+  const field = actions().find(a => a.className === "retry-url");
+  field.value = "https://new.invalid";
+  Object.assign(job,{sync_failures:4,retry_after:160});
+  await ctx.loadJobs();
+  assert.equal(field, actions().find(a => a.className === "retry-url"));
+  assert.match(card().querySelector(".sync-timing").textContent,/连续 4 次/);
+  assert.ok(calls.every(c => c.method === "GET"));
+});
+
+test("同步恢复后仅对已保存的地址复查一次，未保存的口令不会外发", async () => {
+  const {ctx, $, state, calls, setUrl, responses} = await studio();
+  const url = "https://a.invalid";
+  state.config.colab_url = url;
+  setUrl(url);
+  const alerts = {[url]:"interrupted"};
+  ctx.studioHistory = {info: () => ({sync_alerts:alerts})};
+  responses["/api/colab/check"] = {ok:true, url, gpu:"Test"};
+  ctx.renderColabStatus(null,"上次检测失败");
+  delete alerts[url];
+  ctx.studioUI.connection(null);
+  ctx.studioUI.connection(null);
+  await new Promise(setImmediate);
+  assert.deepEqual(calls.map(c => c.url),["/api/colab/check"]);
+  assert.equal(calls[0].body.save,false);
+  assert.equal($("workerLabel").textContent, "Colab 已连接");
+  $("workerToken").value = "new";
+  alerts[url] = "interrupted";
+  ctx.renderColabStatus(null,"上次检测失败");
+  delete alerts[url];
+  ctx.studioUI.connection(null);
+  assert.equal(calls.length,1);
+});
+
+test("顶部状态只反映当前地址，本机失联优先于远端警告", async () => {
+  const {ctx, $, state, setUrl} = await studio();
+  const a = "https://a.invalid", b = "https://b.invalid";
+  const alerts = {[a]:"interrupted"};
+  ctx.studioHistory = {info: () => ({sync_alerts:alerts})};
+  setUrl(b);
+  ctx.renderColabStatus({url:b, gpu:"test"});
+  assert.equal($("workerLabel").textContent, "Colab 已连接");
+  setUrl(a);
+  ctx.renderColabStatus({url:a, gpu:"test"});
+  assert.equal($("workerLabel").textContent, "同步中断");
+  assert.equal($("workerRecovery").hidden,false);
+  state.jobsOffline = true;
+  ctx.renderColabStatus({url:a});
+  assert.equal($("workerLabel").textContent,"工作台未响应");
+  assert.equal($("workerRecovery").hidden,true);
+  state.jobsOffline = false;
+  delete alerts[a];
+  ctx.renderColabStatus({url:a});
+  assert.equal($("workerLabel").textContent, "Colab 已连接");
+});
+
 test("失联和取消失败有明确提示，移除记录与重试不会重新生成", async () => {
   const { ctx, $, calls, responses } = await studio();
   const job = { id: "job", status: "running", sync_error: "timeout" };

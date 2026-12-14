@@ -43,6 +43,14 @@ textarea::placeholder, input::placeholder { color: #8396a4; }
 #currentProjectName { text-overflow: ellipsis; overflow: hidden; }
 .worker-open { border-color: #3a5957; background: #152926; color: var(--primary); padding-inline: 14px; }
 .worker-open .status-dot { margin: 0; width: 8px; height: 8px; }
+.worker-open.sync-warning { background: #30271c; color: #ffda98; border-color: #745633; }
+.status-dot.warn { background: #f5bb65; box-shadow: 0 0 0 3px #f5bb651c; }
+.worker-sync, .sync-delay { background: #30271c; color: #ffda98; padding: 9px 12px; border-radius: 8px; line-height: 1.6; }
+.sync-timing { font-variant-numeric: tabular-nums; line-height: 1.55; }
+#workerRecovery { line-height: 1.65; overflow-wrap: anywhere; }
+#workerRecovery summary { cursor: pointer; color: var(--accent); }
+#workerRecovery ol { padding-left: 1.4em; }
+#workerRecovery li { margin: 6px 0; }
 .compact-nav { display: none; }
 .studio-grid {
   grid-template-columns: clamp(243px,21vw,320px) minmax(0,1fr) clamp(280px,25vw,400px);

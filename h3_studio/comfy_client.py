@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import copy
 import hashlib
+import http.client
 import json
 import mimetypes
 import os
@@ -38,6 +39,54 @@ class ComfyError(RuntimeError):
         self.status = status
 
 
+class WorkerReadError(ComfyError):
+    """A redacted diagnostic for a worker read. Never retain a response body or tunnel URL."""
+
+    def __init__(self, stage: str, reason: str, *, transient: bool = False, status: int | None = None):
+        super().__init__(f"{stage} · {reason}", status=status)
+        self.transient = transient
+
+
+def _read_error(stage: str, exc: Exception) -> WorkerReadError:
+    code = exc.status if isinstance(exc, ComfyError) else getattr(exc, "code", None)
+    if code is not None:
+        retry = code in (408, 500, 502, 503, 504, 520, 521, 522, 523, 524, 530)
+        if code in (401, 403):
+            detail = "访问被拒绝，请核对当前地址的口令。"
+        elif code == 429:
+            detail = "请求受限，请稍后再试。"
+        elif code in (525, 526):
+            detail = "网关与后端的 HTTPS 连接异常，请检查算力端证书。"
+        elif retry:
+            detail = "网关或算力端暂时无法响应，请检查隧道和 ComfyUI 是否仍在运行。"
+        else:
+            detail = "请核对算力地址和 ComfyUI 接口。"
+        return WorkerReadError(stage, f"HTTP {code}，{detail}", transient=retry, status=code)
+    cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(cause, ssl.SSLCertVerificationError):
+        return WorkerReadError(stage, "HTTPS 证书校验未通过，请核对域名、系统时间和代理设置。")
+    if isinstance(cause, socket.gaierror):
+        reason = "DNS 无法解析算力地址，请核对域名与本机网络。"
+    elif isinstance(cause, ssl.SSLEOFError):
+        reason = "HTTPS 连接提前关闭（TLS EOF），请检查网络、代理和隧道。"
+    elif isinstance(cause, ssl.SSLError):
+        return WorkerReadError(stage, "TLS 连接失败，请核对 HTTPS 地址、证书和代理。")
+    elif isinstance(cause, TimeoutError):
+        reason = "响应超时，算力端可能繁忙或网络不稳定。"
+    elif isinstance(cause, ConnectionRefusedError):
+        reason = "连接被拒绝，请确认 ComfyUI 和隧道已启动。"
+    elif isinstance(cause, (http.client.IncompleteRead, ConnectionError)):
+        reason = "连接中断，未收到完整响应。"
+    elif isinstance(cause, (ValueError, http.client.HTTPException)):
+        return WorkerReadError(stage, "响应格式异常，请确认地址指向 ComfyUI，检查是否返回了网关页面。")
+    else:
+        reason = "网络连接失败，请检查网络、代理或隧道。"
+    return WorkerReadError(stage, reason, transient=True)
+
+
+_READ_STAGES = {"system_stats": "设备检测", "object_info": "节点清单", "queue": "任务队列", "history": "任务历史"}
+
+
 class PromptRejected(ComfyError):
     """The worker explicitly declined a prompt, rather than losing its reply."""
 
@@ -57,7 +106,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _open_worker(base: str, req: urllib.request.Request, timeout: int, token: str | None = None):
+def _open_worker(base: str, req: urllib.request.Request, timeout: float, token: str | None = None):
     """Apply the exact worker's secret to one request, never to a redirect or URL."""
     token = worker_token(base) if token is None else checked_worker_token(base, token)
     try:
@@ -192,6 +241,27 @@ class ComfyClient:
     def request_json(self, url: str, path: str, payload: dict[str, Any] | None = None, timeout: int = 60,
                      *, token: str | None = None) -> Any:
         base = self._require_url(url)
+        stage = _READ_STAGES.get(path.split("?", 1)[0].strip("/").split("/", 1)[0])
+        if payload is not None:
+            return self._request_once(base, path, payload, timeout, token)
+
+        # A fresh request may recover a broken tunnel socket. Bound the second
+        # attempt by the remaining read budget. Never replay a mutation.
+        deadline = time.monotonic() + timeout
+        for attempt in range(2):
+            try:
+                return self._request_once(base, path, None, timeout, token)
+            except (ComfyError, OSError, http.client.HTTPException, ValueError) as exc:
+                if isinstance(exc, urllib.error.HTTPError):
+                    exc.close()
+                issue = _read_error(stage or "算力查询", exc)
+                if not stage or attempt or not issue.transient or deadline - time.monotonic() < 1:
+                    raise issue from None
+            time.sleep(0.4)
+            timeout = max(0.1, deadline - time.monotonic())
+
+    @staticmethod
+    def _request_once(base: str, path: str, payload: dict | None, timeout: float, token: str | None) -> Any:
         data = None if payload is None else json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             base + path,
@@ -203,12 +273,18 @@ class ComfyClient:
             with _open_worker(base, req, timeout, token) as resp:
                 raw = resp.read()
                 if not raw:
+                    if data is None:
+                        raise http.client.IncompleteRead(raw)
                     return {}
                 return json.loads(raw.decode("utf-8"))
         except urllib.error.HTTPError as exc:
+            if data is None:
+                raise
             detail = exc.read().decode("utf-8", "replace")[:2000]
             raise ComfyError(f"ComfyUI HTTP {exc.code}: {detail}", status=exc.code) from exc
         except urllib.error.URLError as exc:
+            if data is None:
+                raise
             raise ComfyError(f"无法连接 Colab ComfyUI（{base}）：{exc.reason}") from exc
 
     def check_connection(self, url: str, *, token: str | None = None) -> dict[str, Any]:
@@ -218,8 +294,9 @@ class ComfyClient:
         token = worker_token(base) if token is None else checked_worker_token(base, token)
         stats = self.request_json(base, "/system_stats", timeout=20, token=token)
         latency_ms = int((time.time() - t0) * 1000)
-        if not isinstance(stats, dict) or not stats.get("devices"):
-            raise ComfyError("未收到 ComfyUI 设备信息，请检查算力地址。")
+        if (not isinstance(stats, dict) or not isinstance(stats.get("devices"), list)
+                or not stats["devices"] or not isinstance(stats["devices"][0], dict)):
+            raise ComfyError("设备检测 · 未收到 ComfyUI 设备信息，请检查算力地址。")
         dev = stats["devices"][0]
         # A single inventory avoids sequential network round-trips per loader.
         catalog = self.request_json(base, "/object_info", timeout=30, token=token)
@@ -228,15 +305,18 @@ class ComfyClient:
         capabilities = _capabilities(catalog, load_config())
 
         queue_info = {}
+        queue_error = "任务队列 · 队列格式异常，请确认地址指向 ComfyUI。"
         try:
             q = self.request_json(base, "/queue", timeout=10, token=token)
-            if isinstance(q.get("queue_running"), list) and isinstance(q.get("queue_pending"), list):
+            if isinstance(q, dict) and all(isinstance(q.get(k), list) for k in ("queue_running", "queue_pending")):
                 queue_info = {"running": len(q["queue_running"]), "pending": len(q["queue_pending"])}
-        except Exception:
+        except WorkerReadError as exc:
+            queue_error = str(exc)
+        except (OSError, ComfyError, ValueError):
             pass
         advice = _advice(capabilities, dev)
         if not queue_info:
-            advice.append("未能读取当前队列，请确认 ComfyUI 允许访问 /queue。")
+            advice.append(queue_error)
 
         return {
             "ok": True,
@@ -249,6 +329,7 @@ class ComfyClient:
             "vram_free_gb": round((dev.get("vram_free") or 0) / 2**30, 1),
             "comfyui_version": (stats.get("system") or {}).get("comfyui_version", ""),
             "queue": queue_info,
+            "queue_error": "" if queue_info else queue_error,
             "capabilities": capabilities,
         }
 
@@ -389,6 +470,8 @@ class ComfyClient:
 
     def get_history(self, url: str, prompt_id: str) -> dict[str, Any] | None:
         res = self.request_json(url, f"/history/{urllib.parse.quote(prompt_id)}", timeout=30)
+        if not isinstance(res, dict) or (prompt_id in res and not isinstance(res[prompt_id], dict)):
+            raise WorkerReadError("任务历史", "未收到有效的任务记录，请检查 ComfyUI。")
         return res.get(prompt_id)
 
     def find_prompt(self, url: str, prompt_id: str, *, unconfirmed: bool = False,
