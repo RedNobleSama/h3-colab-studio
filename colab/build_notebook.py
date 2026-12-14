@@ -56,11 +56,13 @@ if _digest:
     from .lora_inputs import H3LoRAInputs
     from .lora_export import H3SaveCharacterLoRA
     from .lora_install import register
+    from .drive_outputs import register as register_drive_outputs
     NODE_CLASS_MAPPINGS.update(H3LoRAInputs=H3LoRAInputs, H3SaveCharacterLoRA=H3SaveCharacterLoRA)
     register(PromptServer.instance.routes)
+    register_drive_outputs(PromptServer.instance.routes)
 """,
     **{name: (COLAB_DIR / name).read_text(encoding="utf-8")
-       for name in ("lora_inputs.py", "lora_export.py", "lora_install.py")},
+       for name in ("lora_inputs.py", "lora_export.py", "lora_install.py", "drive_outputs.py")},
 }
 
 
@@ -113,8 +115,10 @@ CELLS = [
         "ARCHIVE_SRC = " + repr(ARCHIVE_SRC) + "\n"
         "RUNTIME_SRC = " + repr(RUNTIME_SRC) + "\n"
         "INSTALLER_ID = " + repr(INSTALLER_ID) + "\n"
-        """#@markdown **持久化环境和模型** · 首次挂载私人 Drive，保存 ComfyUI、节点、Python 增量依赖和隧道程序。② 会同时启用模型缓存。不要共享环境缓存目录。
+        """#@markdown **持久化环境和模型** · 首次挂载私人 Drive，保存 ComfyUI、节点、Python 增量依赖和隧道程序到 `MyDrive/<DRIVE_DIR>/`。② 会同时启用模型缓存和成品备份。不要共享此目录。
 PERSIST_STUDIO = False  #@param {type:"boolean"}
+#@markdown **Google Drive 存储目录** · 位于 `MyDrive/` 下的相对路径，默认统一存放到 `MyDrive/h3-colab`（含环境、模型、LoRA、成品备份）。
+DRIVE_DIR = "h3-colab"  #@param {type:"string"}
 #@markdown **更新或重建环境** · 仅持久化时生效，重新安装并更新缓存，保留模型。完成后取消勾选。
 REBUILD_ENV = False  #@param {type:"boolean"}
 #@markdown **固定版本** · 可填上次输出的仓库版本 JSON。留空沿用缓存，重建时获取当前版本。
@@ -152,12 +156,14 @@ _h3_runtime = {}
 exec(RUNTIME_SRC, _h3_runtime)
 pins = _h3_runtime["parse_pins"](NODE_REVISIONS_JSON)
 _H3_DRIVE_ACTIVE = False
+_H3_DRIVE_ROOT = None
 _h3_cache = None
 if PERSIST_STUDIO:
     from google.colab import drive
     try:
         drive.mount("/content/drive")
-        _h3_cache = Path("/content/drive/MyDrive/H3_environment")
+        _H3_DRIVE_ROOT = _h3_runtime["resolve_drive_root"]("/content/drive/MyDrive", DRIVE_DIR)
+        _h3_cache = _H3_DRIVE_ROOT / "environment"
         if _h3_cache.is_symlink():
             raise OSError("环境缓存目录不可为软链接。")
         _h3_cache.mkdir(parents=True, exist_ok=True)
@@ -212,14 +218,16 @@ INSTALL_SEEDVR2 = False  #@param {type:"boolean"}
 INSTALL_RIFE = False  #@param {type:"boolean"}
 #@markdown **口型同步** · LatentSync 1.6 使用独立 Python 环境，显存 ≥18 GB，预留 18–20 GB 磁盘。含 InsightFace buffalo_l 预训练权重，仅限非商业研究，商用请另核授权。
 INSTALL_LATENTSYNC = False  #@param {type:"boolean"}
-#@markdown **Google Drive 模型缓存** · 勾选或在 ① 启用持久化后，将模型保存到 `MyDrive/H3_models`，口型同步缓存单独存入 `MyDrive/H3_latentsync`。请预留足够空间。
+#@markdown **Google Drive 模型缓存** · 勾选或在 ① 启用持久化后，将模型保存到 `MyDrive/<DRIVE_DIR>/models`，口型同步缓存存入 `MyDrive/<DRIVE_DIR>/latentsync`。请预留足够空间。
 USE_DRIVE_CACHE = False  #@param {type:"boolean"}
 #@markdown **直接从 Drive 加载模型** · 需启用缓存。新运行时通过软链接免复制，首次推理可能较慢。保留已就绪的本地副本，关闭直连后重跑 ② 可恢复本地读取。
 DRIVE_DIRECT = False  #@param {type:"boolean"}
 #@markdown **强制重新校验 Drive 模型** · 默认首次校验后按文件大小和修改时间复用结果。缓存由他人修改或出现加载错误时建议勾选。
 VERIFY_DRIVE_MODELS = False  #@param {type:"boolean"}
-#@markdown **人物 LoRA 备份与恢复**（可选）。独立于大模型缓存。挂载 Drive 后，训练时可将选中的权重备份到 `MyDrive/H3_character_loras`。请勿共享此目录。
+#@markdown **人物 LoRA 备份与恢复**（可选）。挂载 Drive 后，训练时可将选中的权重备份到 `MyDrive/<DRIVE_DIR>/loras`。请勿共享此目录。
 USE_DRIVE_LORAS = False  #@param {type:"boolean"}
+#@markdown **成品自动备份到 Drive** · 勾选或在 ① 启用持久化后，ComfyUI 每完成一个视频/图片/LoRA 自动落盘到 `MyDrive/<DRIVE_DIR>/outputs`，断线或换实例也能直接取回成品。
+BACKUP_OUTPUTS_TO_DRIVE = False  #@param {type:"boolean"}
 
 """ + PROFILE_APPLY + """
 import os, shutil, subprocess, sys, time
@@ -240,18 +248,41 @@ for folder in (COMFY / "models", COMFY / "models/loras", COMFY / "models/loras/s
 
 CACHE = None
 LORA_DRIVE = None
+OUTPUT_DRIVE = None
 _drive_ready = bool(globals().get("_H3_DRIVE_ACTIVE", False))
 USE_DRIVE_CACHE = USE_DRIVE_CACHE or _drive_ready
-if (USE_DRIVE_CACHE or USE_DRIVE_LORAS) and not _drive_ready:
+BACKUP_OUTPUTS_TO_DRIVE = BACKUP_OUTPUTS_TO_DRIVE or _drive_ready
+if (USE_DRIVE_CACHE or USE_DRIVE_LORAS or BACKUP_OUTPUTS_TO_DRIVE) and not _drive_ready:
     try:
         from google.colab import drive
         drive.mount("/content/drive")
         _drive_ready = True
     except Exception as exc:
         print(f"⚠️ Drive 挂载失败，本次使用临时磁盘，无法备份：{exc}")
-if _drive_ready and USE_DRIVE_CACHE:
+_drive_root = globals().get("_H3_DRIVE_ROOT")
+if _drive_ready and _drive_root is None:
     try:
-        root = Path("/content/drive/MyDrive/H3_models")
+        _drive_raw = str(globals().get("DRIVE_DIR", "h3-colab") or "").strip()
+        _drive_name = _drive_raw.strip("/")
+        if not _drive_raw or _drive_raw.startswith("/") or "\\\\" in _drive_raw or not _drive_name or any(p in ("", ".", "..") or ":" in p for p in Path(_drive_name).parts):
+            raise ValueError("Google Drive 目录路径无效。")
+        _drive_base = Path("/content/drive/MyDrive")
+        if _drive_base.is_symlink():
+            raise OSError("Google Drive 根目录不可为软链接。")
+        _cand = _drive_base
+        for _part in Path(_drive_name).parts:
+            _cand = _cand / _part
+            if _cand.is_symlink():
+                raise OSError(f"Google Drive 目录不可为软链接：{_cand}")
+        _cand.mkdir(parents=True, exist_ok=True)
+        _drive_root = _cand
+    except (OSError, ValueError) as exc:
+        if globals().get("_H3_DRIVE_ACTIVE"):
+            raise RuntimeError(f"Drive 目录不可用，已暂停下载：{exc}") from exc
+        print(f"⚠️ Drive 目录不可用，本次使用临时磁盘：{exc}")
+if _drive_ready and _drive_root and USE_DRIVE_CACHE:
+    try:
+        root = _drive_root / "models"
         if root.is_symlink():
             raise OSError("模型缓存目录不可为软链接。")
         root.mkdir(parents=True, exist_ok=True)
@@ -260,9 +291,9 @@ if _drive_ready and USE_DRIVE_CACHE:
         if globals().get("_H3_DRIVE_ACTIVE"):
             raise RuntimeError("Drive 模型缓存目录不可用，已暂停下载。请检查挂载和目录权限。") from exc
         print(f"⚠️ Drive 模型缓存不可用，本次使用临时磁盘：{exc}")
-if _drive_ready and USE_DRIVE_LORAS:
+if _drive_ready and _drive_root and USE_DRIVE_LORAS:
     try:
-        root = Path("/content/drive/MyDrive/H3_character_loras")
+        root = _drive_root / "loras"
         for folder in (root, root / "sdxl", root / "sd15"):
             if folder.is_symlink():
                 raise OSError("LoRA 备份目录不可为软链接。")
@@ -270,6 +301,15 @@ if _drive_ready and USE_DRIVE_LORAS:
         LORA_DRIVE = root
     except OSError as exc:
         print(f"⚠️ 人物 LoRA 备份目录不可用：{exc}")
+if _drive_ready and _drive_root and BACKUP_OUTPUTS_TO_DRIVE:
+    try:
+        root = _drive_root / "outputs"
+        if root.is_symlink():
+            raise OSError("成品备份目录不可为软链接。")
+        root.mkdir(parents=True, exist_ok=True)
+        OUTPUT_DRIVE = root
+    except OSError as exc:
+        print(f"⚠️ 成品备份目录不可用：{exc}")
 if DRIVE_DIRECT and not CACHE:
     print("⚠️ 直连需要启用 Drive 模型缓存，本次只使用本地磁盘。")
 
@@ -373,7 +413,7 @@ if INSTALL_LATENTSYNC:
     Path("/content/h3_runtime_cache.py").write_text(ARCHIVE_SRC, encoding="utf-8")
     installer = Path("/content/ai_lipsync_install.py")
     installer.write_text(ENHANCE_FILES["ai_lipsync_install.py"], encoding="utf-8")
-    cache_dir = str(CACHE.parent / "H3_latentsync") if CACHE else ""
+    cache_dir = str(CACHE.parent / "latentsync") if CACHE else ""
     install_env = {}
     if cache_dir or "H3_LATENTSYNC_CACHE" in os.environ:
         install_env["env"] = dict(os.environ, H3_LATENTSYNC_CACHE=cache_dir)
@@ -423,8 +463,17 @@ for filename, source in WORKER_FILES.items():
     (auth_dir / filename).write_text(source, encoding="utf-8")
 worker_env = os.environ.copy()
 worker_env.pop("HF_TOKEN", None)
+worker_env.pop("CLOUDFLARE_TUNNEL_TOKEN", None)
+worker_env.pop("TUNNEL_TOKEN", None)
 worker_env["H3_AUTH_SHA256"] = hashlib.sha256(_worker_token.encode()).hexdigest() if ENABLE_TOKEN else ""
 worker_env.pop("H3_CHARACTER_LORA_DRIVE", None)
+worker_env.pop("H3_OUTPUT_DRIVE", None)
+if globals().get("OUTPUT_DRIVE") and globals().get("BACKUP_OUTPUTS_TO_DRIVE", False):
+    if ENABLE_TOKEN:
+        worker_env["H3_OUTPUT_DRIVE"] = str(OUTPUT_DRIVE)
+        print(f"[Drive] 已开启成品自动备份：{OUTPUT_DRIVE}")
+    else:
+        print("⚠️ 访问保护已关闭，本次不启用 Drive 成品自动备份接口。")
 if globals().get("LORA_DRIVE") and globals().get("USE_DRIVE_LORAS"):
     if ENABLE_TOKEN:
         import runpy
@@ -550,6 +599,10 @@ WORKER_FORM = """#@markdown 默认保护 HTTP 和 WebSocket。关闭保护后任
 ENABLE_TOKEN = True  #@param {type:"boolean"}
 #@markdown 勾选后读取 Colab 密钥 H3_COLAB_TOKEN。默认新启动时生成随机令牌。
 USE_CUSTOM_TOKEN = False  #@param {type:"boolean"}
+#@markdown **固定域名隧道（推荐）** · 勾选后读取 Colab 密钥 `CLOUDFLARE_TUNNEL_TOKEN` 连接固定域名，告别每次换随机地址与频繁断线。
+USE_NAMED_TUNNEL = False  #@param {type:"boolean"}
+#@markdown 固定隧道对应的公开 `https://` 地址（例如 `https://h3.example.com`），需在 Cloudflare Zero Trust 将该域名指向 `http://127.0.0.1:8188`。
+NAMED_TUNNEL_URL = ""  #@param {type:"string"}
 #@markdown **只换公网地址** · 后端正常但链接失效时使用。沿用原令牌、队列和成品，运行后取消勾选。
 RECONNECT_TUNNEL = False  #@param {type:"boolean"}
 #@markdown **完整重启** · 请先下载成品。检查队列空闲后再更换服务和地址，运行后取消勾选。
@@ -567,7 +620,7 @@ def guarded_start(title, form, body, *, quick=False):
     else:
         # Cell ③ may follow a change of runtime, model suite or Drive settings in ①–②.
         settings = ("tuple(globals().get(k) for k in ('_H3_COMFY', '_H3_PYTHON', 'revisions', 'MODEL_LIST', "
-                    "'INSTALL_LATENTSYNC', 'LORA_DRIVE', 'DRIVE_DIRECT'))")
+                    "'INSTALL_LATENTSYNC', 'LORA_DRIVE', 'OUTPUT_DRIVE', 'DRIVE_DIRECT', 'USE_NAMED_TUNNEL', 'NAMED_TUNNEL_URL'))")
     source = [
         title,
         "import time",
@@ -616,12 +669,14 @@ CELLS[3] = guarded_start("#@title ③ 启动 ComfyUI 算力后端 + Cloudflare T
 QUICK_INTRO = """# H3 Colab Studio · 一格启动
 选择 **L4 / A100**，保存笔记本到自己的 Drive。选择需要的模型，运行下方唯一的代码单元，按提示挂载私人 Google Drive。使用上次的设置时，只需运行这一格。
 
+- **统一目录 `MyDrive/h3-colab`**。环境缓存（`environment/`）、模型（`models/`）、口型缓存（`latentsync/`）、人物 LoRA（`loras/`）和成品备份（`outputs/`）全部集中在 `MyDrive/<DRIVE_DIR>` 中，可修改 `DRIVE_DIR`。
 - **选预设**。从人物图开始拍片选「SDXL 人物到 H3 视频」，先出图选「只生图 · SDXL」，仅对成片修复、补帧选「仅视频后期」。自定义保留下方每项勾选。
 - **首次**准备环境并缓存所选模型。自定义默认 H3、增强套件、P-H3 和 SDXL 约需 **67 GB**，环境另计。启动后运行 `H3_STARTUP_REPORT` 可查看耗时、复用来源和新获取的权重字节数。
-- **新实例**从 `MyDrive/H3_environment` 恢复与 Colab 匹配的 Python 依赖和节点。默认直接读取 `H3_models` 中的权重，首次加载模型可能较慢。Drive 较慢时可关闭 `DRIVE_DIRECT`，先把缓存复制到本机磁盘。请勿共享环境缓存或使用他人提供的归档，其中包含可执行程序。
+- **新实例**从 `MyDrive/h3-colab/environment` 恢复 Python 依赖和节点（仅校验 Python/ABI/路径，不再因无关预装包更新整包重装）。默认直接读取 `models/` 中的权重，首次加载可能较慢。Drive 较慢时可关闭 `DRIVE_DIRECT`，先把缓存复制到本机磁盘。请勿共享此目录。
+- **成品自动备份到 Drive**。默认将每次完成的视频/图片/LoRA 同步落盘到 `MyDrive/h3-colab/outputs`，即使隧道断开或实例回收，换新实例后本机仍可直接找回成品，无需重算。
+- **固定域名与口令（可选）**。在 Colab 密钥配置 `H3_COLAB_TOKEN` + `CLOUDFLARE_TUNNEL_TOKEN`，勾选 `USE_CUSTOM_TOKEN` 与 `USE_NAMED_TUNNEL` 并填入固定 `https://` 地址，重启后无需重新复制地址和口令。
 - **同一内核**重复运行会尝试复用原服务和地址。若链接失效，保持原配置，只勾选 `RECONNECT_TUNNEL` 重跑，成功后取消勾选。用新地址和原令牌连接工作台，断线任务可点「查找原任务」。只重连隧道会保留队列和成品。
-- **完整重启**前先下载成品。修改启动配置或勾选 `RESTART_WORKER`、`REBUILD_ENV`、`VERIFY_DRIVE_MODELS` 时，只有确认原队列空闲后才会重启。维护完成后取消勾选。换实例无法恢复未备份的成品。
-- **连接**将输出的临时地址和口令填入本地工作台，点击「连接检测」。默认生成随机口令，忘记时可在新单元运行 `show_colab_token()`。若要固定口令，在 Colab 密钥设置 `H3_COLAB_TOKEN` 并启用 `USE_CUSTOM_TOKEN`。不要公开链接和密钥。
+- **完整重启**前先下载成品。修改启动配置或勾选 `RESTART_WORKER`、`REBUILD_ENV`、`VERIFY_DRIVE_MODELS` 时，只有确认原队列空闲后才会重启。维护完成后取消勾选。
 """
 
 
@@ -644,21 +699,27 @@ def quick_cells():
     # worker's settings before binding the new ones, including the token mode.
     fixed = {"PERSIST_STUDIO": "True", "USE_DRIVE_CACHE": "False"}
     options["DRIVE_DIRECT"] = ("True", options["DRIVE_DIRECT"][1])
+    options["BACKUP_OUTPUTS_TO_DRIVE"] = ("True", options["BACKUP_OUTPUTS_TO_DRIVE"][1])
     labels = {
+        "DRIVE_DIR": "Google Drive 统一存储目录（位于 MyDrive 下，默认 h3-colab，存放环境、模型、LoRA 与成品备份）。",
         "MODEL_PROFILE": PROFILE_LABEL,
         "INSTALL_H3": "H3 核心视频模型约 37 GB，下方增强套件和 P-H3 依赖它。",
         "INSTALL_ENHANCED": "增强视频套件约 13 GB，P-H3 生图约 10 GB。",
         "INSTALL_SDXL": "SDXL 约 7 GB，SD 1.5 约 4.3 GB。",
         "INSTALL_SEEDVR2": "可选视频后期：高清修复、补帧、口型同步。LatentSync 需独立环境，预留 18–20 GB 磁盘，含仅限非商业研究的 InsightFace 权重。",
         "DRIVE_DIRECT": "直接从 Drive 加载已验证模型。取消后先复制到实例磁盘。",
+        "BACKUP_OUTPUTS_TO_DRIVE": "完成任务后自动备份成品到 Drive outputs/，断线或换实例也可直接拉取。",
         "USE_DRIVE_LORAS": "可选恢复人物 LoRA。训练时还需在工作台单独勾选备份。",
         "USE_CUSTOM_TOKEN": "可选使用 Colab 密钥 H3_COLAB_TOKEN，默认每次新启动时生成随机访问口令。",
+        "USE_NAMED_TUNNEL": "固定域名隧道（可选）：勾选后用 Colab 密钥 CLOUDFLARE_TUNNEL_TOKEN 连接固定地址。",
+        "NAMED_TUNNEL_URL": "固定隧道对应的公开 https:// 地址（例如 https://h3.example.com）。",
         "NODE_REVISIONS_JSON": "高级设置：可选固定节点版本 JSON，默认沿用环境缓存。",
         "VERIFY_DRIVE_MODELS": "维护选项：完整复核模型、重建环境或强制重启。完成后取消勾选。",
         "RECONNECT_TUNNEL": "仅链接失效时勾选，重建隧道并保留队列、令牌和成品。完成后取消勾选。",
     }
-    order = ["MODEL_PROFILE", *PROFILE_FLAGS, "DRIVE_DIRECT",
-             "USE_DRIVE_LORAS", "USE_CUSTOM_TOKEN", "NODE_REVISIONS_JSON",
+    order = ["DRIVE_DIR", "MODEL_PROFILE", *PROFILE_FLAGS, "DRIVE_DIRECT",
+             "BACKUP_OUTPUTS_TO_DRIVE", "USE_DRIVE_LORAS", "USE_CUSTOM_TOKEN",
+             "USE_NAMED_TUNNEL", "NAMED_TUNNEL_URL", "NODE_REVISIONS_JSON",
              "RECONNECT_TUNNEL", "VERIFY_DRIVE_MODELS", "REBUILD_ENV", "RESTART_WORKER"]
     if set(options) != set(order) | fixed.keys() | {"ENABLE_TOKEN"}:
         raise ValueError("快速启动与分步启动参数未同步。")

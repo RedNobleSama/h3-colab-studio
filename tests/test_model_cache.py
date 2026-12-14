@@ -111,4 +111,4 @@ class TestPersistentModels(unittest.TestCase):
         self.assertTrue(state["USE_DRIVE_CACHE"])
         self.assertTrue(self.local.is_symlink())
         env = run.call_args.kwargs["env"]
-        self.assertEqual(env["H3_LATENTSYNC_CACHE"], str(self.fx.cache.parent / "H3_latentsync"))
+        self.assertEqual(env["H3_LATENTSYNC_CACHE"], str(self.fx.cache.parent / "latentsync"))

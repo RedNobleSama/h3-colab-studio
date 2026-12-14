@@ -233,4 +233,5 @@ class TestLoRAExport(unittest.TestCase):
         state = fixture.install(USE_DRIVE_LORAS=True)
         self.assertIsNone(state["CACHE"])
         self.assertTrue(export.drive_ready(state["LORA_DRIVE"]))
-        self.assertEqual(state["LORA_DRIVE"].name, "H3_character_loras")
+        self.assertEqual(state["LORA_DRIVE"].name, "loras")
+        self.assertEqual(state["LORA_DRIVE"].parent.name, "h3-colab")

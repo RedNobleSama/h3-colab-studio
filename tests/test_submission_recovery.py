@@ -99,7 +99,8 @@ class TestSubmissionRecovery(StudioTestCase):
             return {"prompt": [1, pid, {}, {"h3_request_id": marker}]}
         for history in ({}, {"a": entry("a", "unrelated")}, {"a": entry("b", "client")},
                         {"a": entry("a", "client"), "b": entry("b", "client")}):
-            with self.subTest(history=history), patch.object(COMFY, "request_json", side_effect=[queue(), {}, history]):
+            with self.subTest(history=history), patch.object(COMFY, "request_json", side_effect=[queue(), {}, history]), \
+                    patch.object(COMFY, "get_drive_output", return_value=None):
                 with self.assertRaises(ComfyError):
                     jobs.locate_job("client", colab_url=OTHER)
                 self.assertEqual(jobs._read_jobs(), [original])

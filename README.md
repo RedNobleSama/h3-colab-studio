@@ -128,20 +128,34 @@ h3-colab-studio/
    - **②**：下载 H3 核心模型（约 37 GB）。默认同时下载增强套件（约 13 GB）、P-H3 生图（约 10 GB）和 SDXL（约 7 GB）。可以按需取消勾选或添加 SD 1.5。只处理已有视频时，可取消勾选 `INSTALL_H3` 和 `INSTALL_SDXL`，再勾选下文所需的增强模型。
    - **③** 启动 ComfyUI，默认生成随机访问口令。先复制弹窗里的口令，再复制输出的 `https://xxxx.trycloudflare.com` 地址。忘记复制时，可在当前 Colab 运行时的新单元格执行 `show_colab_token()` 再次查看随机口令。
 
-#### 持久化选项与空间
+#### 持久化选项与空间（统一存放于 `MyDrive/h3-colab`）
+
+一格版默认将所有持久化内容统一存放在 Google Drive 的 `MyDrive/h3-colab/`（可通过 `DRIVE_DIR` 修改）：
+
+- `MyDrive/h3-colab/environment/`：ComfyUI、节点、Python 增量依赖与隧道归档（`worker.tar.gz`，仅锚定 Python/ABI 与安装路径，不因 Colab 无关预装包更新而重建）。
+- `MyDrive/h3-colab/models/`：H3 / SDXL / SD 1.5 / 增强模型权重缓存（默认 `DRIVE_DIRECT=True` 软链接直连）。
+- `MyDrive/h3-colab/latentsync/`：口型同步独立环境缓存。
+- `MyDrive/h3-colab/loras/`：人物 LoRA 备份（需启用 `USE_DRIVE_LORAS`）。
+- `MyDrive/h3-colab/outputs/`：成品自动备份目录（默认 `BACKUP_OUTPUTS_TO_DRIVE=True`），ComfyUI 每完成一个视频/图片/LoRA 自动落盘一份到 Drive；即使隧道断开或实例被回收，换新 Colab 后点击「查找原任务」或「恢复断线任务」仍可直接取回成品，无需重算。
+
+**固定域名隧道与固定口令（可选）**：在 Colab 左侧「🔑 密钥」中添加 `H3_COLAB_TOKEN` 和 `CLOUDFLARE_TUNNEL_TOKEN`，在笔记本勾选 `USE_CUSTOM_TOKEN`、`USE_NAMED_TUNNEL` 并填入 `NAMED_TUNNEL_URL`（例如 `https://h3.example.com`），每次换新实例后地址和口令保持不变。
+
+**任务节点（Checkpoint）与一键恢复**：
+- 在任务卡点击 **「存节点 · 本段后暂停」** 或 **「保存节点并暂停」**，会将当前进度快照保存到本机 `data/checkpoints/`，已下载分段全部保留，随时可在新算力端续跑（单次生图/视频任务同样支持换地址重新生成）。
+- 更换 Colab 实例并完成「连接检测」后，可在连接弹窗直接点 **「恢复断线任务」**：先零算力扫描远端队列、历史与 `MyDrive/h3-colab/outputs` 成品备份，未找到成品的任务再按断点批量续跑。
 
 默认的 H3 核心、增强套件、P-H3 和 SDXL 权重约 **67 GB**，环境归档、额外模型和备份另占空间。只做 SDXL 生图可取消 `INSTALL_H3`，权重约 7 GB。只用 SDXL 生图接 H3 视频、用不到 P-H3 时，可取消 `INSTALL_IMAGE`，节省约 10 GB。首次缓存仍需实例磁盘临时存放下载中的单个模型。
 
 | 运行场景 | 启动时的行为 |
 | --- | --- |
 | 同一个 Python 内核，原服务正常且设置未变 | 一格版和分步版 ③ 会尝试复用原地址、口令和任务队列。只有公网链接失效时，保持原设置并单独勾选 `RECONNECT_TUNNEL` 重跑。 |
-| 新实例，基础环境兼容 | 读取 `MyDrive/H3_environment/worker.tar.gz`，校验并恢复到本地，检查 CUDA 和核心依赖。命中时跳过 Git、pip 和隧道程序下载。新实例会生成新地址，请在工作台重新连接。 |
-| 已缓存模型 | 默认一格版开启 `DRIVE_DIRECT`，通过本地文件链接读取 `MyDrive/H3_models`，已有本机副本优先。首次加载或切换大模型仍会读取 Drive。Drive 较慢或容易断连时，取消此项，先复制权重到实例磁盘。 |
-| 首次使用旧版模型缓存 | 沿用 `H3_models` 目录，首次校验可能耗时。后续按文件大小、修改时间和校验记录复用。勾选 `VERIFY_DRIVE_MODELS` 可强制复核，损坏文件会保留为 `.previous` 副本。 |
-| 更换 Python 基础环境、固定版本或环境归档损坏 | 重新准备环境，模型独立复用。若要主动更新节点，留空 `NODE_REVISIONS_JSON` 并勾选 `REBUILD_ENV` 运行一次。维护选项用完后取消勾选。 |
+| 新实例，Python ABI 兼容 | 读取 `MyDrive/h3-colab/environment/worker.tar.gz`，校验并恢复到本地，检查 CUDA 13 和核心依赖。命中时跳过 Git、pip 和隧道程序下载。 |
+| 已缓存模型 | 默认一格版开启 `DRIVE_DIRECT`，通过本地文件链接读取 `MyDrive/h3-colab/models`，已有本机副本优先。Drive 较慢时可取消此项，先复制到实例磁盘。 |
+| 断线或实例回收后恢复成品 | 若开启 `BACKUP_OUTPUTS_TO_DRIVE`，成品已落盘到 `MyDrive/h3-colab/outputs`。新实例连接后点「恢复断线任务」或「查找原任务」即可直接拉取。 |
+| 更换 Python 主次版本、固定版本或环境归档损坏 | 重新准备环境，模型独立复用。若要主动更新节点，留空 `NODE_REVISIONS_JSON` 并勾选 `REBUILD_ENV` 运行一次。维护选项用完后取消勾选。 |
 | 挂载失败、Drive 写入失败 | 一格版挂载失败会先停止。写入模型失败会保留本地副本并暂停后续下载。检查挂载和剩余空间后重跑。只需要临时运行时，可用分步版关闭所有 Drive 选项。 |
 
-分步版默认关闭持久化。在 ① 勾选 `PERSIST_STUDIO` 即可同时缓存环境和模型，② 可另选 `DRIVE_DIRECT`。只需缓存模型时，在 ② 单独勾选 `USE_DRIVE_CACHE`。若旧实例仍有尚未备份的模型，先在旧实例的原工作目录运行新版 ② 并打开 `USE_DRIVE_CACHE`，确认已保存再释放实例。
+分步版默认关闭持久化。在 ① 勾选 `PERSIST_STUDIO` 即可同时缓存环境、模型并开启成品自动备份到 `MyDrive/h3-colab`，② 可另选 `DRIVE_DIRECT`。只需缓存模型时，在 ② 单独勾选 `USE_DRIVE_CACHE`。
 
 **隐私与边界**。根据 [Colab 官方说明](https://research.google.com/colaboratory/faq.html)，托管虚拟机会因空闲或寿命限制被回收。缓存不会保留 GPU、显存、运行中的任务、隧道或尚未下载的成品。环境包使用原安装路径，依赖匹配的 Colab 基础镜像，包含可执行代码。仅使用自己生成且未共享的私人缓存。SHA-256 可发现传输损坏，无法证明第三方提供的归档可信。应用的工作目录、人物素材和访问口令均不纳入环境包。人物 LoRA 仍需单独开启 `USE_DRIVE_LORAS` 和训练时的备份选项。
 

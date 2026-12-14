@@ -58,7 +58,7 @@ class TestQuickStart(unittest.TestCase):
         stack.enter_context(patch("time.sleep"))
         self.log = stack.enter_context(redirect_stdout(io.StringIO()))
         self.active = {}
-        self.archive = self.root / "drive/MyDrive/H3_environment/worker.tar.gz"
+        self.archive = self.root / "drive/MyDrive/h3-colab/environment/worker.tar.gz"
         self.working = self.root / "ComfyUI"
         self.home = self.root / "h3-studio-runtime"
 
@@ -366,7 +366,7 @@ class TestQuickStart(unittest.TestCase):
         self.assertIn("沿用当前实例", self.log.getvalue())
 
     def test_drive_model_folder_unavailable_never_downloads_entire_set(self):
-        folder = self.root / "drive/MyDrive/H3_models"
+        folder = self.root / "drive/MyDrive/h3-colab/models"
         folder.parent.mkdir(parents=True)
         folder.touch()
         with self.assertRaisesRegex(RuntimeError, "暂停下载"):

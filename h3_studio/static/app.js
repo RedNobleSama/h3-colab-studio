@@ -1405,10 +1405,15 @@ async function changeJob(job, button, action, params = {}) {
   button.disabled = true;
   const path = `/api/jobs/${encodeURIComponent(job.id)}`;
   try {
-    if (["cancel", "retry", "locate"].includes(action)) {
+    if (["cancel", "retry", "locate", "pause", "checkpoint"].includes(action)) {
       await api(`${path}/${action}`, { method: "POST", body: JSON.stringify(params) });
-      toast({ cancel: "已发送取消请求", retry: "已发起重试，请查看任务进度。",
-        locate: "已找到原任务，继续跟踪进度。" }[action], "ok");
+      toast({
+        cancel: "已发送取消请求",
+        retry: "已发起续跑/重试，请查看任务进度。",
+        locate: "已找到原任务或 Drive 备份，继续跟踪进度。",
+        pause: "已保存任务节点并暂停，随时可换算力端续跑。",
+        checkpoint: "已保存任务节点快照到本地。",
+      }[action], "ok");
     } else if (action === "forget" || action === "delete") {
       await api(path + (action === "forget" ? "?forget=1" : ""), { method: "DELETE" });
     }
@@ -1441,11 +1446,12 @@ function directorReminder(job) {
 function appendLocate(actions, job, disconnected) {
   const uncertain = job.status === "error" && job.submission_uncertain && job.submission_id;
   const download = job.status === "error" && job.remote_output && (!job.segments?.length || job.retry_stage === "download");
-  if (job.cancel_requested || !(disconnected || uncertain || download)) return;
+  const pausedLookup = job.status === "paused" && (job.remote_output || job.segments?.some((s) => s.prompt_id) || job.mode);
+  if (job.cancel_requested || !(disconnected || uncertain || download || pausedLookup)) return;
   const button = document.createElement("button");
   button.className = "btn btn-sm btn-secondary";
   button.textContent = "查找原任务";
-  button.title = "换隧道后先在顶部连接新地址。按编号查找，不重复提交当前任务。";
+  button.title = "换隧道或换新实例后先在顶部连接新地址。会依次查找远端队列、历史和 MyDrive/h3-colab/outputs 成品备份，不重复消耗 GPU。";
   button.onclick = () => {
     if ($("workerToken").value) {
       toast("请先点击连接检测，验证新地址的口令。", "err");
@@ -1455,18 +1461,45 @@ function appendLocate(actions, job, disconnected) {
     const remaining = automaticRemaining(job);
     const notice = (remaining ? `\n本段下载成功后将自动生成剩余 ${remaining} 段，继续消耗 GPU 算力。` + directorReminder(job) : "") +
       (globalThis.studioAutoActions?.reminder(job) || "");
-    if (confirm(`在以下地址按编号查找原任务并恢复跟踪？不会重复提交当前任务。\n${url}${notice}`)) {
+    if (confirm(`在以下地址按编号查找原任务或 Drive 备份？不会重复提交当前任务。\n${url}${notice}`)) {
       return changeJob(job, button, "locate", { colab_url: url });
     }
   };
   actions.appendChild(button);
 }
 
+function appendCheckpoint(actions, job, disconnected) {
+  if (job.status === "done" || job.cancel_requested) return;
+  const segmented = !!job.segments?.length;
+  const activeSegmented = segmented && ["queued", "running", "downloading", "checking_actions", "directing"].includes(job.status) && !disconnected;
+  const canPauseNow = ["error", "cancelled", "review", "preparing"].includes(job.status) || disconnected;
+  if (activeSegmented) {
+    const btn = document.createElement("button");
+    btn.className = "btn btn-sm btn-ghost";
+    btn.textContent = job.pause_after_segment ? "已安排本段后暂停" : "存节点 · 本段后暂停";
+    btn.disabled = !!job.pause_after_segment;
+    btn.title = "保存当前任务节点，本段完成后自动暂停，方便换算力端继续";
+    btn.onclick = () => changeJob(job, btn, "pause");
+    actions.appendChild(btn);
+  } else if (canPauseNow && job.status !== "paused") {
+    const btn = document.createElement("button");
+    btn.className = "btn btn-sm btn-secondary";
+    btn.textContent = "保存节点并暂停";
+    btn.title = "保存任务检查点到本地并暂停同步，避免断开后从头开始";
+    btn.onclick = () => changeJob(job, btn, "pause");
+    actions.appendChild(btn);
+  }
+}
+
 function appendRetry(actions, job, disconnected) {
   const segmented = !!job.segments?.length;
-  const failed = ["error", "cancelled"].includes(job.status);
-  if (!failed && !(segmented && disconnected)) return;
-  const stage = segmented ? (disconnected ? "generate" : job.retry_stage) : (job.remote_output ? "download" : null);
+  const paused = job.status === "paused";
+  const failed = ["error", "cancelled", "paused"].includes(job.status);
+  const singleMigratable = !segmented && ["text", "ref", "frames", "image"].includes(job.mode) && (failed || disconnected);
+  if (!failed && !(segmented && disconnected) && !singleMigratable) return;
+  const stage = segmented
+    ? (disconnected ? "generate" : (job.retry_stage || (paused ? "generate" : null)))
+    : (job.remote_output ? "download" : (singleMigratable ? "generate" : null));
   if (!stage || stage === "review") return;
 
   if (stage === "download" || stage === "join") {
@@ -1483,9 +1516,9 @@ function appendRetry(actions, job, disconnected) {
     };
     actions.appendChild(button);
   }
-  const regenerate = segmented && stage === "download";
+  const regenerate = (segmented && stage === "download") || (!segmented && stage === "download" && singleMigratable);
   if (stage !== "generate" && !regenerate) return;
-  const sameWorker = regenerate && job.invalid_video;
+  const sameWorker = segmented && regenerate && job.invalid_video;
   const migrate = disconnected || (regenerate && !sameWorker);
   const button = document.createElement("button");
   button.className = "btn btn-sm btn-secondary";
@@ -1493,10 +1526,16 @@ function appendRetry(actions, job, disconnected) {
   input.type = "text";
   input.autocomplete = "off";
   input.className = "retry-url";
+  const currentUrl = $("colabUrlInput")?.value.trim() || "";
+  if (currentUrl && currentUrl.replace(/\/+$/, "") !== (job.colab_url || "").replace(/\/+$/, "")) {
+    input.value = currentUrl;
+  }
   input.placeholder = migrate ? "填写新 Colab 地址以继续生成" : "新 Colab 地址（留空沿用原地址）";
   input.ariaLabel = input.placeholder;
   actions.appendChild(input);
-  button.textContent = sameWorker ? "重新生成本段" : regenerate ? "换地址重新生成本段" : migrate ? "换地址继续生成" : "继续生成";
+  button.textContent = !segmented
+    ? (paused ? "换地址续跑" : "换地址重新生成")
+    : sameWorker ? "重新生成本段" : regenerate ? "换地址重新生成本段" : migrate ? "换地址继续生成" : paused ? "从节点继续生成" : "继续生成";
   button.onclick = () => {
     const url = input.value.trim();
     const normalized = (value) => value.replace(/^https:\/\//i, "").replace(/\/+$/, "");
@@ -1506,15 +1545,18 @@ function appendRetry(actions, job, disconnected) {
       return;
     }
     const warning = sameWorker ? "当前段成品未通过检查。建议先重试下载，确认仍不完整再重新生成。\n"
-      : regenerate ? "切换地址会重新生成当前段。如果原地址仍可用，可先重试下载。\n"
+      : regenerate ? (segmented ? "切换地址会重新生成当前段。如果原地址或 Drive 备份仍可用，可先重试下载或查找原任务。\n"
+        : "切换地址会重新生成该任务。如果原地址或 Drive 备份仍可用，可先重试下载或查找原任务。\n")
       : disconnected ? "原任务可能仍在运行。切换地址会重新生成当前段。\n"
       : job.submission_uncertain ? "无法确认上次是否已提交，重试可能导致重复生成。\n" : "";
-    const operation = job.retake_only || job.repair_existing ? `只重拍第 ${job.segment_index + 1} 段`
+    const operation = !segmented ? "在新算力端重新生成该任务"
+      : job.retake_only || job.repair_existing ? `只重拍第 ${job.segment_index + 1} 段`
       : `从第 ${job.segment_index + 1} 段继续`;
     const guide = job.match_next ? "将上传下一段的首帧作为结尾参考。" : "";
     const checks = globalThis.studioAutoActions?.reminder(job) || "";
-    if (!confirm(`${warning}${operation}将消耗 GPU 算力。${guide}${directorReminder(job)}${checks}\n确定使用以下地址吗？\n${url || job.colab_url}`)) return;
-    return changeJob(job, button, "retry", url || sameWorker ? { colab_url: url || job.colab_url } : {});
+    const targetUrl = url || job.colab_url;
+    if (!confirm(`${warning}${operation}将消耗 GPU 算力。${guide}${directorReminder(job)}${checks}\n确定使用以下地址吗？\n${targetUrl}`)) return;
+    return changeJob(job, button, "retry", url || sameWorker || !segmented ? { colab_url: targetUrl } : {});
   };
   actions.appendChild(button);
 }
@@ -1747,7 +1789,7 @@ function renderJobs() {
       job.sync_error || job.sync_notice ? null : job.progress,
       job.summary && job.prompt, job.project_name, job.worker_seconds, job.sound_mode, job.audio_report,
       job.cancel_requested, !!job.remote_output, job.segment_index, segments.map((s) => [s.file, s.continuity?.warning, s.continuity?.available]),
-      job.retry_stage, job.submission_uncertain, job.invalid_video, job.colab_url, job.stop_after_segment, job.review_revision,
+      job.retry_stage, job.submission_uncertain, job.invalid_video, job.colab_url, job.stop_after_segment, job.pause_after_segment, job.checkpoint_saved_at, job.review_revision,
       job.review_reason, job.review_message, job.auto_direct, job.action_review, job.long_take, job.pause_after_retake,
     ]);
     if (old?.dataset.renderKey === key) {
@@ -1784,6 +1826,7 @@ function renderJobs() {
       review: [{warning: "异常待审核", unchecked: "检测未完成", retake: "重拍待审核",
         director_error: "AI 导演已暂停", action_conflict: "动作待核对", action_review:"动作待核对"}[job.review_reason] || "待审核", "warn"],
       done: ["已完成", "ok"],
+      paused: ["已存节点", "warn"],
       cancelled: ["已取消", ""],
       error: ["失败", ""],
     };
@@ -1838,6 +1881,12 @@ function renderJobs() {
           </div>
         </div>
       `;
+    } else if (job.status === "paused") {
+      const doneSegs = segments.filter((s) => s.file).length;
+      const detail = segments.length
+        ? `已保存检查点（本地已保留 ${doneSegs}/${segments.length} 段）。连接任意新 Colab 后点「从节点继续生成」或「查找原任务 / Drive备份」。`
+        : "已保存任务节点。连接任意新 Colab 后可先查找 Drive 备份，或点击「换地址续跑」。";
+      bodyHtml = `<div class="sync-delay">${detail}</div>`;
     } else if (job.status === "error") {
       bodyHtml = `<div class="job-error">${escapeHtml(job.error || "执行失败")}</div>`;
     } else if (!isTraining && job.status === "done" && job.local_file) {
@@ -1899,6 +1948,7 @@ function renderJobs() {
     if (isTraining) globalThis.studioTraining?.addActions(job, actions);
     else globalThis.studioPost?.addActions(job, actions);
     globalThis.studioEditing?.addActions(job, actions);
+    appendCheckpoint(actions, job, disconnected);
     appendLocate(actions, job, disconnected);
     appendRetry(actions, job, disconnected);
 
@@ -2186,6 +2236,53 @@ function init() {
   $("btnCheckColab").addEventListener("click", () => checkColab(true));
   $("colabUrlInput").addEventListener("input", onColabUrlChanged);
   $("colabUrlInput").addEventListener("keydown", (e) => { if (e.key === "Enter") checkColab(true); });
+  $("btnRecoverAll")?.addEventListener("click", async () => {
+    if ($("workerToken").value) {
+      toast("请先点击「连接检测」保存并验证新地址的口令。", "err");
+      return;
+    }
+    const url = $("colabUrlInput").value.trim();
+    if (!url) {
+      toast("请先填写已连接的 Colab 地址。", "err");
+      return;
+    }
+    const btn = $("btnRecoverAll");
+    btn.disabled = true;
+    try {
+      const scan = await api("/api/jobs/recover-all", {
+        method: "POST",
+        body: JSON.stringify({ colab_url: url, mode: "locate" }),
+      });
+      const rec = scan.recovered || [];
+      const driveCount = rec.filter((r) => r.source === "drive").length;
+      const pending = scan.needs_migrate || [];
+      if (rec.length) {
+        toast(`已无损找回 ${rec.length} 个任务（其中 ${driveCount} 个来自 Drive 成品备份）。`, "ok");
+      }
+      if (!pending.length) {
+        if (!rec.length) toast("当前没有需要恢复的断线或暂停任务。");
+        await loadJobs();
+        return;
+      }
+      const lines = pending.slice(0, 6).map((item) => item.segmented
+        ? `• ${item.id}（已保留 ${item.done_segments}/${item.total_segments} 段，将从第 ${item.next_segment} 段续跑）`
+        : `• ${item.id}（单次任务，将在新地址重跑）`);
+      if (pending.length > 6) lines.push(`… 共 ${pending.length} 个任务`);
+      const prefix = rec.length ? `已先无损找回 ${rec.length} 个任务（含 ${driveCount} 个 Drive 备份）。\n\n` : "";
+      if (confirm(`${prefix}其余 ${pending.length} 个任务未在队列或 Drive 中找到成品，是否按已保存节点批量迁移到当前算力端继续生成？\n\n${lines.join("\n")}\n\n目标地址：${url}`)) {
+        const res = await api("/api/jobs/recover-all", {
+          method: "POST",
+          body: JSON.stringify({ colab_url: url, mode: "migrate" }),
+        });
+        toast(`已批量迁移续跑 ${(res.migrated || []).length} 个任务。`, "ok");
+      }
+      await loadJobs();
+    } catch (e) {
+      toast(e.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  });
   $("btnFreeMem").addEventListener("click", async () => {
     const url = $("colabUrlInput").value.trim();
     if (!url) {

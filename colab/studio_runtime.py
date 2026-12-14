@@ -30,14 +30,35 @@ def parse_pins(text):
     return {k: v.lower() for k, v in pins.items()}
 
 
+def resolve_drive_root(drive_base, drive_dir="h3-colab"):
+    """Validate and resolve a private relative folder under Google Drive MyDrive."""
+    raw = str(drive_dir or "").strip()
+    if not raw or raw.startswith("/") or "\\" in raw:
+        raise ValueError("Google Drive 目录请填写相对路径，例如 h3-colab。")
+    raw = raw.strip("/")
+    parts = Path(raw).parts
+    if not parts or any(p in ("", ".", "..") or ":" in p for p in parts):
+        raise ValueError("Google Drive 目录不能包含绝对路径或 ..。")
+    base = Path(drive_base)
+    if base.is_symlink():
+        raise OSError("Google Drive 根目录不可为软链接。")
+    target = base
+    for part in parts:
+        target = target / part
+        if target.is_symlink():
+            raise OSError(f"Google Drive 目录不可为软链接：{target}")
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
 def environment_key(home, pins, installer):
-    # The venv deliberately inherits Colab's large preinstalled libraries.
-    # Never restore on an incompatible base image or at another absolute path.
-    packages = sorted((d.metadata.get("Name") or "", d.version or "")
-                      for d in importlib.metadata.distributions()
-                      if not Path(d.locate_file("")).is_relative_to(home))
-    base = [sys.version, sys.executable, sysconfig.get_config_var("SOABI"), platform.machine(),
-            platform.libc_ver(), str(home.resolve()), packages, pins, installer]
+    # Key only on Python/ABI/architecture invariants, install path, pinned repos,
+    # and installer id so routine Colab bumps to unrelated preinstalled packages
+    # do not force a full reinstall. probe() still verifies CUDA 13 & core deps.
+    py_abi = f"{sys.version_info.major}.{sys.version_info.minor}"
+    libc = (platform.libc_ver()[0] or "")
+    base = [py_abi, sys.executable, sysconfig.get_config_var("SOABI"), platform.machine(),
+            libc, str(home.resolve()), pins, installer]
     return hashlib.sha256(json.dumps(base, sort_keys=True).encode()).hexdigest()
 
 

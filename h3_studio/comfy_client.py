@@ -564,8 +564,70 @@ class ComfyClient:
                     raise ComfyError("LoRA 分片上传未确认，请重试安装。")
         raise ComfyError("尚未收到 LoRA 安装确认，请重新检测算力端。")
 
+    def get_drive_output(self, url: str, prompt_id: str, *, marker: str | None = None) -> dict[str, Any] | None:
+        """Query the worker's Drive output mirror. Returns None on 404 or unsupported older workers."""
+        if marker and marker == prompt_id and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", marker):
+            try:
+                q = urllib.parse.urlencode({"marker": marker})
+                res = self.request_json(url, f"/h3/drive/outputs?{q}", timeout=20)
+                if isinstance(res, dict) and isinstance(res.get("item"), dict):
+                    return res["item"]
+            except ComfyError as exc:
+                if exc.status not in (404, 405):
+                    raise
+            return None
+        if prompt_id and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", prompt_id):
+            try:
+                res = self.request_json(url, f"/h3/drive/outputs/{urllib.parse.quote(prompt_id)}", timeout=20)
+                if isinstance(res, dict) and isinstance(res.get("item"), dict):
+                    return res["item"]
+            except ComfyError as exc:
+                if exc.status not in (404, 405):
+                    raise
+        if marker and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", marker):
+            try:
+                q = urllib.parse.urlencode({"marker": marker})
+                res = self.request_json(url, f"/h3/drive/outputs?{q}", timeout=20)
+                if isinstance(res, dict) and isinstance(res.get("item"), dict):
+                    return res["item"]
+            except ComfyError as exc:
+                if exc.status not in (404, 405):
+                    raise
+        return None
+
+    def download_drive_output(self, url: str, prompt_id: str, fileinfo: dict[str, Any], dest_path: Path,
+                              *, max_bytes: int | None = None) -> Path:
+        base = self._require_url(url)
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        q = urllib.parse.urlencode({
+            "filename": fileinfo.get("stored") or fileinfo["filename"],
+            "subfolder": fileinfo.get("subfolder", ""),
+        })
+        endpoint = f"{base}/h3/drive/outputs/{urllib.parse.quote(prompt_id)}/file?{q}"
+
+        def fetch(extra):
+            headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity", **extra}
+            return _open_worker(base, urllib.request.Request(endpoint, headers=headers), 600)
+
+        try:
+            transfers.download(endpoint, dest_path, fetch, max_bytes)
+        except Exception as exc:
+            raise ComfyError(f"从 Drive 备份下载结果失败：{exc}{transfers.retry_hint()}") from exc
+        expected = fileinfo.get("sha256")
+        if isinstance(expected, str) and re.fullmatch(r"[0-9a-f]{64}", expected):
+            digest = hashlib.sha256()
+            with dest_path.open("rb") as fh:
+                while block := fh.read(4 * 1024 * 1024):
+                    digest.update(block)
+            if digest.hexdigest() != expected:
+                dest_path.unlink(missing_ok=True)
+                raise ComfyError("Drive 备份文件 SHA-256 校验失败，请重试下载。")
+        return dest_path
+
     def download_view(self, url: str, fileinfo: dict[str, Any], dest_path: Path,
                       *, max_bytes: int | None = None) -> Path:
+        if fileinfo.get("source") == "drive" and fileinfo.get("prompt_id"):
+            return self.download_drive_output(url, str(fileinfo["prompt_id"]), fileinfo, dest_path, max_bytes=max_bytes)
         base = self._require_url(url)
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         q = urllib.parse.urlencode(

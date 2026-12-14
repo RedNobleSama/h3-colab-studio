@@ -21,12 +21,12 @@ trial_for view_label view_caption checkpoint lora_name lora_strength style_lora_
 name trigger image_count
 steps rank drive_saved backup segmented single_take segment_index long_take review_on_warning
 review_on_unchecked review review_revision review_reason auto_direct director_target
-pause_after_retake stop_after_segment parent_id retake_from retake_only match_next
-repair_existing reused_output sound_mode audio_report
+pause_after_retake stop_after_segment pause_after_segment parent_id retake_from retake_only match_next
+repair_existing reused_output sound_mode audio_report checkpoint_saved_at
 submission_uncertain cancel_requested retry_stage invalid_video progress sync_since sync_failures retry_after
 """.split()
 _VIDEO = "id mode status task project_name project_id local_file seconds width height has_audio fps".split()
-_TEXT = dict(prompt=150, edit_title=90, restored_title=90, review_message=320, error=360, sync_error=240, sync_notice=240, warning=180)
+_TEXT = dict(prompt=150, edit_title=90, restored_title=90, review_message=320, error=360, sync_error=240, sync_notice=240, warning=180, checkpoint_note=120)
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 _lock = threading.Lock()
 _cached = None
@@ -117,7 +117,7 @@ def summary(job):
 def _matches(row, kind: str, query: str) -> bool:
     if kind == "active" and row["status"] not in jobs.ACTIVE_STATES:
         return False
-    if kind == "error" and row["status"] not in ("error", "cancelled", "unconfirmed") and not row.get("sync_error"):
+    if kind == "error" and row["status"] not in ("error", "cancelled", "unconfirmed", "paused") and not row.get("sync_error"):
         return False
     if kind == "video" and row.get("mode") in ("image", "training"):
         return False

@@ -29,7 +29,7 @@ class TestSDNotebook(unittest.TestCase):
         self.comfy = self.root / "ComfyUI"
         self.comfy.mkdir()
         self.checkpoints = self.comfy / "models" / "checkpoints"
-        self.cache = self.root / "drive" / "MyDrive" / "H3_models"
+        self.cache = self.root / "drive" / "MyDrive" / "h3-colab" / "models"
         self.downloads = []
         self.corrupt = set()
 

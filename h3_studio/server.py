@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import (action_logic, action_review, cast_review, clips, cut_preview, drafts, edit_drafts, edit_queue, edit_timeline, edit_usage, editing, enhance, history,
+from . import (action_logic, action_review, cast_review, checkpoints, clips, cut_preview, drafts, edit_drafts, edit_queue, edit_timeline, edit_usage, editing, enhance, history,
                lora_jobs, package_transfers, postprocess, presets, project_package, projects, recovery, reference_check)
 from .batch import submit_images, submit_videos, submit_views
 from .comfy_client import COMFY, MONITOR, ComfyError
@@ -42,16 +42,21 @@ from .jobs import (
     delete_job,
     jobs_revision,
     list_assets,
+    list_job_checkpoints,
     list_jobs,
+    pause_job,
     recover_jobs,
+    recover_jobs_on_worker,
     refresh_jobs,
     remove_character_profile,
     locate_job,
     repair_existing,
+    restore_checkpoint,
     retry_job,
     review_segment,
     suggest_segment,
     run_rewrite,
+    save_job_checkpoint,
     save_output_to_library,
     set_character_profile,
     set_scene,
@@ -317,6 +322,10 @@ class StudioHandler(BaseHTTPRequestHandler):
             if path == "/api/projects":
                 self._send_json({"ok": True, "projects": projects.summaries()})
                 return
+            if path.startswith("/api/checkpoints/"):
+                checkpoints.delete(urllib.parse.unquote(path.removeprefix("/api/checkpoints/")))
+                self._send_json({"ok": True})
+                return
             if path.startswith("/api/projects/"):
                 try:
                     project = projects.read(path.removeprefix("/api/projects/"))
@@ -333,6 +342,9 @@ class StudioHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/assets":
                 self._send_json({"ok": True, "assets": list_assets()})
+                return
+            if path == "/api/checkpoints":
+                self._send_json({"ok": True, "checkpoints": list_job_checkpoints()})
                 return
             if path == "/api/jobs":
                 self._send_jobs()
@@ -646,6 +658,31 @@ class StudioHandler(BaseHTTPRequestHandler):
                     self._send_json({"ok": True, "job": postprocess.export_video(job_id, body)})
                 return
 
+            if path == "/api/jobs/recover-all":
+                url = _request_url(body) if "colab_url" in body else load_config().get("colab_url", "")
+                mode = str(body.get("mode", "locate"))
+                result = recover_jobs_on_worker(url, mode=mode)
+                self._send_json({"ok": True, **result})
+                return
+
+            m = re.fullmatch(r"/api/checkpoints/([^/]+)/restore", path)
+            if m:
+                job = restore_checkpoint(urllib.parse.unquote(m.group(1)))
+                self._send_json({"ok": True, "job": job})
+                return
+
+            m = re.fullmatch(r"/api/jobs/([^/]+)/checkpoint", path)
+            if m:
+                cp = save_job_checkpoint(urllib.parse.unquote(m.group(1)), note=str(body.get("note") or ""))
+                self._send_json({"ok": True, "checkpoint": cp})
+                return
+
+            m = re.fullmatch(r"/api/jobs/([^/]+)/pause", path)
+            if m:
+                job = pause_job(urllib.parse.unquote(m.group(1)), note=str(body.get("note") or ""))
+                self._send_json({"ok": True, "job": job})
+                return
+
             m = re.fullmatch(r"/api/jobs/([^/]+)/cancel", path)
             if m:
                 cancel_job(urllib.parse.unquote(m.group(1)))
@@ -703,6 +740,10 @@ class StudioHandler(BaseHTTPRequestHandler):
             if path.startswith("/api/creative-drafts/"):
                 revision = urllib.parse.parse_qs(parsed.query).get("revision", ["0"])[0]
                 recovery.discard(path.removeprefix("/api/creative-drafts/"), int(revision))
+                self._send_json({"ok": True})
+                return
+            if path.startswith("/api/checkpoints/"):
+                checkpoints.delete(urllib.parse.unquote(path.removeprefix("/api/checkpoints/")))
                 self._send_json({"ok": True})
                 return
             if path.startswith("/api/projects/"):

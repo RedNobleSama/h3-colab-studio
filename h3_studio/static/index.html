@@ -163,15 +163,16 @@
         <ol>
           <li>确认本机网络和代理正常，点「连接检测」。原地址恢复后会自动核对任务。</li>
           <li>若原 Colab 内核还在，保持配置不变，只勾选 <code>RECONNECT_TUNNEL</code>，运行一键版或分步版 ③，获取新地址后取消勾选。不要重启算力端。</li>
-          <li>用新地址和原口令连接，再到异常任务卡点「查找原任务」。找回后自动分段会继续消耗算力。</li>
+          <li>如果换了新实例，连接新地址后点下方「一键恢复断线任务」：会先自动扫描队列、历史和 <code>MyDrive/h3-colab/outputs</code> 成品备份（零 GPU 消耗），找不到的任务再按断点续跑。</li>
         </ol>
-        <p>如果运行时已被回收，换隧道无法找回原队列。请先检查已下载的片段和备份。</p>
+        <p>建议在一键版中保持默认 <code>DRIVE_DIR = "h3-colab"</code> 与成品备份开启，也可配置固定域名隧道（<code>USE_NAMED_TUNNEL</code>）。</p>
       </details>
       <details id="workerAdvice" class="hidden worker-advice"><summary>算力配置建议</summary><div id="workerAdviceBody"></div></details>
     </div>
     <div class="dialog-toasts" role="status"></div>
     <div class="modal-footer">
       <button class="btn btn-ghost" id="btnFreeMem" title="队列空闲时可卸载已加载的模型">释放显存</button>
+      <button class="btn btn-secondary" id="btnRecoverAll" title="先尝试从当前队列/历史或 Drive 备份找回成品（零算力），其余可一键从断点续跑">恢复断线任务</button>
       <button class="btn btn-primary" id="btnCheckColab">连接检测</button>
       <button class="btn btn-primary hidden" id="workerDone" data-dismiss>返回创作</button>
     </div>

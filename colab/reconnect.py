@@ -57,6 +57,32 @@ def _tunnel_url(url):
     ))
 
 
+def _named_tunnel_url(url):
+    import re
+    import urllib.parse
+    if not isinstance(url, str):
+        return ""
+    cleaned = url.strip().rstrip("/")
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        return ""
+    parsed = urllib.parse.urlsplit(cleaned)
+    host = parsed.hostname or ""
+    if (parsed.scheme != "https" or not host or parsed.username or parsed.password
+            or parsed.path not in ("", "/") or parsed.query or parsed.fragment
+            or not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?", host, re.I)
+            or "." not in host):
+        return ""
+    return cleaned
+
+
+def _valid_active_url(scope):
+    url = scope.get("tunnel_url")
+    if scope.get("USE_NAMED_TUNNEL"):
+        expected = _named_tunnel_url(scope.get("NAMED_TUNNEL_URL", ""))
+        return bool(expected and url and url.rstrip("/") == expected)
+    return _tunnel_url(url)
+
+
 def start_tunnel(scope):
     """Bring up the replacement before retiring the old tunnel. Never restart ComfyUI here."""
     import os
@@ -76,16 +102,41 @@ def start_tunnel(scope):
             part.chmod(0o755)
             part.replace(binary)
 
+    use_named = bool(scope.get("USE_NAMED_TUNNEL"))
+    named_url = ""
+    named_token = ""
+    if use_named:
+        named_url = _named_tunnel_url(scope.get("NAMED_TUNNEL_URL", ""))
+        if not named_url:
+            raise ValueError("启用固定隧道时，请填写有效的 https:// 固定域名（例如 https://h3.example.com）。")
+        from google.colab import userdata
+        try:
+            named_token = (userdata.get("CLOUDFLARE_TUNNEL_TOKEN") or "").strip()
+        except Exception:
+            raise RuntimeError("无法读取 Colab 密钥 CLOUDFLARE_TUNNEL_TOKEN，请检查密钥和笔记本访问权限。") from None
+        if not 20 <= len(named_token) <= 4096 or any(not 33 <= ord(c) <= 126 for c in named_token):
+            raise ValueError("CLOUDFLARE_TUNNEL_TOKEN 格式无效，请在 Cloudflare Zero Trust 复制完整隧道令牌。")
+
     # Each process must write to its own log, or stale lines can identify the old tunnel.
     previous = scope.get("tunnel_proc")
     candidate = None
     with tempfile.NamedTemporaryFile(mode="w", dir="/content", delete=False, prefix="h3-tunnel-") as log:
         logfile = Path(log.name)
     try:
+        base_env = {
+            k: v for k, v in os.environ.items()
+            if k not in ("HF_TOKEN", "H3_COLAB_TOKEN", "H3_AUTH_SHA256", "CLOUDFLARE_TUNNEL_TOKEN", "TUNNEL_TOKEN")
+        }
+        if use_named:
+            cmd = [str(binary), "tunnel", "--no-autoupdate", "run"]
+            proc_env = dict(base_env, TUNNEL_TOKEN=named_token)
+        else:
+            cmd = [str(binary), "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:8188"]
+            proc_env = base_env
         with logfile.open("a") as out:
             candidate = subprocess.Popen(
-                [str(binary), "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:8188"],
-                env={k: v for k, v in os.environ.items() if k not in ("HF_TOKEN", "H3_COLAB_TOKEN", "H3_AUTH_SHA256")},
+                cmd,
+                env=proc_env,
                 stdout=out, stderr=subprocess.STDOUT,
             )
         for _ in range(60):
@@ -93,10 +144,15 @@ def start_tunnel(scope):
             if not _alive(candidate):
                 break
             text = logfile.read_text(encoding="utf-8", errors="ignore")
-            match = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com(?=[\s/|]|$)", text)
-            if match and _tunnel_url(match.group()):
+            if use_named:
+                ready = bool(re.search(r"Registered tunnel connection|Connected to ", text, re.I))
+                matched_url = named_url if ready else ""
+            else:
+                match = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com(?=[\s/|]|$)", text)
+                matched_url = match.group() if match and _tunnel_url(match.group()) else ""
+            if matched_url:
                 logfile.replace("/content/cloudflared.log")
-                scope.update(tunnel_proc=candidate, tunnel_url=match.group())
+                scope.update(tunnel_proc=candidate, tunnel_url=matched_url)
                 candidate = None  # The new address is ready even if retiring the old tunnel times out.
                 try:
                     _stop(previous)
@@ -104,6 +160,8 @@ def start_tunnel(scope):
                     print("⚠️ 旧隧道未确认关闭，旧地址可能仍可访问，请勿分享。")
                 return
         logfile.replace("/content/cloudflared-failed.log")
+        if use_named:
+            raise RuntimeError("未能建立 Cloudflare 固定隧道连接。请检查 CLOUDFLARE_TUNNEL_TOKEN 与 /content/cloudflared-failed.log。")
         raise RuntimeError("未能获取新的 Cloudflare 地址。已保留原后端，请检查 /content/cloudflared-failed.log 后重试。")
     except BaseException:
         _stop(candidate)
@@ -156,7 +214,7 @@ def reuse_worker(scope: dict, signature: str, *, restart: bool = False, reconnec
             healthy = False
         if not healthy:
             raise RuntimeError("无法确认原 ComfyUI 的运行状态，未重启。请检查日志，确认队列空闲后可用 RESTART_WORKER。")
-        if reconnect or not _alive(scope.get("tunnel_proc")) or not _tunnel_url(scope.get("tunnel_url")):
+        if reconnect or not _alive(scope.get("tunnel_proc")) or not _valid_active_url(scope):
             _restore_tunnel(scope)
             scope["_h3_service_action"] = "tunnel"
         else:
