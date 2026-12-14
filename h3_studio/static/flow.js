@@ -153,6 +153,9 @@ globalThis.studioFlow = (() => {
     const fixShots = payload.segmented && (!payload.segment_prompts || repeat);
     fix.hidden = !fixShots && concern < 0;
     fix.textContent = !fixShots ? "补充动作" : state.storyboard ? "查看重复段" : "手动分镜";
+    if (!isImage && payload.resolution === "1080p") {
+      warnings.push("1080p 原生生成显存消耗较大（已自动开启分块高分采样），推荐 A100；使用 L4 24GB 建议生成 720p 后用「AI 视频增强」超分到 1080p / 2K / 4K。");
+    }
     if (payload.segmented && caps?.motion_context === false) warnings.push("缺少 Motion Context，无法分段接续。");
     if (payload.segmented && payload.last_id && caps?.end_guide === false) warnings.push("缺少尾帧引导节点。");
     if (payload.mode === "frames" && payload.aspect && payload.aspect !== "auto") {

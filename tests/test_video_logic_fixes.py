@@ -7,7 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from h3_studio import config, direction, jobs, media, rewriter, sequence, storyboard, workflows
+from colab import ai_enhance
+from h3_studio import config, direction, enhance_graph, jobs, media, rewriter, sequence, storyboard, workflows
 
 
 class TestVideoLogicFixes(unittest.TestCase):
@@ -232,6 +233,48 @@ class TestVideoLogicFixes(unittest.TestCase):
                 "-show_entries", "stream=nb_frames", "-of", "default=nw=1:nk=1", str(out),
             ], text=True).strip()
             self.assertEqual(nb, "48")
+
+    def test_native_1080p_enables_highres_tiling_and_enhance_supports_2k_4k(self):
+        cfg = config.load_config()
+        w1080, h1080 = workflows.video_dims("16:9", "1080p")
+        self.assertEqual((w1080, h1080), (1920, 1088))
+        wf_1080, *_ = workflows.build_enhanced_video_workflow(
+            cfg, "prompt", "T2VA", {"image": [], "video": [], "audio": []},
+            seconds=6, size=(w1080, h1080), seed=1,
+        )
+        self.assertTrue(wf_1080[workflows.N_SAMPLER]["inputs"]["highres_tiling"])
+
+        wf_720, *_ = workflows.build_enhanced_video_workflow(
+            cfg, "prompt", "T2VA", {"image": [], "video": [], "audio": []},
+            seconds=6, size=workflows.video_dims("16:9", "720p"), seed=1,
+        )
+        self.assertFalse(wf_720[workflows.N_SAMPLER]["inputs"]["highres_tiling"])
+
+        for res in (720, 1080, 1440, 2160):
+            g = enhance_graph.build_workflow("clip.mp4", seedvr2=True, rife=False, latentsync=False, resolution=res)
+            self.assertEqual(g["enhance"]["inputs"]["resolution"], res)
+
+        # Verify 2160p (4K) runs two-stage (SeedVR2 1080p -> 2160p upscale) and 1440p falls back on OOM.
+        calls = []
+        with patch.object(ai_enhance, "_seedvr2_pass", side_effect=lambda imgs, r, *a, **kw: (calls.append((r, kw.get("tiled"))), imgs)[1]), \
+                patch.object(ai_enhance, "_upscale_sharpen", side_effect=lambda imgs, r: (calls.append(("up", r)), imgs)[1]):
+            ai_enhance._restore("img", 2160, None, None)
+        self.assertEqual(calls, [(1080, False), ("up", 2160)])
+
+        calls.clear()
+        def oom_then_ok(imgs, r, *a, **kw):
+            calls.append((r, kw.get("tiled")))
+            if r == 1440:
+                raise RuntimeError("CUDA out of memory")
+            return imgs
+
+        fake_torch = Mock()
+        fake_torch.cuda.is_available.return_value = False
+        with patch.dict("sys.modules", {"torch": fake_torch}), \
+                patch.object(ai_enhance, "_seedvr2_pass", side_effect=oom_then_ok), \
+                patch.object(ai_enhance, "_upscale_sharpen", side_effect=lambda imgs, r: (calls.append(("up", r)), imgs)[1]):
+            ai_enhance._restore("img", 1440, None, None)
+        self.assertEqual(calls, [(1440, True), (1080, False), ("up", 1440)])
 
 
 if __name__ == "__main__":

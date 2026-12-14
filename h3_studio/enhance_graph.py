@@ -7,6 +7,7 @@ from typing import Any
 SEED_MODEL = "seedvr2_3b_fp8_e4m3fn.safetensors"
 SEED_VAE = "seedvr2_ema_vae_fp16.safetensors"
 RIFE_MODEL = "rife_v4.26.safetensors"
+RESOLUTIONS = (720, 1080, 1440, 2160)
 
 # H3EnhanceVideo invokes the native nodes inside a bounded frame loop. They
 # must also be present when the user points the studio at a pinned worker.
@@ -33,8 +34,8 @@ def build_workflow(video: str, *, seedvr2: bool, rife: bool, latentsync: bool,
         raise ValueError("请至少选择一种 AI 视频增强功能。")
     if type(fps) not in (int, float) or not 1 <= fps <= (60 if rife else 120):
         raise ValueError("原片帧率应为 1–120 fps，使用两倍补帧时应不超过 60 fps。")
-    if seedvr2 and (type(resolution) is not int or resolution not in (720, 1080)):
-        raise ValueError("高清修复仅支持 720p 或 1080p。")
+    if seedvr2 and (type(resolution) is not int or resolution not in RESOLUTIONS):
+        raise ValueError("高清修复支持 720p、1080p、2K（1440p）或 4K（2160p）。")
     for name in (video, audio) if latentsync and audio else (video,):
         if not isinstance(name, str) or not name.strip() or name in (".", "..") or any(
             char in name for char in ("/", "\\", "\0")

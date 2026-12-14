@@ -403,6 +403,7 @@
                 <option value="480p">480p 快速</option>
                 <option value="540p" selected>540p 推荐</option>
                 <option value="720p">720p 高清</option>
+                <option value="1080p">1080p 超清（推荐 A100）</option>
               </select>
             </label>
             <label class="param">
@@ -1217,7 +1218,12 @@
             <p class="muted">修复画面细节，按原比例放大。</p>
             <div id="enhanceSizeBox" hidden>
               <label class="inline-row">目标短边
-                <select id="enhanceSize"><option value="720">720p</option><option value="1080" selected>1080p</option></select>
+                <select id="enhanceSize">
+                  <option value="720">720p</option>
+                  <option value="1080" selected>1080p 全高清</option>
+                  <option value="1440">2K（1440p · 分块修复）</option>
+                  <option value="2160">4K（2160p · 1080p修复+2×超清）</option>
+                </select>
               </label>
             </div>
           </div>

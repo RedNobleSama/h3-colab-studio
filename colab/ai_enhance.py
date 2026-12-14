@@ -34,8 +34,25 @@ def _windows(frames, overlap, size=17):
     yield batch, True
 
 
-def _restore(images, resolution, model, vae):
-    """Run the native one-step SeedVR2 graph within a single un-cached window."""
+def _upscale_sharpen(images, resolution):
+    """High-quality Lanczos resize with mild detail-preserving unsharp mask (zero flicker)."""
+    import torch.nn.functional as F
+    from comfy.utils import common_upscale
+
+    h, w = images.shape[1:3]
+    scale = resolution / min(h, w)
+    height = max(2, round(h * scale) // 2 * 2)
+    width = max(2, round(w * scale) // 2 * 2)
+    nchw = images.movedim(-1, 1)
+    up = common_upscale(nchw, width, height, "lanczos", "disabled")
+    # Subtle 3x3 average blur unsharp mask keeps edges crisp at 2K/4K without ringing.
+    blur = F.avg_pool2d(up, kernel_size=3, stride=1, padding=1)
+    sharp = (up + 0.22 * (up - blur)).clamp_(0.0, 1.0)
+    return sharp.movedim(1, -1)
+
+
+def _seedvr2_pass(images, resolution, model, vae, *, tiled=False):
+    """Run one SeedVR2 restoration pass, optionally using tiled VAE encode/decode."""
     import nodes
     from comfy.utils import common_upscale
     from comfy_extras.nodes_seedvr import SeedVR2Conditioning, SeedVR2PostProcessing, SeedVR2Preprocess
@@ -45,13 +62,39 @@ def _restore(images, resolution, model, vae):
     height, width = round(h * scale), round(w * scale)
     reference = common_upscale(images.movedim(-1, 1), width, height, "lanczos", "disabled").movedim(1, -1)
     padded = SeedVR2Preprocess.execute(reference)[0]
-    latent = nodes.VAEEncode().encode(vae, padded)[0]
+    if tiled and hasattr(nodes, "VAEEncodeTiled") and hasattr(nodes, "VAEDecodeTiled"):
+        latent = nodes.VAEEncodeTiled().encode(vae, padded, tile_size=512, overlap=64)[0]
+    else:
+        latent = nodes.VAEEncode().encode(vae, padded)[0]
     del padded
     positive, negative = SeedVR2Conditioning.execute(model, latent).result
     latent = nodes.KSampler().sample(model, 0, 1, 1.0, "euler", "simple", positive, negative, latent)[0]
-    decoded = nodes.VAEDecode().decode(vae, latent)[0]
+    if tiled and hasattr(nodes, "VAEDecodeTiled"):
+        decoded = nodes.VAEDecodeTiled().decode(vae, latent, tile_size=512, overlap=64)[0]
+    else:
+        decoded = nodes.VAEDecode().decode(vae, latent)[0]
     # Also removes the VAE's 16-pixel spatial padding and 4k+1 temporal padding.
     return SeedVR2PostProcessing.execute(decoded, reference, "none")[0]
+
+
+def _restore(images, resolution, model, vae):
+    """Run SeedVR2 restoration: direct for 720p/1080p, tiled 2K with OOM fallback, two-stage 4K."""
+    if resolution <= 1080:
+        return _seedvr2_pass(images, resolution, model, vae, tiled=False)
+    if resolution == 1440:
+        import torch
+        try:
+            return _seedvr2_pass(images, 1440, model, vae, tiled=True)
+        except RuntimeError as exc:
+            if "out of memory" not in str(exc).lower():
+                raise
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            restored_1080 = _seedvr2_pass(images, 1080, model, vae, tiled=False)
+            return _upscale_sharpen(restored_1080, 1440)
+    # 2160p (4K): SeedVR2 restores real texture at 1080p, then crisp 2x upscale to 4K safely within 24GB VRAM.
+    restored_1080 = _seedvr2_pass(images, 1080, model, vae, tiled=False)
+    return _upscale_sharpen(restored_1080, resolution)
 
 
 def _batches(source, resolution, model, vae, interp_model):
@@ -62,9 +105,14 @@ def _batches(source, resolution, model, vae, interp_model):
     if interp_model is not None:
         from comfy_extras.nodes_frame_interpolation import FrameInterpolate
 
-    overlap = 5 if resolution else 1
+    if resolution == 1440:
+        window_size, overlap = 9, 3
+    elif resolution:
+        window_size, overlap = 17, 5
+    else:
+        window_size, overlap = 17, 1
     tail = None
-    for batch, final in _windows(_frames(source), overlap):
+    for batch, final in _windows(_frames(source), overlap, size=window_size):
         throw_exception_if_processing_interrupted()
         images = torch.from_numpy(np.stack(batch)).float().div_(255.0)
         if resolution:
@@ -101,7 +149,7 @@ def _encoder(source, dest, width, height, fps):
         "-s", f"{width}x{height}", "-framerate", str(fps), "-i", "pipe:0",
         "-protocol_whitelist", "file", "-format_whitelist", VIDEO_FORMATS, "-i", str(source),
         "-map", "0:v:0", "-map", "1:a:0?",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
         "-c:a", "aac", "-b:a", "192k", "-af", "apad", "-shortest", str(dest),
     ]
     with subprocess.Popen(cmd, stdin=subprocess.PIPE) as encoder:
@@ -120,7 +168,7 @@ class H3EnhanceVideo:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "video": ("VIDEO",), "resolution": ("INT", {"default": 1080, "min": 0, "max": 1080}),
+                "video": ("VIDEO",), "resolution": ("INT", {"default": 1080, "min": 0, "max": 2160}),
                 "fps": ("FLOAT", {"default": 24.0, "min": 1.0, "max": 120.0}),
             },
             "optional": {"model": ("MODEL",), "vae": ("VAE",), "interp_model": ("INTERP_MODEL",)},
@@ -135,8 +183,8 @@ class H3EnhanceVideo:
         from comfy.model_management import throw_exception_if_processing_interrupted
         from comfy_api.latest import InputImpl
 
-        if resolution not in (0, 720, 1080) or (resolution and (model is None or vae is None)):
-            raise ValueError("请检查 SeedVR2 模型、VAE 与目标分辨率。")
+        if resolution not in (0, 720, 1080, 1440, 2160) or (resolution and (model is None or vae is None)):
+            raise ValueError("请检查 SeedVR2 模型、VAE 与目标分辨率（720/1080/1440/2160）。")
         if not resolution and interp_model is None:
             raise ValueError("缺少增强模型。")
         factor = 2 if interp_model is not None else 1

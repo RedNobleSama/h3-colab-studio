@@ -120,7 +120,14 @@ class TestEnhanceNotebook(unittest.TestCase):
             self.fixture.install(INSTALL_H3=False, INSTALL_SDXL=False, INSTALL_LATENTSYNC=True)
         self.assertFalse(self.fixture.downloads)
         installer = self.fixture.root / "ai_lipsync_install.py"
-        run.assert_called_once_with([sys.executable, str(installer)], check=True)
+        run.assert_called_once()
+        args, kwargs = run.call_args
+        self.assertEqual(args, ([sys.executable, str(installer)],))
+        self.assertTrue(kwargs.get("check"))
+        self.assertEqual(
+            kwargs.get("env", {}).get("H3_LATENTSYNC_CACHE"),
+            str(self.fixture.root / "drive/MyDrive/h3-colab/latentsync"),
+        )
         self.assertIn("LatentSync", installer.read_text())
         self.assertIn("H3LatentSync", (self.fixture.comfy / "custom_nodes/h3_latentsync/__init__.py").read_text())
 
@@ -161,7 +168,7 @@ class TestWorker(unittest.TestCase):
         }
         with patch.dict(sys.modules, modules), patch.object(ai_enhance, "_restore", side_effect=lambda x, *_: x):
             for count in (1, 2, 16, 17, 18, 25, 29, 30, 33, 96, 360):
-                for resolution, rife in ((0, True), (720, True), (1080, False)):
+                for resolution, rife in ((0, True), (720, True), (1080, False), (1440, True), (2160, False)):
                     with (self.subTest(count=count, resolution=resolution, rife=rife),
                           patch.object(ai_enhance, "_frames", return_value=map(Pixel, range(count)))):
                         batches = ai_enhance._batches("clip", resolution, None, None, True if rife else None)

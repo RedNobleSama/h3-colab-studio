@@ -154,6 +154,8 @@ def build_enhanced_video_workflow(
     total_steps, low_steps = cfg["steps"]["fast" if fast else "normal"]
     wf[N_SCHED]["inputs"]["steps"] = int(total_steps)
     wf[N_SAMPLER]["inputs"]["transition_step"] = int(low_steps)
+    # Automatically enable highres_tiling at 1080p+ so SelfLift stays within GPU VRAM.
+    wf[N_SAMPLER]["inputs"]["highres_tiling"] = bool(min(width, height) >= 1024)
     actual_seed = resolve_seed(seed)
     wf[N_SAMPLER]["inputs"]["seed"] = actual_seed
 

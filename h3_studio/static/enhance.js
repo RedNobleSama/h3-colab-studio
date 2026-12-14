@@ -13,9 +13,10 @@ globalThis.studioEnhance = (() => {
   let busy = false, catalog;
 
   function summary(opts = {}) {
+    const resLabel = opts.resolution === 2160 ? "4K (2160p)" : opts.resolution === 1440 ? "2K (1440p)" : opts.resolution + "p";
     return [
       opts.latentsync && ("口型同步 · " + (opts.audio_id ? "新配音" : "原声")),
-      opts.seedvr2 && ("高清修复 " + opts.resolution + "p"),
+      opts.seedvr2 && ("高清修复 " + resLabel),
       opts.rife && ("补帧 " + (opts.fps ? Number((2 * opts.fps).toFixed(2)) + " fps" : "2×")),
     ].filter(Boolean).join("  /  ");
   }
@@ -71,7 +72,11 @@ globalThis.studioEnhance = (() => {
       if (!audio && item.has_audio === false) return "原片没有声音，请选择配音。";
     }
     if (opts.seedvr2 && Math.min(w, h) > opts.resolution) {
-      return Math.min(w, h) <= 1080 ? "目标短边小于原片，请选择 1080p。" : "原片短边超过 1080p，请取消高清修复。";
+      const short = Math.min(w, h);
+      if (short <= 1080) return "目标短边小于原片，请选择 1080p、2K（1440p）或 4K（2160p）。";
+      if (short <= 1440) return "目标短边小于原片，请选择 2K（1440p）或 4K（2160p）。";
+      if (short <= 2160) return "目标短边小于原片，请选择 4K（2160p）。";
+      return "原片短边超过 4K（2160p），请取消高清修复。";
     }
     if (opts.rife && item.fps > 60) return "原片已超过 60 fps，请取消智能补帧。";
     return "";

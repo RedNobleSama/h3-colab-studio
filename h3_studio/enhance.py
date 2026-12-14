@@ -26,8 +26,8 @@ def _options(req: dict) -> dict:
     if any(type(v) is not bool for v in params.values()) or not any(params.values()):
         raise ValueError("请至少选择一项视频增强功能，开关必须为布尔值。")
     target = req.get("resolution", 1080)
-    if type(target) is not int or target not in (720, 1080):
-        raise ValueError("高清修复的目标短边应为 720 或 1080。")
+    if type(target) is not int or target not in (720, 1080, 1440, 2160):
+        raise ValueError("高清修复的目标短边应为 720、1080、1440（2K）或 2160（4K）。")
     params["resolution"] = target
     for key in SOURCE_IDS:
         value = req.get(key, "")
