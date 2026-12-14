@@ -292,7 +292,13 @@ def with_character_reference(text: str, chosen: dict[str, list[dict[str, Any]]],
 
 
 def continuation_prompt(text: str, frame_number: int) -> str:
-    return f"{text}\n<Picture {frame_number}> is the last frame of the previous clip; the video continues directly from it."
+    line = f"<Picture {frame_number}> is the last frame of the previous clip; the video continues directly from it."
+    sound = re.search(r"(?im)^[ \t]*(?:overall_soundscape|non_diegetic_music)[ \t]*:", text)
+    if sound:
+        head = text[:sound.start()].rstrip()
+        tail = text[sound.start():]
+        return f"{head}\n{line}\n\n{tail}"
+    return f"{text}\n{line}"
 
 
 def raw_video_prompt(tagged_text: str, task: str, duration: float, chosen: dict[str, list[dict[str, Any]]], extend_src: dict[str, Any] | None) -> str:

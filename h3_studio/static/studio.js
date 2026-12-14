@@ -104,9 +104,13 @@ globalThis.studioUI = (() => {
   function refresh(seconds = clampSeconds($("secondsNumberInput").value || $("secondsInput").value)) {
     const mode = state.mode;
     const img = mode === "image";
-    $("modeNote").textContent = usingCharacter() ? (castIds().length > 1
-      ? "点击各人的 @图片 编号写动作和对白。点「多人选角」可改主次、造型和性格。"
-      : "已选主角。点「多人选角」加人，或直接写动作和对白。") : notes[mode];
+    const unboundMention = !img && (mode === "text" || (!usingCharacter() && !state.tray.length))
+      && $("promptInput").value.match(/[@＠](?!\s*(?:图片|圖片|视频|視頻|影片|音频|音頻|音訊|Picture|Image|Video|Audio)\s*\d)([\u4e00-\u9fa5A-Za-z_][\u4e00-\u9fa5A-Za-z0-9_-]{0,15})/);
+    $("modeNote").textContent = unboundMention
+      ? `检测到 @${unboundMention[1]}，但当前未绑定人物参考图（纯文字模式），长视频可能出现人物漂移。建议先选素材或点「用 SD 生成人物图」。`
+      : usingCharacter() ? (castIds().length > 1
+        ? "点击各人的 @图片 编号写动作和对白。点「多人选角」可改主次、造型和性格。"
+        : "已选主角。点「多人选角」加人，或直接写动作和对白。") : notes[mode];
     $("useExample").textContent = usingCharacter() && castIds().length > 1
       ? (castIds().length === 2 ? "填入双人示例" : "填入三人示例") : "填入示例";
     $("promptTitle").textContent = img ? "描述图片" : state.segmented ? "写下故事" : "描述画面";

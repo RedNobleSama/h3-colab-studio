@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import shutil
 import subprocess
 import tempfile
@@ -384,6 +385,26 @@ def extract_segment_start(src_path: Path, dest_path: Path, width: int, height: i
     return dest_path
 
 
+def _segment_lufs(path: Path, seconds: float) -> float | None:
+    """Measure integrated loudness (LUFS) for a visible segment. Returns None if silent or unreadable."""
+    try:
+        cmd = [
+            ffmpeg_exe(), "-hide_banner", "-nostdin", "-nostats", "-v", "info",
+            "-threads", "2", *LOCAL_MEDIA_OPTIONS,
+            "-t", f"{max(0.1, seconds):.6f}", "-i", str(path),
+            "-map", "0:a:0", "-af", "ebur128=framelog=quiet", "-f", "null", "-",
+        ]
+        res = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=30)
+        summary = res.stderr.rsplit("Summary:", 1)[-1]
+        matches = re.findall(r"\bI:\s*(-?\d+(?:\.\d+)?)\s+LUFS", summary)
+        if not matches:
+            return None
+        val = float(matches[-1])
+        return val if math.isfinite(val) and -45.0 <= val <= 0.0 else None
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return None
+
+
 def _encode_segments(
     paths: list[Path], frames: list[int], dest_path: Path, width: int, height: int, *, tail_frames: int | None = None,
     mute: bool = False, audio_filter: str = "anull",
@@ -398,6 +419,7 @@ def _encode_segments(
     cmd = [ffmpeg_exe(), "-nostdin", "-y", "-loglevel", "error", "-xerror", "-filter_complex_threads", "2"]
     filters: list[str] = []
     total_frames = 0
+    infos: list[dict[str, Any]] = []
     for i, (path, count) in enumerate(zip(paths, frames)):
         if not path.is_file():
             raise ValueError(f"第 {i + 1} 段视频不存在：{path.name}")
@@ -407,7 +429,23 @@ def _encode_segments(
             raise ValueError(f"无法读取第 {i + 1} 段视频 {path.name}：{exc.stderr.strip()[-500:]}") from exc
         if not info["width"]:
             raise ValueError(f"第 {i + 1} 段素材没有视频轨道：{path.name}")
+        infos.append(info)
 
+    # Match segment loudness when joining multiple clips to eliminate jarring volume jumps at seams.
+    gains_db: list[float] = [0.0] * len(paths)
+    if len(paths) > 1 and not mute and not tail_frames:
+        measured = [
+            _segment_lufs(p, c / FPS) if info["has_audio"] else None
+            for p, c, info in zip(paths, frames, infos)
+        ]
+        audible = sorted(v for v in measured if v is not None)
+        if len(audible) >= 2:
+            target_lufs = audible[len(audible) // 2]
+            for i, val in enumerate(measured):
+                if val is not None and abs(target_lufs - val) >= 1.5:
+                    gains_db[i] = round(max(-9.0, min(6.0, target_lufs - val)), 2)
+
+    for i, (path, count, info) in enumerate(zip(paths, frames, infos)):
         # Limit decoder threads per input so a long timeline does not create
         # a separate CPU-sized thread pool for every clip.
         cmd += ["-threads", "1", "-i", str(path)]
@@ -418,14 +456,28 @@ def _encode_segments(
             continue
         start_sample = start * 48000 // FPS
         samples = count * 48000 // FPS
+        seg_dur = (count - start) / FPS
         if info["has_audio"]:
             audio = f"[{i}:a:0]aresample=48000:first_pts=0,apad=whole_len={samples}"
         else:
             audio = "anullsrc=r=48000:cl=stereo"
-        filters.append(
-            f"{audio},aformat=sample_fmts=fltp:channel_layouts=stereo,"
-            f"atrim=start_sample={start_sample}:end_sample={samples},asetpts=N/SR/TB,{audio_filter}[a{i}]"
-        )
+        chain = [
+            audio,
+            "aformat=sample_fmts=fltp:channel_layouts=stereo",
+            f"atrim=start_sample={start_sample}:end_sample={samples}",
+            "asetpts=N/SR/TB",
+            audio_filter,
+        ]
+        if gains_db[i]:
+            chain.append(f"volume={gains_db[i]:+.2f}dB")
+            if gains_db[i] > 0:
+                chain.append("alimiter=limit=0.89:attack=5:release=50:level=0:latency=1")
+        if len(paths) > 1 and not tail_frames and seg_dur > 0.1:
+            if i > 0:
+                chain.append("afade=t=in:st=0:d=0.015")
+            if i < len(paths) - 1:
+                chain.append(f"afade=t=out:st={max(0.0, seg_dur - 0.015):.4f}:d=0.015")
+        filters.append(",".join(chain) + f"[a{i}]")
 
     # Reset timestamps after concat to avoid rounding drift at segment boundaries.
     videos = "".join(f"[v{i}]" for i in range(len(paths)))

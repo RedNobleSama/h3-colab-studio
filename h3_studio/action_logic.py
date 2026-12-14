@@ -88,10 +88,8 @@ _SOUND = re.compile(r"(?im)^[ \t]*(?:overall_soundscape|non_diegetic_music)[ \t]
 _VISUAL = re.compile(r"(?im)^[ \t]*(?:detailed_description|integrated_multimodal_description)[ \t]*:")
 _DIALOGUE = re.compile(r'<d\b[^<>]*>(?:(?!<d\b).)*?</d\s*>|“[^”]*”|「[^」]*」|『[^』]*』|"[^"\n]*"', re.S | re.I)
 _INVALID = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029<>]|@\s*(?:图片|圖片|影片|视频|視頻|音频|音頻|音訊|主体|主體|Picture|Image|Video|Audio|Subject)\s*\d", re.I)
-_BASE = ("Keep each action physically connected to its visible cause and result. Show what acts on each moving "
-         "object and where it ends up. Preserve object identity, support and state unless the story explicitly changes them.")
-_PROCEDURE_CUE = ("Use the actual sequence of the activity. Before transferring material, position the correct tool "
-                  "and receiver, align their openings and keep the material in its intended destination.")
+_BASE = "Show clear physical cause, contact, support, and persistent object states."
+_PROCEDURE_CUE = "Position the tool and receiver first, align openings, and keep material in its target."
 
 
 def note(value: object, limit: int = 180) -> str:
@@ -205,7 +203,7 @@ def analyze(prompt: str, settings: dict, action_note: str = "") -> dict:
     hints = []
     if matches:
         # Keep conditioning short, prioritising transfers and handoffs over locomotion.
-        for rule in matches[:3]:
+        for rule in matches[:2]:
             hints.append(rule.title + " · " + rule.hint)
             cues.append(rule.cue)
         if matches[0] is _TRANSFER:

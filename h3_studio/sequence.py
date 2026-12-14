@@ -391,14 +391,12 @@ def _render_prompt(job: dict, index: int) -> str:
         continuing = index > 0 or bool(job.get("extend"))
         final = index == len(job["segments"]) - 1
         cues = [
-            "One uninterrupted camera take in real time. No cuts, time jumps or resets.",
-            ("Continue the exact pose, gaze, camera velocity and screen direction at the previous cut."
-             if continuing else "Establish the opening composition, camera path and relative positions."),
-            "Keep each person's face, clothing and voice distinct. Preserve spatial relationships, "
-            "handedness, props, lighting, lens and ambient sound. Perform only the planned action and "
-            "verbatim dialogue for this interval without replaying earlier events.",
-            ("Reach the planned ending smoothly at the final visible frame."
-             if final else "Carry the movement through the boundary without a closing pause or fade."),
+            "One uninterrupted camera take in real time; "
+            + ("continue the exact pose, gaze, camera motion and direction from the previous cut."
+               if continuing else "Establish the opening composition, camera path and positions."),
+            "Keep identities, clothing, props, lighting and voices consistent; "
+            + ("Reach the planned ending smoothly at the final visible frame."
+               if final else "Carry the movement smoothly through the end of the clip."),
         ]
     if job.get("shot_states"):
         start, end = job["shot_states"][index:index + 2]
@@ -500,7 +498,27 @@ def build_workflow(job: dict[str, Any], assets: dict[str, dict[str, Any]], clien
             tail_remote = client.upload_file(url, tail, remote_name=f"{prefix}.mp4", force=True)
             image = client.upload_file(url, last, remote_name=f"{prefix}.png", force=True)
             chosen["image"].append({"remote_name": image})
-        prompt = continuation_prompt(prompt, len(chosen["image"]))
+            prompt = continuation_prompt(prompt, len(chosen["image"]))
+            # Pure text long videos (T2VA with no user reference images) drift across 3+ clips
+            # if each clip only sees the previous tail. Pin an anchor frame from clip 1 as well.
+            if job.get("task") == "T2VA" and not job.get("references") and index >= 2:
+                first_seg = job["segments"][0]
+                first_file = first_seg.get("file")
+                if first_file and (config.OUTPUTS_DIR / first_file).is_file():
+                    anchor = Path(folder) / "anchor.png"
+                    try:
+                        media.extract_last_frame(config.OUTPUTS_DIR / first_file, anchor)
+                        if anchor.is_file() and anchor.stat().st_size:
+                            anchor_remote = client.upload_file(
+                                url, anchor, remote_name=f"h3s_{job['id']}_anchor.png", force=bool(job.get("force_reupload"))
+                            )
+                            chosen["image"].append({"remote_name": anchor_remote})
+                            prompt = action_logic.add_visual_cues(
+                                prompt,
+                                [f"Keep subject identity, costume and visual style anchored to <Picture {len(chosen['image'])}>."],
+                            )
+                    except Exception:
+                        pass
         # MotionContextTrim removes the carried frames before the worker saves the clip.
         frames += int(cfg["extend"]["context_length"])
     return workflows.build_enhanced_video_workflow(

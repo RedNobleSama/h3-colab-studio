@@ -1,0 +1,141 @@
+"""Tests for H3 video prompt placement, LoRA hygiene, seam loudness matching, T2VA anchor, and first-segment review."""
+from __future__ import annotations
+
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from h3_studio import config, jobs, media, rewriter, sequence, workflows
+
+
+class TestVideoLogicFixes(unittest.TestCase):
+    def test_continuation_prompt_inserts_before_soundscape_not_inside_music(self):
+        structured = (
+            "subject_definitions:\n<Subject 1> rider.\n\n"
+            "detailed_description:\n0.0-10.0s: He rides forward.\n\n"
+            "overall_soundscape:\nClear voices.\n\n"
+            "non_diegetic_music:\nN/A"
+        )
+        out = rewriter.continuation_prompt(structured, 2)
+        self.assertIn("<Picture 2> is the last frame", out)
+        self.assertLess(out.index("<Picture 2> is the last frame"), out.index("overall_soundscape:"))
+        self.assertTrue(out.rstrip().endswith("non_diegetic_music:\nN/A"))
+
+    def test_enhanced_workflow_bypasses_mystic_by_default_and_scopes_ref2va_lora(self):
+        cfg = config.load_config()
+        wf_ref, *_ = workflows.build_enhanced_video_workflow(
+            cfg, "prompt", "Ref2VA", {"image": [{"remote_name": "a.png"}], "video": [], "audio": []},
+            seconds=10, size=(960, 544), intensity="off", seed=1,
+        )
+        self.assertNotIn("400", wf_ref)
+        self.assertIn("53", wf_ref)
+        self.assertFalse(wf_ref["332"]["inputs"]["verbose"])
+
+        wf_stylized, *_ = workflows.build_enhanced_video_workflow(
+            cfg, "prompt", "Ref2VA", {"image": [{"remote_name": "a.png"}], "video": [], "audio": []},
+            seconds=10, size=(960, 544), intensity="off", seed=1, stylized_lora=True,
+        )
+        self.assertIn("400", wf_stylized)
+
+        wf_t2v, *_ = workflows.build_enhanced_video_workflow(
+            cfg, "prompt", "T2VA", {"image": [], "video": [], "audio": []},
+            seconds=10, size=(960, 544), intensity="high", seed=1,
+        )
+        self.assertNotIn("53", wf_t2v)
+        self.assertNotIn("400", wf_t2v)
+        self.assertLessEqual(wf_t2v["343"]["inputs"]["strength_model"], 1.3)
+
+    def test_t2va_third_segment_attaches_opening_anchor_frame(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_dir = root / "outputs"
+            tmp_dir = root / "tmp"
+            out_dir.mkdir()
+            tmp_dir.mkdir()
+            (out_dir / "s_01.mp4").write_bytes(b"clip1")
+            (out_dir / "s_02.mp4").write_bytes(b"clip2")
+            cfg = config.load_config()
+            job = {
+                "id": "series_anchor",
+                "colab_url": "https://example.trycloudflare.com",
+                "mode": "text",
+                "task": "T2VA",
+                "engine": "enhanced",
+                "width": 960,
+                "height": 544,
+                "fast": True,
+                "intensity": "off",
+                "references": [],
+                "settings": {k: cfg[k] for k in ("steps", "loras", "extend", "intensity_multipliers")},
+                "segmented": True,
+                "segment_index": 2,
+                "segments": [
+                    {"frames": 240, "seconds": 10.0, "prompt": "p1", "seed": 1, "file": "s_01.mp4"},
+                    {"frames": 240, "seconds": 10.0, "prompt": "p2", "seed": 2, "file": "s_02.mp4"},
+                    {"frames": 240, "seconds": 10.0, "prompt": "p3\n\noverall_soundscape:\nquiet", "seed": 3},
+                ],
+            }
+            remote = Mock()
+            remote.upload_file.side_effect = lambda url, path, remote_name, **kw: remote_name
+
+            def fake_extract(src, dst):
+                Path(dst).write_bytes(b"png")
+                return Path(dst)
+
+            with patch.object(config, "OUTPUTS_DIR", out_dir), \
+                    patch.object(config, "TMP_DIR", tmp_dir), \
+                    patch.object(media, "make_segment_tail"), \
+                    patch.object(media, "extract_last_frame", side_effect=fake_extract):
+                wf, *_ = sequence.build_workflow(job, {}, remote)
+
+            cond_in = wf[workflows.N_COND]["inputs"]
+            self.assertIn("ref_images.ref_image_0", cond_in)
+            self.assertIn("ref_images.ref_image_1", cond_in)
+            self.assertEqual(wf["ri1"]["inputs"]["image"], "h3s_series_anchor_anchor.png")
+            self.assertIn("anchored to <Picture 2>", cond_in["prompt"])
+            self.assertLess(cond_in["prompt"].index("<Picture 1> is the last frame"), cond_in["prompt"].index("overall_soundscape:"))
+
+    def test_first_segment_review_pauses_only_after_segment_one(self):
+        parts = [
+            {"frames": 240, "seconds": 10.0, "prompt": "p1", "file": "a_01.mp4"},
+            {"frames": 240, "seconds": 10.0, "prompt": "p2", "file": "a_02.mp4"},
+            {"frames": 240, "seconds": 10.0, "prompt": "p3"},
+        ]
+        job0 = {"segment_index": 0, "review_first": True, "review": False}
+        res0 = jobs._after_clip(job0, parts)
+        self.assertEqual(res0["status"], "review")
+        self.assertEqual(res0["review_reason"], "first_segment")
+
+        job1 = {"segment_index": 1, "review_first": True, "review": False}
+        res1 = jobs._after_clip(job1, parts)
+        self.assertEqual(res1["status"], "preparing")
+        self.assertEqual(res1["segment_index"], 2)
+
+    def test_join_segments_balances_loudness_and_keeps_exact_frame_count(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p1, p2, out = root / "p1.mp4", root / "p2.mp4", root / "joined.mp4"
+            for path, vol in ((p1, "0.05"), (p2, "0.60")):
+                subprocess.run([
+                    media.ffmpeg_exe(), "-nostdin", "-y", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "color=c=blue:s=320x240:r=24:d=1",
+                    "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=48000:duration=1",
+                    "-af", f"volume={vol}", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                    "-c:a", "aac", "-shortest", str(path),
+                ], check=True)
+            joined = media.join_segments([p1, p2], [24, 24], out, 320, 240)
+            self.assertEqual(joined, out)
+            info = media.probe_media(out, "video", local_only=True)
+            self.assertEqual(info["width"], 320)
+            self.assertTrue(info["has_audio"])
+            nb = subprocess.check_output([
+                media.ffprobe_exe(), "-v", "error", "-select_streams", "v:0",
+                "-show_entries", "stream=nb_frames", "-of", "default=nw=1:nk=1", str(out),
+            ], text=True).strip()
+            self.assertEqual(nb, "48")
+
+
+if __name__ == "__main__":
+    unittest.main()

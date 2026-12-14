@@ -89,6 +89,7 @@ def build_enhanced_video_workflow(
     seed: Any = -1,
     extend_tail_remote: str | None = None,
     last_frame_remote: str | None = None,
+    stylized_lora: bool = False,
 ) -> tuple[dict[str, Any], int, int, int]:
     """Build full MiniMax H3 workflow (SelfLift + Semantic Bridge + LoRAs + optional Motion Context).
 
@@ -221,6 +222,16 @@ def build_enhanced_video_workflow(
         },
     }
 
+    if "332" in wf and isinstance(wf["332"].get("inputs"), dict):
+        wf["332"]["inputs"]["verbose"] = False
+
+    # Bypass stylized MysticXXX LoRA by default so ordinary scenes keep natural faces & lighting.
+    if not stylized_lora and "400" in wf:
+        _bypass(wf, "400")
+    # Ref2VA flex LoRA only belongs on Ref2VA runs, not pure T2VA/I2VA/FL2VA.
+    if task != "Ref2VA" and "53" in wf:
+        _bypass(wf, "53")
+
     mult = cfg["intensity_multipliers"].get(intensity)
     for node_id in cfg["loras"]["action"]:
         node = wf.get(node_id)
@@ -229,7 +240,11 @@ def build_enhanced_video_workflow(
         if mult is None:
             _bypass(wf, node_id)
         else:
-            node["inputs"]["strength_model"] = round(float(node["inputs"]["strength_model"]) * float(mult), 4)
+            base = float(node["inputs"]["strength_model"])
+            # Keep H3_SPEED_slider moderate (<= 1.3) to prevent frantic/jittery motion.
+            if node_id == "343":
+                base = min(base, 1.0)
+            node["inputs"]["strength_model"] = round(base * float(mult), 4)
 
     return wf, actual_seed, int(total_steps), int(low_steps)
 

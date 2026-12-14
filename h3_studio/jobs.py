@@ -472,7 +472,7 @@ def _segmented(req: dict[str, Any]) -> bool:
     value = req.get("segmented", False)
     if not isinstance(value, bool):
         raise ValueError("segmented 必须是布尔值 true 或 false。")
-    for key, label in (("review", "逐段审核"), ("review_on_warning", "异常时暂停"),
+    for key, label in (("review", "逐段审核"), ("review_first", "首段定妆确认"), ("review_on_warning", "异常时暂停"),
                        ("review_on_unchecked", "检测未完成也暂停"), ("auto_direct", "AI 导演")):
         enabled = req.get(key, False)
         if not isinstance(enabled, bool) or (enabled and not value):
@@ -714,6 +714,8 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
             job["video_batch_id"], job["video_index"], job["video_count"] = batch
         if trial_for is not None:
             job["trial_for"] = trial_for
+        if req.get("review_first") and not req.get("review"):
+            job["review_first"] = True
         if req.get("review_on_warning") or req.get("review_on_unchecked"):
             job["review_on_warning"] = True
         if req.get("review_on_unchecked"):
@@ -1366,6 +1368,9 @@ def _after_clip(job: dict, parts: list[dict]) -> dict:
                        review_message="本段画面检测未完成，请手动核对后再继续。已保留原片。")
     elif job.get("review"):
         updates.update(status="review")
+    elif idx == 0 and job.get("review_first") and not final:
+        updates.update(status="review", review_reason="first_segment",
+                       review_message="第 1 段已完成，请确认人物外观、画风和构图。点「通过」后将自动继续拍完其余片段。")
     elif job.get("repair_existing"):
         updates.update(_next_existing(job, parts))
     elif final:
