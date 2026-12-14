@@ -559,6 +559,16 @@ class StudioHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True})
                 return
 
+            if path == "/api/colab/diagnose":
+                url = _request_url(body)
+                token = body.get("colab_token", "")
+                if not isinstance(token, str):
+                    raise ValueError("Colab 访问令牌应为文本。")
+                token = token.strip()
+                report = COMFY.diagnose_network(url, token="" if token == "__CLEAR__" else (token or None))
+                self._send_json({"ok": True, "report": report})
+                return
+
             if path == "/api/rewriter/test":
                 cfg = load_config()
                 vision = body.get("vision", False)

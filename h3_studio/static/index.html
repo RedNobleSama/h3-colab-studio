@@ -172,6 +172,7 @@
     <div class="dialog-toasts" role="status"></div>
     <div class="modal-footer">
       <button class="btn btn-ghost" id="btnFreeMem" title="队列空闲时可卸载已加载的模型">释放显存</button>
+      <button class="btn btn-ghost" id="btnDiagnoseNet" title="检测 DNS、HTTPS/TLS 握手、代理环境与 ComfyUI 连通性">网络诊断</button>
       <button class="btn btn-secondary" id="btnRecoverAll" title="先尝试从当前队列/历史或 Drive 备份找回成品（零算力），其余可一键从断点续跑">恢复断线任务</button>
       <button class="btn btn-primary" id="btnCheckColab">连接检测</button>
       <button class="btn btn-primary hidden" id="workerDone" data-dismiss>返回创作</button>
@@ -456,6 +457,7 @@
                 <label><input type="radio" name="reviewMode" id="reviewInput" />逐段审核</label>
               </fieldset>
               <label class="segment-toggle"><input type="checkbox" id="reviewFirstInput" />首段定妆确认（仅第 1 段后暂停，满意后自动拍完其余段）</label>
+              <label class="segment-toggle"><input type="checkbox" id="cloudAutonomousInput" checked />云端独立续跑（本地断网或关机后，Colab 继续完成剩余分段并拼接备份至 Drive）</label>
               <label class="segment-toggle"><input type="checkbox" id="alignGridInput" checked />对齐 H3 帧网格（减少每段结尾被硬裁的冗余帧）</label>
               <div class="muted" id="reviewHint" role="status"></div>
               <details class="continuity-options" id="continuityOptions">

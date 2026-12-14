@@ -83,6 +83,77 @@ def _valid_active_url(scope):
     return _tunnel_url(url)
 
 
+def _publish_tunnel_state(scope):
+    """Write only the non-secret tunnel URL & timestamp to local disk and Google Drive."""
+    import json
+    import time
+    from pathlib import Path
+
+    url = (scope.get("tunnel_url") or "").rstrip("/")
+    if not url:
+        return
+    record = {
+        "version": 1,
+        "url": url,
+        "named": bool(scope.get("USE_NAMED_TUNNEL")),
+        "token_protected": bool(scope.get("ENABLE_TOKEN", True)),
+        "updated_at": round(time.time(), 1),
+    }
+    payload = json.dumps(record, ensure_ascii=False, indent=2) + "\n"
+    targets = [Path("/content/h3-tunnel-state.json")]
+    drive_root = scope.get("_H3_DRIVE_ROOT")
+    if drive_root:
+        try:
+            root = Path(drive_root)
+            if root.is_dir() and not root.is_symlink():
+                targets.append(root / "tunnel.json")
+        except OSError:
+            pass
+    for dest in targets:
+        try:
+            if dest.is_symlink() or not dest.parent.is_dir():
+                continue
+            part = dest.with_name(f".{dest.name}.tmp")
+            part.write_text(payload, encoding="utf-8")
+            part.replace(dest)
+        except OSError:
+            pass
+
+
+def start_tunnel_watchdog(scope):
+    """Auto-heal cloudflared if the tunnel process exits while ComfyUI is still alive."""
+    import threading
+
+    existing = scope.get("_h3_tunnel_watchdog")
+    if existing is not None and existing.is_alive():
+        return
+    stop_event = threading.Event()
+    scope["_h3_tunnel_watchdog_stop"] = stop_event
+
+    def _watch():
+        backoff = 5
+        while not stop_event.wait(15):
+            try:
+                if not _alive(scope.get("comfy_proc")):
+                    return
+                if _alive(scope.get("tunnel_proc")) and _valid_active_url(scope):
+                    backoff = 5
+                    continue
+                print("⚠️ [隧道守护] 检测到 Cloudflare 隧道进程已退出，正在自动重建（保留 ComfyUI 与队列）…", flush=True)
+                _restore_tunnel(scope)
+                print(f"✅ [隧道守护] 已恢复新地址：{scope.get('tunnel_url', '').rstrip('/')}", flush=True)
+                backoff = 5
+            except Exception as exc:
+                print(f"⚠️ [隧道守护] 自动重建失败：{exc}，{backoff} 秒后重试…", flush=True)
+                if stop_event.wait(backoff):
+                    return
+                backoff = min(60, backoff * 2)
+
+    t = threading.Thread(target=_watch, name="h3-tunnel-watchdog", daemon=True)
+    scope["_h3_tunnel_watchdog"] = t
+    t.start()
+
+
 def start_tunnel(scope):
     """Bring up the replacement before retiring the old tunnel. Never restart ComfyUI here."""
     import os
@@ -153,6 +224,8 @@ def start_tunnel(scope):
             if matched_url:
                 logfile.replace("/content/cloudflared.log")
                 scope.update(tunnel_proc=candidate, tunnel_url=matched_url)
+                _publish_tunnel_state(scope)
+                start_tunnel_watchdog(scope)
                 candidate = None  # The new address is ready even if retiring the old tunnel times out.
                 try:
                     _stop(previous)
@@ -253,6 +326,9 @@ def prepare_worker(scope, enabled, custom):
                 _require_idle(scope, "已读取 Colab 密钥")
         else:
             token = secrets.token_urlsafe(32)
+    stop_event = scope.pop("_h3_tunnel_watchdog_stop", None)
+    if stop_event is not None:
+        stop_event.set()
     _stop(scope.get("tunnel_proc"))
     if _alive(scope.get("comfy_proc")):
         # An in-flight submission may have landed while the tunnel drained.

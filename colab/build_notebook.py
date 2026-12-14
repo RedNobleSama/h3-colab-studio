@@ -57,12 +57,14 @@ if _digest:
     from .lora_export import H3SaveCharacterLoRA
     from .lora_install import register
     from .drive_outputs import register as register_drive_outputs
+    from .cloud_runner import register as register_cloud_runner
     NODE_CLASS_MAPPINGS.update(H3LoRAInputs=H3LoRAInputs, H3SaveCharacterLoRA=H3SaveCharacterLoRA)
     register(PromptServer.instance.routes)
     register_drive_outputs(PromptServer.instance.routes)
+    register_cloud_runner(PromptServer.instance.routes)
 """,
     **{name: (COLAB_DIR / name).read_text(encoding="utf-8")
-       for name in ("lora_inputs.py", "lora_export.py", "lora_install.py", "drive_outputs.py")},
+       for name in ("lora_inputs.py", "lora_export.py", "lora_install.py", "drive_outputs.py", "cloud_runner.py")},
 }
 
 

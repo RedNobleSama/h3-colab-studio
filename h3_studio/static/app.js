@@ -1159,6 +1159,7 @@ function collectRequestPayload() {
     ...(state.segmented ? { segmented: true, ...continuityFields() } : {}),
     ...(state.segmented && $("reviewInput").checked ? { review: true } : {}),
     ...(state.segmented && !$("reviewInput").checked && $("reviewFirstInput")?.checked ? { review_first: true } : {}),
+    ...(state.segmented && $("cloudAutonomousInput")?.checked ? { cloud_autonomous: true } : {}),
     ...(state.segmented && $("alignGridInput")?.checked ? { align_grid: true } : {}),
     ...(state.segmented && $("tailImageRefInput") && !$("tailImageRefInput").checked ? { tail_image_ref: false } : {}),
     ...(state.segmented && !$("reviewInput").checked && $("reviewWarningInput").checked ? { review_on_warning: true } : {}),
@@ -1883,6 +1884,7 @@ function renderJobs() {
       segments.length && !job.single_take ? `<span class="badge">已保存 ${segments.filter((s) => s.file).length}/${segments.length} 段</span>` : "",
       job.sound_mode && SOUND_LABELS[job.sound_mode] ? `<span class="badge">${escapeHtml(SOUND_LABELS[job.sound_mode])}</span>` : "",
       job.long_take ? '<span class="badge">连续长镜头</span>' : "",
+      job.cloud_autonomous ? '<span class="badge">云端独立续跑</span>' : "",
       job.review_first ? '<span class="badge">首段确认</span>' : "",
       job.review_on_unchecked ? '<span class="badge">异常或检测未完成时暂停</span>' : job.review_on_warning ? '<span class="badge">异常时暂停</span>' : "",
       job.auto_direct && job.status !== "directing" && job.review_reason !== "director_error" ? '<span class="badge">AI 导演</span>' : "",
@@ -2265,6 +2267,32 @@ function init() {
     } catch (e) { toast(e.message, "err"); }
   });
   $("btnCheckColab").addEventListener("click", () => checkColab(true));
+  $("btnDiagnoseNet")?.addEventListener("click", async () => {
+    const url = ($("colabUrlInput").value || "").trim();
+    if (!url) return toast("请先填写 Colab 算力地址。", "err");
+    const box = $("workerSync");
+    if (box) { box.hidden = false; box.textContent = "正在诊断 DNS、TLS 握手与 ComfyUI 连通性…"; }
+    try {
+      const token = ($("workerToken").value || "").trim();
+      const res = await api("/api/colab/diagnose", {
+        method: "POST",
+        body: JSON.stringify({ colab_url: url, ...(token ? { colab_token: token } : {}) }),
+      });
+      const r = res.report || {};
+      const lines = [
+        `DNS: ${r.dns_ok ? `正常(${r.dns_ms ?? 0}ms)` : `失败(${r.dns_error || ""})`}`,
+        `HTTPS/TLS: ${r.tls_ok ? `正常(${r.tls_ms ?? 0}ms)` : `失败(${r.tls_error || ""})`}`,
+        `ComfyUI: ${r.api_ok ? "正常" : `异常(${r.api_error || ""})`}`,
+        r.proxy_env?.length ? `代理环境: ${r.proxy_env.join(", ")}` : "",
+        ...(r.advice || []),
+      ].filter(Boolean);
+      if (box) { box.hidden = false; box.textContent = lines.join(" | "); }
+      toast(r.api_ok ? "网络诊断正常。" : "检测到网络异常，请查看诊断提示。", r.api_ok ? "ok" : "err");
+    } catch (e) {
+      if (box) { box.hidden = false; box.textContent = "诊断失败：" + e.message; }
+      toast(e.message, "err");
+    }
+  });
   $("colabUrlInput").addEventListener("input", onColabUrlChanged);
   $("colabUrlInput").addEventListener("keydown", (e) => { if (e.key === "Enter") checkColab(true); });
   $("btnRecoverAll")?.addEventListener("click", async () => {

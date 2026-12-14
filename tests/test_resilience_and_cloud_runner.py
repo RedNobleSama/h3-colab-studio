@@ -1,0 +1,263 @@
+"""Offline tests for Step 2 Drive cache speed/space checks, auto-resume TLS drops, tunnel sync, and cloud series runner."""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import ssl
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from colab import cloud_runner, model_cache, reconnect
+from h3_studio import config, jobs, sequence, transfers
+from h3_studio.comfy_client import COMFY
+from tests.studio_test_case import StudioTestCase
+
+
+class TestResilienceAndCloudRunner(StudioTestCase):
+    def test_model_cache_stream_backup_avoids_drive_readback_and_checks_h3_drive_space(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            comfy = root / "ComfyUI"
+            cache = root / "drive_models"
+            (comfy / "models/diffusion_models").mkdir(parents=True)
+            cache.mkdir(parents=True)
+
+            # Fail fast when Drive free space cannot hold pinned models, and warn when tight for H3.
+            pinned_models = [("repo/sd", "sd.safetensors", "diffusion_models")]
+            pinned_checks = {"sd.safetensors": (20 * 2**30, "0" * 64)}
+            with patch("shutil.disk_usage", return_value=SimpleNamespace(free=10 * 2**30)):
+                with self.assertRaisesRegex(RuntimeError, "Drive 空间不足"):
+                    model_cache.install_models(comfy, pinned_models, pinned_checks, cache, True, False, 37, persistent=True)
+
+            # Single-pass streaming backup writes to Drive and never re-reads the Drive copy to re-hash.
+            src = root / "local.safetensors"
+            payload = b"stream-test-bytes" * 100
+            src.write_bytes(payload)
+            dst = cache / src.name
+            expected = hashlib.sha256(payload).hexdigest()
+            checks = {src.name: (len(payload), expected)}
+            read_calls = []
+            orig_sha = model_cache._sha256
+
+            def spy_sha(path, **kw):
+                read_calls.append(path)
+                return orig_sha(path, **kw)
+
+            with patch.object(model_cache, "_sha256", side_effect=spy_sha):
+                model_cache._backup(src, dst, checks)
+            self.assertEqual(dst.read_bytes(), payload)
+            self.assertEqual(read_calls, [])
+            stamp = cache / f".{src.name}.h3-verified.json"
+            self.assertEqual(json.loads(stamp.read_text(encoding="utf-8"))["sha256"], expected)
+
+    def test_transfers_auto_resumes_mid_file_ssl_eof_error(self):
+        payload = bytes(range(256)) * 2000  # 512 KiB
+        split = 180_000
+        tag = '"etag-ssl-eof-1"'
+        seen_ranges = []
+
+        class DroppingStream:
+            def __init__(self, start: int, drop_at: int | None):
+                self.pos = start
+                self.drop_at = drop_at
+                self.status = 206 if start else 200
+                self.headers = {
+                    "Content-Length": str(len(payload) - start),
+                    "ETag": tag,
+                    "Accept-Ranges": "bytes",
+                }
+                if start:
+                    self.headers["Content-Range"] = f"bytes {start}-{len(payload) - 1}/{len(payload)}"
+
+            def read(self, n: int) -> bytes:
+                if self.drop_at is not None and self.pos >= self.drop_at:
+                    raise ssl.SSLEOFError("EOF occurred in violation of protocol")
+                end = min(len(payload), self.pos + n)
+                if self.drop_at is not None:
+                    end = min(end, self.drop_at)
+                chunk = payload[self.pos:end]
+                self.pos = end
+                return chunk
+
+            def close(self):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        def fetch(extra):
+            rng = extra.get("Range")
+            seen_ranges.append(rng)
+            if not rng:
+                return DroppingStream(0, split)
+            start = int(rng[6:-1])
+            return DroppingStream(start, None)
+
+        dest = self.data_dir / "lora.safetensors"
+        with patch("h3_studio.transfers.time.sleep"), transfers.track(config.TMP_DIR, "lora-job"):
+            transfers.download("https://worker.invalid/view?file=lora", dest, fetch)
+
+        self.assertEqual(dest.read_bytes(), payload)
+        self.assertEqual(seen_ranges, [None, f"bytes={split}-"])
+
+    def test_reconnect_publishes_non_secret_tunnel_state_to_drive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            drive_root = Path(tmp) / "h3-colab"
+            drive_root.mkdir()
+            scope = {
+                "tunnel_url": "https://fresh-cloud-12.trycloudflare.com",
+                "USE_NAMED_TUNNEL": False,
+                "ENABLE_TOKEN": True,
+                "_H3_DRIVE_ROOT": drive_root,
+                "_worker_token": "SUPER-SECRET-TOKEN",
+            }
+            reconnect._publish_tunnel_state(scope)
+            state_file = drive_root / "tunnel.json"
+            self.assertTrue(state_file.is_file())
+            raw = state_file.read_text(encoding="utf-8")
+            self.assertNotIn("SUPER-SECRET-TOKEN", raw)
+            parsed = json.loads(raw)
+            self.assertEqual(parsed["url"], "https://fresh-cloud-12.trycloudflare.com")
+            self.assertTrue(parsed["token_protected"])
+
+    def test_cloud_series_plan_and_runner_end_to_end_offline(self):
+        cfg = config.load_config()
+        job = {
+            "id": "series_cloudtest01",
+            "mode": "text",
+            "task": "T2VA",
+            "engine": "enhanced",
+            "colab_url": "https://worker.invalid",
+            "width": 64,
+            "height": 64,
+            "fast": True,
+            "intensity": "off",
+            "sound_mode": "clean",
+            "tail_image_ref": True,
+            "segment_index": 0,
+            "references": [],
+            "settings": cfg,
+            "segments": [
+                {"prompt": "integrated_multimodal_description:\n[Shot 1, 0.0-4.0s] Dawn mist.\n\noverall_soundscape:\nWind.\n\nnon_diegetic_music:\nN/A", "frames": 24, "seconds": 1.0, "seed": 11},
+                {"prompt": "subject_definitions:\n<Subject 1> traveler.\n\nsummary:\nWalks on.\n\nretention_analysis:\nCoat.\n\ndetailed_description:\n[Shot 1, 0.0-4.0s] Continues walking.\n\noverall_soundscape:\nSteps.\n\nnon_diegetic_music:\nN/A", "frames": 24, "seconds": 1.0, "seed": 22},
+                {"prompt": "subject_definitions:\n<Subject 1> traveler.\n\nsummary:\nReaches bridge.\n\nretention_analysis:\nCoat.\n\ndetailed_description:\n[Shot 1, 0.0-4.0s] Arrives.\n\noverall_soundscape:\nRiver.\n\nnon_diegetic_music:\nN/A", "frames": 24, "seconds": 1.0, "seed": 33},
+            ],
+        }
+        plan = sequence.build_cloud_series_plan(job, {}, Mock())
+        self.assertEqual(len(plan["segments"]), 3)
+        self.assertIn(sequence.CLOUD_TAIL_VIDEO, json.dumps(plan["segments"][1]["workflow"]))
+        self.assertIn(sequence.CLOUD_TAIL_IMAGE, json.dumps(plan["segments"][1]["workflow"]))
+        self.assertIn(sequence.CLOUD_ANCHOR_IMAGE, json.dumps(plan["segments"][2]["workflow"]))
+
+        # Run the cloud worker synchronously against fake loopback ComfyUI & real FFmpeg.
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "output"
+            in_dir = Path(tmp) / "input"
+            drive_dir = Path(tmp) / "drive_outputs"
+            out_dir.mkdir()
+            in_dir.mkdir()
+            drive_dir.mkdir()
+
+            submitted_wfs = []
+            histories = {}
+
+            def fake_loopback(path, payload=None, **kw):
+                if path == "/prompt":
+                    pid = payload["prompt_id"]
+                    idx = payload["extra_data"]["h3_segment"]
+                    submitted_wfs.append(payload["prompt"])
+                    clip_name = f"clip_{idx}.mp4"
+                    subprocess.run(
+                        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", f"color=c=blue:s=64x64:d=1.2:r=24",
+                         "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "1.2",
+                         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(out_dir / clip_name)],
+                        check=True,
+                    )
+                    histories[pid] = {
+                        "status": {"status_str": "success", "completed": True, "messages": []},
+                        "prompt": [0, pid, payload["prompt"], payload["extra_data"]],
+                        "outputs": {"save": {"videos": [{"filename": clip_name, "subfolder": "", "type": "output"}]}},
+                    }
+                    return {"prompt_id": pid}
+                if path.startswith("/history/"):
+                    pid = path.split("/history/", 1)[1]
+                    return {pid: histories[pid]} if pid in histories else {}
+                return {}
+
+            with patch.object(cloud_runner, "_loopback_json", side_effect=fake_loopback):
+                cloud_runner.start_series(
+                    plan, output_dir=out_dir, input_dir=in_dir, drive_root=drive_dir, spawn=False,
+                )
+                cloud_runner._run_series_worker(plan["series_id"], out_dir, in_dir, drive_dir, "")
+
+            state = cloud_runner._load_state(plan["series_id"], out_dir, drive_dir)
+            self.assertEqual(state["status"], "done")
+            self.assertEqual(len(submitted_wfs), 3)
+            # Sentinels must have been replaced before hitting loopback ComfyUI.
+            self.assertNotIn(cloud_runner.TAIL_VIDEO_PLACEHOLDER, json.dumps(submitted_wfs[1]))
+            self.assertNotIn(cloud_runner.ANCHOR_IMAGE_PLACEHOLDER, json.dumps(submitted_wfs[2]))
+            # Final stitched clip exists both in ComfyUI output and mirrored in Drive!
+            final_name = state["final_output"]["filename"]
+            self.assertTrue((out_dir / final_name).is_file())
+            self.assertTrue((drive_dir / f"cloud_{plan['series_id']}" / "meta.json").is_file())
+
+    def test_local_reconcile_tracks_cloud_autonomous_job_to_download(self):
+        job_rec = {
+            "id": "series_track01",
+            "mode": "text",
+            "task": "T2VA",
+            "segmented": True,
+            "cloud_autonomous": True,
+            "status": "running",
+            "colab_url": "https://worker.invalid",
+            "segment_index": 0,
+            "segments": [
+                {"prompt": "p1", "frames": 24, "seconds": 1.0, "seed": 1},
+                {"prompt": "p2", "frames": 24, "seconds": 1.0, "seed": 2},
+            ],
+        }
+        config.save_json(config.JOBS_PATH, [job_rec])
+        running_state = {
+            "series_id": "series_track01",
+            "status": "running",
+            "current_index": 1,
+            "segments": [
+                {"index": 0, "status": "done", "prompt_id": "p0"},
+                {"index": 1, "status": "running", "prompt_id": "p1"},
+            ],
+        }
+        done_state = {
+            "series_id": "series_track01",
+            "status": "done",
+            "current_index": 1,
+            "segments": [
+                {"index": 0, "status": "done", "prompt_id": "p0"},
+                {"index": 1, "status": "done", "prompt_id": "p1"},
+            ],
+            "final_output": {"filename": "h3_cloud_series_track01.mp4", "subfolder": "", "type": "output"},
+        }
+        with patch.object(COMFY, "get_cloud_series", side_effect=[running_state, done_state]), \
+                patch.object(jobs, "_start_transfer") as transfer:
+            jobs.refresh_jobs()
+            mid = jobs._get_job("series_track01")
+            self.assertEqual(mid["status"], "running")
+            self.assertEqual(mid["segment_index"], 1)
+            transfer.assert_not_called()
+
+            jobs.refresh_jobs()
+            fin = jobs._get_job("series_track01")
+            self.assertEqual(fin["status"], "downloading")
+            self.assertEqual(fin["remote_output"]["filename"], "h3_cloud_series_track01.mp4")
+            transfer.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

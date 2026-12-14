@@ -542,6 +542,121 @@ def build_workflow(job: dict[str, Any], assets: dict[str, dict[str, Any]], clien
     )
 
 
+CLOUD_TAIL_VIDEO = "__H3_CLOUD_PREV_TAIL_MP4__"
+CLOUD_TAIL_IMAGE = "__H3_CLOUD_PREV_TAIL_PNG__"
+CLOUD_ANCHOR_IMAGE = "__H3_CLOUD_ANCHOR_PNG__"
+
+
+def build_cloud_series_plan(job: dict[str, Any], assets: dict[str, dict[str, Any]], client: Any) -> dict[str, Any]:
+    """Upload static references once and build all per-segment graphs for autonomous Colab execution."""
+    validate_inputs(job, assets, decode_retained=True)
+    url, cfg = job["colab_url"], job["settings"]
+    size = job["width"], job["height"]
+    ctx_frames = int(cfg["extend"]["context_length"])
+    tail_seconds = float(cfg["extend"]["tail_seconds"])
+    keyed = job["mode"] == "frames" and not job.get("single_take")
+
+    uploaded: dict[str, str] = {}
+
+    def upload(item: dict[str, Any]) -> str:
+        aid = item["id"]
+        if aid not in uploaded:
+            uploaded[aid] = client.upload_file(
+                url, config.LIBRARY_DIR / item["file"], remote_name=item["remote_name"],
+                force=bool(job.get("force_reupload")),
+            )
+        return uploaded[aid]
+
+    extend_tail_remote = None
+    extend_last_remote = None
+    if job.get("extend"):
+        path, count = _source_path(job, assets), job["extend"]["frames"]
+        with tempfile.TemporaryDirectory(dir=config.TMP_DIR, prefix="h3-cloud-ext-") as folder:
+            tail = Path(folder) / "tail.mp4"
+            last = Path(folder) / "last.png"
+            mode = job.get("sound_mode", "original")
+            opts = {"audio_filter": soundtrack.filter_chain(mode)} if mode != "original" else {}
+            media.make_segment_tail(path, tail, count, *size, tail_seconds, **opts)
+            media.extract_last_frame(tail, last)
+            prefix = f"h3s_{job['id']}_0"
+            extend_tail_remote = client.upload_file(url, tail, remote_name=f"{prefix}.mp4", force=True)
+            extend_last_remote = client.upload_file(url, last, remote_name=f"{prefix}.png", force=True)
+
+    plan_segments = []
+    for index, part in enumerate(job["segments"]):
+        prompt = _render_prompt(job, index)
+        chosen: dict[str, list[dict[str, Any]]] = {"image": [], "video": [], "audio": []}
+        references = job["references"]
+        shot = performance.at(job, index)
+        if shot is not None:
+            prompt = performance.project(prompt, shot, job["cast_slots"], index)
+            slots = performance.checked_numbers(job["cast_slots"], shot, index,
+                                                continuing=bool(index or job.get("extend")))
+            labels = performance.render_labels(slots, (assets[ref["id"]]["kind"] for ref in references))
+            references = [ref for ref, label in zip(references, labels) if label]
+        if keyed:
+            references = references[:1]
+        for ref in references:
+            item = assets[ref["id"]]
+            chosen[item["kind"]].append(dict(item, use_audio=ref["use_audio"], remote_name=upload(item)))
+
+        task = storyboard.clip_task(job["task"], index)
+        if shot == [] and not references and not index and not job.get("extend"):
+            task = "T2VA"
+        last_remote = None
+        if keyed:
+            if task == "I2VA":
+                prompt = alignment_line(task, part["seconds"]) + "\n\n" + prompt
+            else:
+                prompt += "\nKeep the subject's appearance from <Picture 1> while advancing the action."
+            if job["last_id"] and index == len(job["segments"]) - 1:
+                if job["last_id"] == references[0]["id"]:
+                    last_remote = chosen["image"][0]["remote_name"]
+                    prompt += "\nReach the composition of <Picture 1> at the final visible frame."
+                else:
+                    last_remote = upload(assets[job["last_id"]])
+                    prompt += "\nReach the supplied ending composition at the final visible frame."
+
+        tail_remote = None
+        frames = int(part["frames"])
+        if index or job.get("extend"):
+            tail_remote = CLOUD_TAIL_VIDEO if index else extend_tail_remote
+            include_tail_image = job.get("tail_image_ref", True) or not chosen["image"]
+            if include_tail_image:
+                chosen["image"].append({"remote_name": CLOUD_TAIL_IMAGE if index else extend_last_remote})
+                prompt = continuation_prompt(prompt, len(chosen["image"]))
+            if job.get("task") == "T2VA" and not job.get("references") and index >= 2:
+                chosen["image"].append({"remote_name": CLOUD_ANCHOR_IMAGE})
+                prompt = action_logic.add_visual_cues(
+                    prompt,
+                    [f"Keep subject identity, costume and visual style anchored to <Picture {len(chosen['image'])}>."],
+                )
+            prompt = shift_continuation_timestamps(prompt, ctx_frames / FPS)
+            frames += ctx_frames
+
+        wf, _, steps, low = workflows.build_enhanced_video_workflow(
+            cfg, prompt, task, chosen, seconds=frames / FPS, size=size, fast=job["fast"],
+            intensity=job["intensity"], seed=part["seed"], extend_tail_remote=tail_remote,
+            last_frame_remote=last_remote, stylized_lora=bool(job.get("stylized_lora", False)),
+        )
+        plan_segments.append({
+            "index": index,
+            "frames": int(part["frames"]),
+            "workflow": wf,
+            "steps": steps,
+            "low": low,
+        })
+
+    return {
+        "series_id": job["id"],
+        "width": int(job["width"]),
+        "height": int(job["height"]),
+        "fps": FPS,
+        "tail_seconds": tail_seconds,
+        "segments": plan_segments,
+    }
+
+
 def _single_workflow(job: dict, assets: dict, client: Any, chosen: dict, prompt: str) -> tuple[dict, int, int, int]:
     """Reproduce the original single render, without changing Lite, keyframes or context duration."""
     settings = job["settings"]

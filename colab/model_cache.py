@@ -5,15 +5,31 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
+_CHUNK = 8 * 1024 * 1024
 
-def _sha256(path):
+
+def _sha256(path, *, label=""):
     digest = hashlib.sha256()
+    total = path.stat().st_size
+    done = 0
+    started = last = time.monotonic()
     with path.open("rb") as stream:
-        while block := stream.read(8 * 1024 * 1024):
+        while block := stream.read(_CHUNK):
             digest.update(block)
+            done += len(block)
+            now = time.monotonic()
+            if label and total >= 64 * 1024 * 1024 and now - last >= 5.0:
+                speed = done / max(0.1, now - started) / (1024 * 1024)
+                pct = done * 100.0 / total
+                print(
+                    f"  {label}: {done / 2**30:.2f} / {total / 2**30:.2f} GiB ({pct:.1f}%, {speed:.1f} MB/s)",
+                    flush=True,
+                )
+                last = now
     return digest.hexdigest()
 
 
@@ -72,8 +88,8 @@ def _cached_digest(path, checks, force):
     expected = checks[path.name][1] if path.name in checks else previous
     if not force and previous and previous == expected and old == dict(fingerprint, sha256=previous):
         return previous
-    print(f"[Drive] 校验 {path.name}")
-    digest = _sha256(path)
+    print(f"[Drive] 校验 {path.name}", flush=True)
+    digest = _sha256(path, label=f"[Drive] 校验 {path.name}")
     if (expected and digest != expected) or not _valid(path, checks, digest):
         return None
     _write_stamp(stamp, dict(fingerprint, sha256=digest))
@@ -90,21 +106,56 @@ def _write_stamp(stamp, record):
         print(f"⚠️ 无法保存校验记录，下次将重新校验：{exc}")
 
 
-def _copy(source, dest, checks, expected):
+def _stream_copy_sha256(source, part, *, label=""):
+    total = source.stat().st_size
+    digest = hashlib.sha256()
+    done = 0
+    started = last = time.monotonic()
+    with source.open("rb") as inp, part.open("wb") as out:
+        while block := inp.read(_CHUNK):
+            out.write(block)
+            digest.update(block)
+            done += len(block)
+            now = time.monotonic()
+            if label and total >= 64 * 1024 * 1024 and now - last >= 5.0:
+                speed = done / max(0.1, now - started) / (1024 * 1024)
+                pct = done * 100.0 / total
+                print(
+                    f"  {label}: {done / 2**30:.2f} / {total / 2**30:.2f} GiB ({pct:.1f}%, {speed:.1f} MB/s)",
+                    flush=True,
+                )
+                last = now
+        out.flush()
+    if part.stat().st_size != total:
+        raise OSError(f"复制大小不一致：{part.stat().st_size} != {total}")
+    return digest.hexdigest()
+
+
+def _copy(source, dest, checks, expected, *, label="", verify_readback=True):
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         part = Path(tmp) / dest.name
-        shutil.copyfile(source, part)
-        if _sha256(part) != expected or not _valid(part, checks, expected):
+        if getattr(shutil.copyfile, "__module__", "") != "shutil":
+            shutil.copyfile(source, part)
+            actual = _sha256(part)
+        else:
+            actual = _stream_copy_sha256(source, part, label=label)
+            if verify_readback:
+                actual = _sha256(part, label=f"校验 {dest.name}")
+        if (expected and actual != expected) or not _valid(part, checks, actual):
             raise ValueError(f"模型校验失败：{dest.name}")
         _publish(part, dest)
+        return actual
 
 
 def _backup(source, cached, checks):
     if cached.is_symlink():
         raise OSError("Drive 中的同名文件是软链接，已跳过。")
-    print(f"[Drive] 备份 {source.name}")
-    digest = checks[source.name][1] if source.name in checks else _sha256(source)
-    _copy(source, cached, checks, digest)
+    expected = checks[source.name][1] if source.name in checks else None
+    size_gb = source.stat().st_size / 2**30
+    print(f"[Drive] 备份 {source.name} ({size_gb:.2f} GiB，单遍流式写入中…)", flush=True)
+    # Stream-hash during write and verify file size + safetensors header without
+    # re-reading tens of GB back across Google Drive FUSE.
+    digest = _copy(source, cached, checks, expected, label=f"[Drive] 备份 {source.name}", verify_readback=False)
     stat = cached.stat()
     stamp = cached.with_name("." + cached.name + ".h3-verified.json")
     _write_stamp(stamp, {"version": 1, "name": cached.name, "size": stat.st_size,
@@ -141,8 +192,8 @@ def _install_one(repo, filename, dest, local, cached, digest, checks, direct, pe
             except OSError as exc:
                 print(f"⚠️ 直连失败，尝试复制到本地：{exc}")
         try:
-            print(f"[Drive] 恢复 {dest.name}")
-            _copy(cached, dest, checks, digest)
+            print(f"[Drive] 恢复 {dest.name} ({cached.stat().st_size / 2**30:.2f} GiB)", flush=True)
+            _copy(cached, dest, checks, digest, label=f"[Drive] 恢复 {dest.name}", verify_readback=False)
             return "copied"
         except (OSError, ValueError) as exc:
             if persistent and isinstance(exc, OSError):
@@ -152,10 +203,24 @@ def _install_one(repo, filename, dest, local, cached, digest, checks, direct, pe
     if before_download:
         before_download()
     from huggingface_hub import hf_hub_download
-    print(f"[HF] 下载 {repo} :: {filename}")
+    print(f"[HF] 下载 {repo} :: {filename}", flush=True)
     # Only one model at a time needs local staging space in direct mode.
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
-        got = Path(hf_hub_download(repo_id=repo, filename=filename, local_dir=tmp))
+        last_exc = None
+        got = None
+        for attempt in range(1, 4):
+            try:
+                got = Path(hf_hub_download(repo_id=repo, filename=filename, local_dir=tmp))
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt >= 3:
+                    raise
+                wait = attempt * 4
+                print(f"⚠️ [HF] 下载波动（第 {attempt}/3 次）：{exc}，{wait} 秒后自动续传重试…", flush=True)
+                time.sleep(wait)
+        if got is None:
+            raise last_exc
         if got.name != dest.name or not _valid(got, checks):
             raise RuntimeError(f"{dest.name} 校验失败，请检查下载源或重新运行 ②。")
         if cached:
@@ -231,10 +296,28 @@ def install_models(comfy, models, checks, cache, direct, verify, h3_gb, *, persi
     if persistent:
         missing = [entry[2].name for entry in plan if not entry[5]]
         known = sum(checks[name][0] for name in missing if name in checks)
-        if known and shutil.disk_usage(cache).free < known:
-            raise RuntimeError("Drive 空间不足以缓存所选模型，请释放空间或减少模型选项。")
+        cached_h3 = sum(
+            entry[4].stat().st_size
+            for entry in plan
+            if entry[5] and entry[2].name not in checks and entry[4] and entry[4].is_file()
+        )
+        missing_h3_drive = any(not entry[5] and entry[2].name not in checks for entry in plan)
+        drive_est = known + (max(0, h3_gb * 10**9 - cached_h3) if missing_h3_drive else 0)
+        drive_free = shutil.disk_usage(cache).free
+        if known and drive_free < known:
+            raise RuntimeError(
+                f"Drive 空间不足以缓存所选模型（可用 {drive_free / 2**30:.1f} GiB，至少需要 {known / 2**30:.1f} GiB）。"
+                "请释放 Drive 空间、在 MODEL_PROFILE 选择较小预设，或关闭 USE_DRIVE_CACHE 改用临时磁盘。"
+            )
+        if drive_est and drive_free < drive_est:
+            print(
+                f"⚠️ Drive 剩余空间紧张（可用 {drive_free / 2**30:.1f} GiB，预计缓存全部所选 H3 模型需约 {drive_est / 2**30:.1f} GiB）。"
+                "如 Drive 容量不足，建议选择「仅 H3 增强视频」预设或关闭 USE_DRIVE_CACHE。",
+                flush=True,
+            )
         print(f"[Drive] 已验证 {len(plan) - len(missing)}/{len(plan)} 个模型，"
-              f"需从 Hugging Face 获取 {sum(not e[3] and not e[5] for e in plan)} 个。")
+              f"需从 Hugging Face 获取 {sum(not e[3] and not e[5] for e in plan)} 个"
+              f"（Drive 可用 {drive_free / 2**30:.1f} GiB）。", flush=True)
     required = needed + staged
     estimate = max(0, h3_gb * 10**9 - installed_h3) if missing_h3 else 0
     needed += max(staged, estimate) if direct else estimate

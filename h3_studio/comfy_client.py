@@ -414,31 +414,48 @@ class ComfyClient:
                 raise ComfyError(f"上传过程中本地文件变大，请重试：{target_name}")
             yield suffix
 
-        try:
-            with local_path.open("rb") as source:
-                req = urllib.request.Request(
-                    base + "/upload/image",
-                    data=multipart(source),
-                    method="POST",
-                    headers={
-                        "Content-Type": f"multipart/form-data; boundary={boundary}",
-                        "Content-Length": str(len(prefix) + st.st_size + len(suffix)),
-                        "User-Agent": USER_AGENT,
-                    },
-                )
-                with _open_worker(base, req, 300) as resp:
-                    up = json.loads(resp.read().decode("utf-8"))
-            current = local_path.stat()
-            if (not os.path.samestat(st, current) or st.st_size != current.st_size
-                    or st.st_mtime_ns != current.st_mtime_ns):
-                raise ComfyError(f"上传过程中本地文件已变更，请重试：{target_name}")
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")[:1000]
-            raise ComfyError(f"上传素材 {target_name} 失败（HTTP {exc.code}）：{detail}") from exc
-        except urllib.error.URLError as exc:
-            raise ComfyError(f"上传素材 {target_name} 网络失败：{exc.reason}") from exc
-        except OSError as exc:
-            raise ComfyError(f"上传素材 {target_name} 失败：{exc}") from exc
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                with local_path.open("rb") as source:
+                    req = urllib.request.Request(
+                        base + "/upload/image",
+                        data=multipart(source),
+                        method="POST",
+                        headers={
+                            "Content-Type": f"multipart/form-data; boundary={boundary}",
+                            "Content-Length": str(len(prefix) + st.st_size + len(suffix)),
+                            "User-Agent": USER_AGENT,
+                        },
+                    )
+                    with _open_worker(base, req, 300) as resp:
+                        up = json.loads(resp.read().decode("utf-8"))
+                current = local_path.stat()
+                if (not os.path.samestat(st, current) or st.st_size != current.st_size
+                        or st.st_mtime_ns != current.st_mtime_ns):
+                    raise ComfyError(f"上传过程中本地文件已变更，请重试：{target_name}")
+                break
+            except urllib.error.HTTPError as exc:
+                detail = exc.read().decode("utf-8", "replace")[:1000]
+                if exc.code in (502, 503, 504, 520, 521, 522, 524) and attempt < 2:
+                    last_exc = exc
+                    time.sleep(1.0 * (attempt + 1))
+                    continue
+                raise ComfyError(f"上传素材 {target_name} 失败（HTTP {exc.code}）：{detail}") from exc
+            except urllib.error.URLError as exc:
+                if transfers._is_transient_error(exc) and attempt < 2:
+                    last_exc = exc
+                    time.sleep(1.0 * (attempt + 1))
+                    continue
+                raise ComfyError(f"上传素材 {target_name} 网络失败：{exc.reason}") from exc
+            except OSError as exc:
+                if transfers._is_transient_error(exc) and attempt < 2:
+                    last_exc = exc
+                    time.sleep(1.0 * (attempt + 1))
+                    continue
+                raise ComfyError(f"上传素材 {target_name} 失败：{exc}") from exc
+        else:
+            raise ComfyError(f"上传素材 {target_name} 多次重试后仍失败：{last_exc}")
 
         sub = up.get("subfolder") or ""
         name = up.get("name") or target_name
@@ -551,11 +568,17 @@ class ComfyClient:
                     base + "/h3/lora/install?" + query, data=data, method="POST",
                     headers={"Content-Type": "application/octet-stream"},
                 )
-                try:
-                    with _open_worker(base, req, 300, token) as response:
-                        result = json.loads(response.read(8192))
-                except (OSError, ValueError) as exc:
-                    raise ComfyError("上传 LoRA 失败，请检查连接并重试安装。") from exc
+                result = None
+                for attempt in range(3):
+                    try:
+                        with _open_worker(base, req, 300, token) as response:
+                            result = json.loads(response.read(8192))
+                        break
+                    except (OSError, ValueError) as exc:
+                        if transfers._is_transient_error(exc) and attempt < 2:
+                            time.sleep(1.0 * (attempt + 1))
+                            continue
+                        raise ComfyError("上传 LoRA 失败，请检查连接并重试安装。") from exc
                 if not isinstance(result, dict) or result.get("ok") is not True:
                     raise ComfyError("算力端未确认收到 LoRA，请更新并重启 Colab ③。")
                 if result.get("lora_name") == job["lora_name"]:
@@ -563,6 +586,33 @@ class ComfyClient:
                 if result.get("received") != offset + len(data):
                     raise ComfyError("LoRA 分片上传未确认，请重试安装。")
         raise ComfyError("尚未收到 LoRA 安装确认，请重新检测算力端。")
+
+    def has_cloud_runner(self, url: str, *, token: str | None = None) -> bool:
+        try:
+            res = self.request_json(url, "/h3/cloud/series", timeout=10, token=token)
+            return isinstance(res, dict) and bool(res.get("enabled"))
+        except ComfyError as exc:
+            if exc.status in (404, 405):
+                return False
+            return False
+        except Exception:
+            return False
+
+    def start_cloud_series(self, url: str, plan: dict[str, Any]) -> dict[str, Any]:
+        res = self.request_json(url, "/h3/cloud/series", plan, timeout=60)
+        if not isinstance(res, dict) or not res.get("ok") or not isinstance(res.get("item"), dict):
+            raise ComfyError(f"云端分段任务启动失败：{res}")
+        return res["item"]
+
+    def get_cloud_series(self, url: str, series_id: str) -> dict[str, Any]:
+        res = self.request_json(url, f"/h3/cloud/series/{urllib.parse.quote(series_id)}", timeout=20)
+        if not isinstance(res, dict) or not res.get("ok") or not isinstance(res.get("item"), dict):
+            raise WorkerReadError("云端分段状态", "未收到有效的云端任务状态。")
+        return res["item"]
+
+    def cancel_cloud_series(self, url: str, series_id: str) -> dict[str, Any]:
+        res = self.request_json(url, f"/h3/cloud/series/{urllib.parse.quote(series_id)}/cancel", {}, timeout=15)
+        return res if isinstance(res, dict) else {"ok": True}
 
     def get_drive_output(self, url: str, prompt_id: str, *, marker: str | None = None) -> dict[str, Any] | None:
         """Query the worker's Drive output mirror. Returns None on 404 or unsupported older workers."""
@@ -623,6 +673,58 @@ class ComfyClient:
                 dest_path.unlink(missing_ok=True)
                 raise ComfyError("Drive 备份文件 SHA-256 校验失败，请重试下载。")
         return dest_path
+
+    def diagnose_network(self, url: str, *, token: str | None = None) -> dict[str, Any]:
+        """Run non-mutating DNS, TLS, proxy, and ComfyUI health checks for actionable advice."""
+        base = self._require_url(url)
+        parsed = urllib.parse.urlsplit(base)
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        proxies = {k: os.environ[k] for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy") if os.environ.get(k)}
+        checks: dict[str, Any] = {
+            "host": host,
+            "scheme": parsed.scheme,
+            "quick_tunnel": host.endswith(".trycloudflare.com"),
+            "proxy_env": sorted(proxies.keys()),
+            "dns_ok": False,
+            "tls_ok": parsed.scheme != "https",
+            "api_ok": False,
+            "advice": [],
+        }
+        t0 = time.monotonic()
+        try:
+            socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            checks["dns_ok"] = True
+            checks["dns_ms"] = int((time.monotonic() - t0) * 1000)
+        except OSError as exc:
+            checks["dns_error"] = str(exc)
+            checks["advice"].append("DNS 无法解析该隧道域名，可能该 trycloudflare 临时隧道已过期，请在 Colab 勾选 RECONNECT_TUNNEL 重建隧道。")
+            return checks
+
+        if parsed.scheme == "https":
+            t1 = time.monotonic()
+            try:
+                ctx = ssl.create_default_context()
+                with socket.create_connection((host, port), timeout=10) as raw_sock:
+                    with ctx.wrap_socket(raw_sock, server_hostname=host):
+                        checks["tls_ok"] = True
+                        checks["tls_ms"] = int((time.monotonic() - t1) * 1000)
+            except Exception as exc:
+                checks["tls_error"] = str(exc)
+                checks["advice"].append(
+                    "HTTPS/TLS 握手失败（常见原因：trycloudflare 临时隧道已断开，或 Clash Verge TUN / 代理节点提前重置 TLS 连接）。"
+                    "建议在 Clash Verge 中为目标域名配置固定稳定节点或切换固定域名隧道（USE_NAMED_TUNNEL）。"
+                )
+        try:
+            stats = self.request_json(base, "/system_stats", timeout=15, token=token)
+            checks["api_ok"] = isinstance(stats, dict) and bool(stats.get("devices"))
+        except Exception as exc:
+            checks["api_error"] = str(exc)
+            if checks["quick_tunnel"]:
+                checks["advice"].append("临时隧道已无法到达 ComfyUI。若原 Colab 内核还在，请勾选 RECONNECT_TUNNEL 重连隧道，原队列和成品不会丢失。")
+        if checks["quick_tunnel"] and not checks["advice"]:
+            checks["advice"].append("当前连接正常。如长期跑 60 秒分段任务，建议启用固定隧道（USE_NAMED_TUNNEL）并保持 Drive 成品备份开启。")
+        return checks
 
     def download_view(self, url: str, fileinfo: dict[str, Any], dest_path: Path,
                       *, max_bytes: int | None = None) -> Path:

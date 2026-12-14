@@ -4,17 +4,34 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import hashlib
+import http.client
 import json
 import re
+import socket
+import ssl
 import threading
+import time
+import urllib.error
 from pathlib import Path
 from typing import Callable
 
 _BLOCK = 256 * 1024
 _CHECKPOINT = 16 * 1024 * 1024
+_AUTO_RETRIES = 4
 _context = contextvars.ContextVar("active_download", default=None)
 _lock = threading.Lock()
 _progress: dict[str, dict] = {}
+
+
+def _is_transient_error(exc: BaseException) -> bool:
+    cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(cause, ssl.SSLCertVerificationError):
+        return False
+    return isinstance(
+        cause,
+        (ssl.SSLEOFError, ssl.SSLError, ConnectionError, TimeoutError,
+         http.client.IncompleteRead, socket.gaierror),
+    )
 
 
 def _paths(folder: Path, job_id: str) -> tuple[Path, Path]:
@@ -138,7 +155,7 @@ def _response(fetch, saved):
     return fetch({}), None
 
 
-def download(url: str, dest: Path, fetch: Callable, max_bytes: int | None = None) -> None:
+def _download_once(url: str, dest: Path, fetch: Callable, max_bytes: int | None = None) -> None:
     active = _context.get()
     key = hashlib.sha256(url.encode()).hexdigest()
     data, meta = _paths(*active) if active else (dest, None)
@@ -207,3 +224,17 @@ def download(url: str, dest: Path, fetch: Callable, max_bytes: int | None = None
     if active:
         meta.unlink(missing_ok=True)
         data.replace(dest)
+
+
+def download(url: str, dest: Path, fetch: Callable, max_bytes: int | None = None,
+             *, auto_retries: int = _AUTO_RETRIES) -> None:
+    """Stream-download with automatic checkpoint resume on transient TLS/socket drops."""
+    attempts = max(1, int(auto_retries) + 1)
+    for attempt in range(attempts):
+        try:
+            _download_once(url, dest, fetch, max_bytes)
+            return
+        except Exception as exc:
+            if attempt + 1 >= attempts or not _is_transient_error(exc):
+                raise
+            time.sleep(min(8.0, 1.0 * (2 ** attempt)))

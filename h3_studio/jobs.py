@@ -738,9 +738,25 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
         _check_series_worker(job, bool(chosen["audio"]))
         job.update(cast.job_metadata(chosen))
         job.update(project)
+        can_cloud = (
+            bool(req.get("cloud_autonomous"))
+            and not req.get("review")
+            and not req.get("review_first")
+            and not req.get("review_on_warning")
+            and not req.get("review_on_unchecked")
+            and not target
+            and not policy
+            and not job.get("single_take")
+            and COMFY.has_cloud_runner(colab_url)
+        )
+        if can_cloud:
+            job["cloud_autonomous"] = True
         with file_lock(TMP_DIR / f".transfer-{job['id']}.lock"):
             _record_job(job)
-            _run_sequence(job, checked=True)
+            if can_cloud:
+                _start_cloud_series(job)
+            else:
+                _run_sequence(job, checked=True)
             submitted = _get_job(job["id"])
             if submitted["status"] == "cancelled":
                 raise ValueError("分段任务已在准备期间取消，未提交到算力端。")
@@ -1592,8 +1608,59 @@ def _reuse_cut(job: dict) -> bool:
     return True
 
 
+def _start_cloud_series(job: dict[str, Any]) -> None:
+    """Upload references once and hand the full segmented plan to Colab's autonomous runner."""
+    try:
+        assets = {a["id"]: a for a in list_assets()}
+        plan = sequence.build_cloud_series_plan(job, assets, COMFY)
+        _prepare_gpu(load_config(), job["colab_url"], job.get("engine", "enhanced"))
+        first_seg = plan["segments"][0]
+        submitting = _transition(
+            job, status="submitting",
+            steps=first_seg["steps"], transition_step=first_seg["low"],
+            force_reupload=None, submission_id=job["id"], request_marker=job["id"],
+        )
+        if not submitting:
+            return
+        COMFY.start_cloud_series(job["colab_url"], plan)
+        _transition(submitting, status="running", submission_id=None)
+    except Exception as exc:
+        _transition(job, status="error", error=f"云端独立分段启动失败：{exc}", finished=time.time(),
+                    submission_id=None, submission_uncertain=None)
+
+
+def _download_cloud_series(job: dict[str, Any]) -> None:
+    """Download the final stitched video produced by Colab's autonomous runner."""
+    output = OUTPUTS_DIR / f"{job['id']}.mp4"
+    _download_file(job, output)
+    if job.get("extend"):
+        assets = {a["id"]: a for a in list_assets()}
+        src = assets.get(job["extend"]["source_id"])
+        if src and (LIBRARY_DIR / src["file"]).is_file():
+            joined = OUTPUTS_DIR / f"{job['id']}_joined.mp4"
+            full_src = TMP_DIR / f"{job['id']}_cloud_src.mp4"
+            try:
+                conform_video(LIBRARY_DIR / src["file"], full_src, int(job["width"]), int(job["height"]),
+                              bool(src.get("has_audio")))
+                opts = {"mute": True} if job.get("sound_mode") == "mute" else {}
+                join_clips(full_src, output, joined, **opts)
+                joined.replace(output)
+            finally:
+                full_src.unlink(missing_ok=True)
+                joined.unlink(missing_ok=True)
+    fields = _audio_fields(job, output)
+    _transition(job, status="done", local_file=output.name, remote_output=None, finished=time.time(), **fields)
+
+
 def _run_sequence(job: dict[str, Any], *, checked: bool = False) -> None:
     """Advance one locked series to its next remote wait, or to completion."""
+    if job.get("cloud_autonomous") and job["status"] == "downloading":
+        try:
+            _download_cloud_series(job)
+        except Exception as exc:
+            logger.warning("云端分段任务 %s 下载失败：%s", job["id"], exc)
+            _transition(job, status="error", error=f"云端成片下载失败：{exc}", finished=time.time())
+        return
     idx = job["segment_index"]
     parts = [dict(s) for s in job["segments"]]
     try:
@@ -2186,6 +2253,36 @@ def locate_job(job_id: str, *, colab_url: str | None = None) -> dict[str, Any]:
         raise ValueError("缺少原任务的请求编号，请人工核对 Colab 队列。")
     url = _target_url({"colab_url": colab_url}, {}) if colab_url is not None else job["colab_url"]
     drive_match = None
+    if job.get("cloud_autonomous"):
+        remote = COMFY.get_cloud_series(url, job["id"])
+        rstatus = remote.get("status")
+        parts = [dict(s) for s in job["segments"]]
+        for rseg in remote.get("segments") or []:
+            ri = rseg.get("index")
+            if isinstance(ri, int) and 0 <= ri < len(parts):
+                if rseg.get("prompt_id"):
+                    parts[ri]["prompt_id"] = rseg["prompt_id"]
+                if rseg.get("remote_output"):
+                    parts[ri]["remote_output"] = rseg["remote_output"]
+        if rstatus == "done" and isinstance(remote.get("final_output"), dict):
+            changes = dict(colab_url=url, status="downloading", remote_output=remote["final_output"],
+                           atomic_output=True, segments=parts, segment_index=len(parts) - 1,
+                           error=None, finished=None, retry_stage=None, **dict.fromkeys(_SYNC_FIELDS))
+            updated = _transition(job, locating=True, **changes)
+            if not updated:
+                raise ValueError("查找期间任务已更新，请刷新后查看。")
+            _start_transfer(updated)
+            return updated
+        if rstatus in ("queued", "running"):
+            idx = int(remote.get("current_index") or 0)
+            changes = dict(colab_url=url, status=rstatus, segments=parts,
+                           segment_index=max(0, min(idx, len(parts) - 1)),
+                           error=None, finished=None, retry_stage=None, **dict.fromkeys(_SYNC_FIELDS))
+            updated = _transition(job, locating=True, **changes)
+            if not updated:
+                raise ValueError("查找期间任务已更新，请刷新后查看。")
+            return updated
+        raise ComfyError(remote.get("error") or "云端分段任务未完成且未运行。")
     if download:
         # Never request a stale filename from another endpoint on the strength
         # of a queue entry alone. Require the original successful output or a verified Drive backup.
@@ -2576,15 +2673,61 @@ def _reconcile(job: dict[str, Any], running: dict, pending: dict) -> None:
         _start_transfer(transfer)
 
 
+def _reconcile_cloud_series(job: dict[str, Any]) -> None:
+    remote = COMFY.get_cloud_series(job["colab_url"], job["id"])
+    clear = dict.fromkeys(_SYNC_FIELDS)
+    parts = [dict(s) for s in job["segments"]]
+    for rseg in remote.get("segments") or []:
+        ri = rseg.get("index")
+        if isinstance(ri, int) and 0 <= ri < len(parts):
+            if rseg.get("prompt_id"):
+                parts[ri]["prompt_id"] = rseg["prompt_id"]
+            if rseg.get("remote_output"):
+                parts[ri]["remote_output"] = rseg["remote_output"]
+    rstatus = remote.get("status")
+    idx = max(0, min(int(remote.get("current_index") or 0), len(parts) - 1))
+    if rstatus in ("queued", "running"):
+        if (rstatus != job["status"] or idx != job.get("segment_index")
+                or parts != job["segments"] or any(k in job for k in clear)):
+            _transition(job, status=rstatus, segment_index=idx, segments=parts, **clear)
+        return
+    clear.update(cancel_requested=None, cancel_until=None)
+    finished = dict(clear, segments=parts, segment_index=idx, finished=time.time())
+    if rstatus == "cancelled":
+        _transition(job, status="cancelled", **finished)
+        return
+    if rstatus == "error":
+        _transition(job, status="error", error=remote.get("error") or "云端分段任务执行失败。", **finished)
+        return
+    if rstatus == "done" and isinstance(remote.get("final_output"), dict):
+        transfer = _transition(
+            job, status="downloading", segments=parts, segment_index=len(parts) - 1,
+            remote_output=remote["final_output"], atomic_output=True, **clear,
+        )
+        if transfer:
+            _start_transfer(transfer)
+        return
+    _sync_failed(job, "云端分段任务返回了未知状态。")
+
+
 def _sync_endpoint(url: str, jobs: list[dict[str, Any]]) -> None:
     try:
+        cloud_jobs = [j for j in jobs if j.get("cloud_autonomous")]
+        regular_jobs = [j for j in jobs if not j.get("cloud_autonomous")]
+        for job in cloud_jobs:
+            try:
+                _reconcile_cloud_series(job)
+            except Exception as exc:
+                _sync_failed(job, exc)
+        if not regular_jobs:
+            return
         try:
             running, pending = _queue_snapshot(url)
         except Exception as exc:
-            for job in jobs:
+            for job in regular_jobs:
                 _sync_failed(job, exc)
             return
-        for job in jobs:
+        for job in regular_jobs:
             try:
                 _reconcile(job, running, pending)
             except Exception as exc:
@@ -2648,6 +2791,11 @@ def cancel_job(job_id: str) -> None:
     if job["status"] not in ("queued", "running") or not job.get("colab_url"):
         raise ValueError("只能中止原 Colab 队列中正在等待或执行的任务。")
     if job.get("cancel_requested"):
+        return
+
+    if job.get("cloud_autonomous"):
+        COMFY.cancel_cloud_series(job["colab_url"], job["id"])
+        _transition(job, cancel_requested=True, cancel_until=time.time() + 30)
         return
 
     if job.get("segmented"):
