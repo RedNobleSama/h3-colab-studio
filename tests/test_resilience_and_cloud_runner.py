@@ -352,6 +352,45 @@ class TestResilienceAndCloudRunner(StudioTestCase):
             self.assertNotIn("https://spoof.invalid/x", msg)
             self.assertTrue(any(c.args[0][0] == "wget" for c in run_mock.call_args_list))
 
+    def test_localhost_run_accepts_only_known_origins_and_busy_banner(self):
+        url = "https://demo-123.app.lhr.life"
+        self.assertEqual(reconnect._lhr_address(f"tunneled with tls termination, \x1b[32m{url}/\x1b[0m"), url)
+        self.assertEqual(reconnect._lhr_address("https://old.lhr.life"), "https://old.lhr.life")
+        self.assertTrue(reconnect._valid_active_url({"tunnel_url": url}))
+        for invalid in ("http://bad.app.lhr.life", url + ".invalid", url + "@invalid.org", url + ":8080",
+                        url + "/path", url + "?key=x", "https://foo.other.lhr.life",
+                        "https://bad.invalid/" + url, "https://-bad.lhr.life", "demo.app.lhr.life",
+                        "https://" + "a" * 64 + ".lhr.life"):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(reconnect._lhr_address(invalid))
+                self.assertFalse(reconnect._valid_active_url({"tunnel_url": invalid}))
+        self.assertFalse(reconnect._lhr_address("The free tier is busy, so demo.app.lhr.life.invalid is being slowed"))
+
+    def test_auto_tunnel_separates_ssh_failure_from_previous_cloudflare_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / "cloudflared"
+            binary.touch()
+            worker, previous = Mock(), Mock()
+            scope = {"_H3_TUNNEL_BIN": str(binary), "comfy_proc": worker, "tunnel_proc": previous}
+            text = ("No such file or directory\nThe free tier is busy, so demo.app.lhr.life is being slowed\n"
+                    "公网自检返回 HTTP 503\n")
+            with patch.object(reconnect, "_launch_cloudflared_attempts",
+                              return_value=(None, "", None, [], "NXDOMAIN", 1)), \
+                    patch.object(reconnect, "_read_colab_secret", return_value=""), \
+                    patch.object(reconnect, "_launch_localhost_run", return_value=(None, "", None, text, None)), \
+                    patch.object(reconnect, "_write_failed_log"):
+                with self.assertRaises(RuntimeError) as caught:
+                    reconnect.start_tunnel(scope)
+            error = str(caught.exception)
+            self.assertIn("NXDOMAIN", error)
+            self.assertEqual(error.count("进程退出码"), 1)
+            self.assertIn("localhost.run 可能原因：公网自检返回 HTTP 503", error)
+            self.assertIn("免费节点繁忙", error)
+            self.assertNotIn("已损坏", error)
+            self.assertNotIn("demo.app.lhr.life", error)
+            worker.terminate.assert_not_called()
+            previous.terminate.assert_not_called()
+
     def test_auto_tunnel_falls_back_to_localhost_run_when_trycloudflare_dns_is_nxdomain(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -367,7 +406,9 @@ class TestResilienceAndCloudRunner(StudioTestCase):
                 if "tunnel" in cmd:
                     stdout.write("INF | https://stalled-dns.trycloudflare.com |\n")
                 else:
-                    stdout.write("tunneled with tls termination, https://backup-h3.lhr.life\n")
+                    stdout.write("This domain periodically rotates to a new one.\n"
+                                 "The free tier is busy, so \x1b[32mbackup-h3.app.lhr.life\x1b[0m "
+                                 "is being slowed: delayed 0.7s so far.\n")
                 stdout.flush()
                 return proc
 
@@ -393,12 +434,13 @@ class TestResilienceAndCloudRunner(StudioTestCase):
                     patch("time.sleep"), \
                     patch("tempfile.NamedTemporaryFile", side_effect=fake_ntf), \
                     patch("colab.reconnect._read_colab_secret", return_value=""), \
-                    patch("colab.reconnect._verify_public_tunnel", side_effect=fake_verify), \
+                    patch("colab.reconnect._verify_public_tunnel", side_effect=fake_verify) as verify, \
                     patch("colab.reconnect.start_tunnel_watchdog"), \
                     patch.object(Path, "replace", lambda self, target: self):
                 reconnect.start_tunnel(scope)
 
-            self.assertEqual(scope["tunnel_url"], "https://backup-h3.lhr.life")
+            self.assertEqual(scope["tunnel_url"], "https://backup-h3.app.lhr.life")
+            self.assertEqual(verify.call_args.args[0], scope["tunnel_url"])
             self.assertEqual(scope["tunnel_provider"], "localhost.run")
             self.assertTrue(any("nokey@localhost.run" in c for c in cmds))
 

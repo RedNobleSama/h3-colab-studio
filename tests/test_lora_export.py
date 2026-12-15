@@ -64,7 +64,8 @@ class TestLoRAExport(unittest.TestCase):
         for engine in export.ENGINES:
             (self.drive / engine).mkdir(parents=True)
         modules = {
-            "folder_paths": SimpleNamespace(models_dir=str(self.models), get_output_directory=lambda: str(self.outputs)),
+            "folder_paths": SimpleNamespace(models_dir=str(self.models), get_output_directory=lambda: str(self.outputs),
+                                            get_input_directory=lambda: str(self.root / "input")),
             "safetensors": SimpleNamespace(SafetensorError=HeaderError, safe_open=safe_open),
             "safetensors.torch": SimpleNamespace(save_file=save_file),
         }
@@ -190,8 +191,9 @@ class TestLoRAExport(unittest.TestCase):
         self.model.unlink()
         for file, source in build_notebook.WORKER_FILES.items():
             (self.root / file).write_text(source)
-        handlers = {}
-        routes = SimpleNamespace(post=lambda route: lambda fn: handlers.setdefault(route, fn))
+        handlers, readers = {}, {}
+        routes = SimpleNamespace(post=lambda route: lambda fn: handlers.setdefault(route, fn),
+                                 get=lambda route: lambda fn: readers.setdefault(route, fn))
         server = SimpleNamespace(routes=routes, app=SimpleNamespace(middlewares=[]))
         modules = {
             "server": SimpleNamespace(PromptServer=SimpleNamespace(instance=server)),
@@ -207,8 +209,11 @@ class TestLoRAExport(unittest.TestCase):
                 spec.loader.exec_module(mod)
                 if not protected:
                     self.assertFalse(handlers)
+                    self.assertFalse(readers)
                     self.assertFalse(mod.NODE_CLASS_MAPPINGS)
                     continue
+                self.assertIn("/h3/cloud/series", handlers)
+                self.assertIn("/h3/cloud/series", readers)
                 self.assertEqual(set(mod.NODE_CLASS_MAPPINGS), {"H3SaveCharacterLoRA", "H3LoRAInputs"})
                 self.assertEqual(len(server.app.middlewares), 1)
 

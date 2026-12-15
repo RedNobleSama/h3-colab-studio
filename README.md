@@ -127,7 +127,7 @@ h3-colab-studio/
 4. 依次运行单元格 **① → ② → ③**：
    - **①**：校验 GPU/驱动并安装 ComfyUI + 三个增强节点（`SelfLift`、`Semantic Bridge`、`Motion Context`）。
    - **②**：下载 H3 核心模型（约 37 GB）。默认同时下载增强套件（约 13 GB）、P-H3 生图（约 10 GB）和 SDXL（约 7 GB）。可以按需取消勾选或添加 SD 1.5。只处理已有视频时，可取消勾选 `INSTALL_H3` 和 `INSTALL_SDXL`，再勾选下文所需的增强模型。
-   - **③** 启动 ComfyUI，默认生成随机访问口令。先复制弹窗里的口令，再复制输出的 `https://xxxx.trycloudflare.com` 地址。忘记复制时，可在当前 Colab 运行时的新单元格执行 `show_colab_token()` 再次查看随机口令。
+   - **③** 启动 ComfyUI，默认生成随机访问口令。先复制弹窗里的口令，再复制最后输出的 H3 Colab 算力地址。忘记复制时，可在当前 Colab 运行时的新单元格执行 `show_colab_token()` 再次查看随机口令。
 
 #### 持久化选项与空间（统一存放于 `MyDrive/h3-colab`）
 
@@ -329,6 +329,22 @@ python3 -m pip install -e .  # 首次使用时安装依赖
 
 
 ## 使用和恢复任务
+
+### 原内核恢复备用隧道
+
+若日志已显示 ComfyUI 启动成功，随后出现 Cloudflare 的 `NXDOMAIN` 和 localhost.run 的 `app.lhr.life` 限速提示，先保留当前运行时。v0.34.1 同时识别 `*.lhr.life` 和 `*.app.lhr.life`，只有通过公网自检的地址才会发布。
+
+以下两种方式任选一种。
+
+- 将新版[一格版](colab/H3_Quick_Start.ipynb)的启动代码或[分步版](colab/H3_Colab_Worker.ipynb)的 ③ 复制到原笔记本，恢复原来的选项。只勾选 `RECONNECT_TUNNEL`，运行该单元格，成功后取消勾选。仅更新本机工作台不会更新 Drive 上的旧副本。
+- 直接将新版 [reconnect.py](colab/reconnect.py) 上传到原运行时的 `/content/`，在新代码单元格执行下面两行。该方法使用当前内核的配置，检查本机服务和访问保护后只重建隧道。
+
+```python
+import runpy
+runpy.run_path("/content/reconnect.py")["reuse_worker"](globals(), globals().get("_h3_start_signature"), reconnect=True)
+```
+
+用最后输出的新地址和原口令在工作台完成连接检测，断线任务点「查找原任务」。不要直接使用限速消息里的域名。若原运行时已回收，请正常运行新版笔记本。
 
 ### 连接异常时先看哪里
 

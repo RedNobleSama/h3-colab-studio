@@ -95,7 +95,7 @@ globalThis.studioFlow = (() => {
   function trial(payload) {
     if (!payload.segmented || !["ref", "text"].includes(payload.mode) || payload.tray?.some(t => t.extend)) return null;
     const {segmented, segment_prompts, review, review_on_warning, review_on_unchecked, long_take, continuity_notes,
-      shot_states, intentional_repeats, shot_actions, shot_cast,
+      shot_states, intentional_repeats, shot_actions, shot_cast, review_first, cloud_autonomous, align_grid, tail_image_ref,
       auto_direct, director_consent, action_review_consent, ...short} = payload;
     return {...short, seconds: 4, trial_for: payload.seconds,
       ...(shot_actions?.[0] ? {shot_actions: [shot_actions[0]]} : {}),

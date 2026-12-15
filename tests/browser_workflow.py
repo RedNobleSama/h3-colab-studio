@@ -20,6 +20,10 @@ from h3_studio import config, edit_drafts, edit_queue, editing, jobs, media, pro
 from tests import test_character_pipeline as fixture
 
 
+# Default 30-second plan uses 254, 233, 233 frames. Supply enough footage even for the longest shot.
+ALIGNED_SHOT_SECONDS = 11
+
+
 class BrowserWorkflow(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -409,7 +413,7 @@ class BrowserWorkflow(unittest.TestCase):
 
     def test_auto_action_repair_only_replaces_bad_middle_clip_and_joins_after_last_check(self):
         config.save_config({"rewriter": {"gemini": {"api_key": "offline-only"}}})
-        self.clip(10.25)
+        self.clip(ALIGNED_SHOT_SECONDS)
         page = self.open()
         get = page.locator
         get('[data-start="story"]').click()
@@ -422,7 +426,7 @@ class BrowserWorkflow(unittest.TestCase):
         good = dict(verdict="no_conflict", frames=[1,10], evidence="动作和物体一致。", fix="")
         issue = dict(verdict="mismatch", frames=[4,7], evidence="书落在地板上。",
                      fix="接收者双手托稳书本后，交出者才收回空手。")
-        with patch.object(rewriter, "_call_gemini", side_effect=self.reports(10.25,good,issue,good,good)) as ai:
+        with patch.object(rewriter, "_call_gemini", side_effect=self.reports(ALIGNED_SHOT_SECONDS,good,issue,good,good)) as ai:
             get("#btnGenerate").click()
             expect(get("#planBudget")).to_contain_text("最多新增 3 次 GPU")
             expect(get("#planPreviewHint")).to_contain_text("自动检查")
@@ -440,9 +444,12 @@ class BrowserWorkflow(unittest.TestCase):
             expect(get("#checkReportPlayers video")).to_have_count(2)
             expect(get("#checkReportPlayers")).to_contain_text(issue["evidence"])
             expect(get("#checkReportPlayers")).to_contain_text(issue["fix"])
-            get("#checkReportPlayers .check-times button").first.click()
+            # Fourth of ten samples across the aligned middle shot (233 frames).
+            target = get("#checkReportPlayers .check-times button").first
+            expect(target).to_have_text("3.21 秒")
+            target.click()
             page.wait_for_function("""() => [...document.querySelectorAll('#checkReportPlayers video')]
-                .every(v => Math.abs(v.currentTime - 3.33) < 0.06 && v.paused && !v.controls)""")
+                .every(v => Math.floor(v.currentTime * 24) === 77 && v.paused && !v.controls)""")
             get("#checkReportPlayers .check-heading button").first.click()
             expect(get("#checkReportPlayers video[controls]")).to_have_count(2)
             get("#checkReportShots button").first.click()
@@ -1198,7 +1205,7 @@ class BrowserWorkflow(unittest.TestCase):
     def test_one_storyboard_call_to_assembled_duet_solo_and_empty_cutaway(self):
         config.save_config({"rewriter":{"gemini":{"api_key":"offline-only"}}})
         ids = self.add_cast()
-        self.clip(10.25)
+        self.clip(ALIGNED_SHOT_SECONDS)
         page = self.open()
         get = page.locator
         get("#openCast").click()
@@ -1246,7 +1253,7 @@ class BrowserWorkflow(unittest.TestCase):
     def test_multilead_check_confirms_thumbnails_and_repairs_only_swapped_roles(self):
         config.save_config({"rewriter": {"gemini": {"api_key":"offline-only"}}})
         ids = self.add_cast()
-        self.clip(10.25)
+        self.clip(ALIGNED_SHOT_SECONDS)
         page = self.open(390)
         get = page.locator
         get("#openCast").click()
@@ -1273,7 +1280,7 @@ class BrowserWorkflow(unittest.TestCase):
         checked = dict(good, issue="no_conflict", subjects=[])
         error = dict(verdict="mismatch", frames=[3, 8], issue="role_swap", subjects=[1, 2],
                      evidence="蓝衣人递信，青衣人接信。", fix="青衣人把信放到蓝衣人手里，蓝衣人接稳后青衣人才松开。")
-        with patch.object(rewriter, "_call_gemini", side_effect=self.reports(10.25, checked, error, checked, good)) as ai:
+        with patch.object(rewriter, "_call_gemini", side_effect=self.reports(ALIGNED_SHOT_SECONDS, checked, error, checked, good)) as ai:
             get("#btnGenerate").click()
             expect(get("#planBudget")).to_contain_text("当段人物主图")
             get("#planSubmit").click()
@@ -1679,7 +1686,8 @@ class BrowserWorkflow(unittest.TestCase):
         get("#seamsRetake").click()
         get('[data-review="segment"]').select_option("1")
         get('[data-review="only"]').check()
-        expect(get("#reviewPlan")).to_contain_text("12 秒")
+        self.assertEqual(old["segments"][1]["frames"], 287)
+        expect(get("#reviewPlan")).to_contain_text("11.96 秒")
         get('[data-review="retake"]').click()
         page.get_by_role("button", name="审核第 2 段").click()
         expect(get('[data-review="warning"]')).to_contain_text("右手空着")
@@ -1727,7 +1735,7 @@ class BrowserWorkflow(unittest.TestCase):
         get(".job-card").first.get_by_text("返回创作台").click()
         self.assertEqual(len(self.worker.prompts), 3)
         expect(get("#storyboardList textarea").nth(1)).to_have_value("投出信件")
-        self.clip(10.25)
+        self.clip(ALIGNED_SHOT_SECONDS)
         get("#reviewInput").check()
         get("#btnGenerate").click()
         get("#planSubmit").click()

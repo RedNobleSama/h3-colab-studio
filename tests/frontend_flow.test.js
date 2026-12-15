@@ -11,6 +11,7 @@ test("试拍只送第一段描述，保留素材和长片计划，移除自动�
   const p = {mode:"ref", tray:[{id:"person"}], character_id:"person", segmented:true, seconds:30,
     long_take:true, continuity_notes:"背景", review_on_warning:true, auto_direct:true, director_consent:{model:"a"},
     action_review_consent:{approved:true, shots:3, limit:1},
+    review_first:true, cloud_autonomous:true, align_grid:true, tail_image_ref:false,
     segment_prompts:["取杯", "冲泡", "端出"], prompt:"三段", final_prompt:"",
     shot_states:["A","B","C","D"], intentional_repeats:[2], review_on_unchecked:true};
   const short = JSON.parse(JSON.stringify(trial(p)));

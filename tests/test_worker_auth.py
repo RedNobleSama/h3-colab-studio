@@ -254,6 +254,9 @@ class TestColabAuth(StudioTestCase):
             stats = io.BytesIO(b'{"devices":[{"name":"Test","vram_total":1}]}')
             challenge = urllib.error.HTTPError("local", 401, "denied", {}, None) if protected else io.BytesIO(b"{}")
             responses = [stats, challenge, io.BytesIO(json.dumps(catalog(MODELS)).encode())]
+            if protected:
+                responses.extend([io.BytesIO(b'{"Status":0,"Answer":[{"data":"192.0.2.1"}]}'),
+                                  urllib.error.HTTPError("public", 401, "denied", {}, None)])
             display, output, state = Mock(), io.StringIO(), {}
             modules = {"google.colab": SimpleNamespace(output=display)}
             with (patch.dict(sys.modules, modules), patch("secrets.token_urlsafe", return_value=SECRET),
@@ -262,6 +265,9 @@ class TestColabAuth(StudioTestCase):
                 try:
                     if protected:
                         exec(source, state)
+                        probe = fetch.call_args_list[-1].args[0]
+                        self.assertEqual(probe.full_url, "https://test.trycloudflare.com/system_stats")
+                        self.assertIsNone(probe.get_header("Authorization"))
                         display.eval_js.assert_called_once()
                     else:
                         with self.assertRaisesRegex(RuntimeError, "访问令牌校验未生效"):

@@ -67,8 +67,28 @@ def _ngrok_url(url):
 def _lhr_url(url):
     import re
     return isinstance(url, str) and bool(re.fullmatch(
-        r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.lhr\.life/?", url, re.I
+        r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:app\.)?lhr\.life/?",
+        url, re.I | re.ASCII
     ))
+
+
+def _plain_tunnel_log(text):
+    import re
+    return re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+
+
+def _lhr_address(text):
+    """Accept only a complete HTTPS origin or the assigned host in the busy banner."""
+    import re
+    plain = _plain_tunnel_log(text)
+    for url in re.findall(r"(?<!\S)https://\S+", plain, re.I):
+        if _lhr_url(url):
+            return url.lower().rstrip("/")
+    for host in re.findall(r"\bfree tier is busy,\s+so\s+(\S+)\s+is being slowed\b", plain, re.I):
+        url = "https://" + host
+        if _lhr_url(url):
+            return url.lower()
+    return ""
 
 
 def _named_tunnel_url(url):
@@ -298,16 +318,47 @@ def _verify_public_tunnel(url, scope, proc, *, wait_secs=24):
     return False, last_reason
 
 
-def _summarize_tunnel_failure(text, exit_code=None, *, redact_secret=""):
+def _summarize_tunnel_failure(text, exit_code=None, *, redact_secret="", provider="cloudflare", compact=False):
     import re
-    cleaned = text or ""
+    cleaned = _plain_tunnel_log(text or "")
     if redact_secret:
         cleaned = cleaned.replace(redact_secret, "[REDACTED]")
     # Never echo untrusted URLs from tunnel output.
-    sanitized = re.sub(r"https?://\S+", "[URL]", cleaned)
+    sanitized = re.sub(r"https?://\S+", "[URL]", cleaned, flags=re.I)
     lower = cleaned.lower()
     hints = []
-    if "429" in lower or "too many requests" in lower or "rate limit" in lower:
+    last = sanitized.strip().splitlines()[-1] if sanitized.strip() else ""
+    probe = last.startswith(("公网自检", "公网地址", "公网可达性", "隧道进程在公网自检"))
+    if provider == "localhost.run":
+        # SSH can report missing optional config files even on a successful
+        # connection. Avoid echoing terminal QR art and unverified hostnames.
+        if probe:
+            hints.append(last[:180])
+        elif last == "SSH 启动失败":
+            hints.append(last)
+        elif "permission denied" in lower:
+            hints.append("SSH 访问被拒绝，请检查 localhost.run 登录权限")
+        elif "remote port forwarding failed" in lower:
+            hints.append("localhost.run 拒绝远端端口转发")
+        elif exit_code == 127:
+            hints.append("未找到 SSH 客户端")
+        elif exit_code is not None:
+            hints.append("SSH 隧道进程已退出，请检查网络和 localhost.run 服务状态")
+        else:
+            hints.append("等待 localhost.run 分配可识别的 HTTPS 地址超时")
+        if "free tier is busy" in lower:
+            hints.append("免费节点繁忙，连接可能延迟")
+        sanitized = ""
+    elif probe:
+        hints.append(last[:180])
+    elif provider == "ngrok":
+        if "err_ngrok_105" in lower or "invalid authtoken" in lower or "authentication failed" in lower:
+            hints.append("ngrok 令牌校验失败，请检查 Colab 密钥 NGROK_AUTHTOKEN")
+        elif "err_ngrok_3200" in lower or "err_ngrok_334" in lower or "already online" in lower:
+            hints.append("ngrok 固定域名已被另一实例占用，请先关闭旧实例或更换 NGROK_DOMAIN")
+        else:
+            hints.append("未建立 ngrok 隧道，请检查 ngrok 日志")
+    elif "429" in lower or "too many requests" in lower or "rate limit" in lower:
         hints.append("Cloudflare 临时隧道限流 (429 Too Many Requests)，请改用 TUNNEL_PROVIDER=auto/localhost.run、免费 ngrok 固定域名或 Cloudflare 固定隧道")
     elif "nxdomain" in lower:
         hints.append("Cloudflare 临时隧道 DNS 下发延迟或卡顿 (NXDOMAIN)，建议改用免费 ngrok 固定域名（NGROK_DOMAIN）、localhost.run 或 Cloudflare 固定隧道")
@@ -315,10 +366,6 @@ def _summarize_tunnel_failure(text, exit_code=None, *, redact_secret=""):
         hints.append("Cloudflare TryCloudflare 接口暂时不可用，请稍后重试或切换固定隧道")
     elif "quic" in lower or "context deadline exceeded" in lower or "i/o timeout" in lower:
         hints.append("连接 Cloudflare 边缘节点超时（已尝试 HTTP/2 与默认协议），请稍后重试")
-    elif "err_ngrok_105" in lower or "invalid authtoken" in lower or "authentication failed" in lower:
-        hints.append("ngrok 令牌校验失败，请检查 Colab 密钥 NGROK_AUTHTOKEN")
-    elif "err_ngrok_3200" in lower or "err_ngrok_334" in lower or "already online" in lower:
-        hints.append("ngrok 固定域名已被另一实例占用，请先关闭旧实例或更换 NGROK_DOMAIN")
     elif "unauthorized" in lower or "invalid tunnel" in lower or "credentials" in lower:
         hints.append("固定隧道令牌校验失败，请检查 CLOUDFLARE_TUNNEL_TOKEN")
     elif "permission denied" in lower or "exec format error" in lower or "no such file" in lower:
@@ -332,9 +379,9 @@ def _summarize_tunnel_failure(text, exit_code=None, *, redact_secret=""):
         parts.append("可能原因：" + "；".join(hints))
     if exit_code is not None:
         parts.append(f"进程退出码：{exit_code}")
-    if tail_lines:
+    if tail_lines and not compact:
         parts.append("日志摘要：\n" + "\n".join("  " + ln[:220] for ln in tail_lines))
-    return "\n".join(parts)
+    return "\n".join(parts) or "未收到可用的隧道地址"
 
 
 def start_tunnel_watchdog(scope):
@@ -542,7 +589,6 @@ def _launch_ngrok(scope, *, domain, token, verify_public):
 
 
 def _launch_localhost_run(scope, *, verify_public):
-    import re
     import shutil
     import subprocess
     import tempfile
@@ -573,9 +619,8 @@ def _launch_localhost_run(scope, *, verify_public):
             if not _alive(candidate):
                 break
             text = logfile.read_text(encoding="utf-8", errors="ignore")
-            match = re.search(r"https://[a-z0-9-]+\.lhr\.life", text, re.I)
-            if match and _lhr_url(match.group()):
-                matched_url = match.group().rstrip("/")
+            matched_url = _lhr_address(text)
+            if matched_url:
                 break
         if matched_url:
             if verify_public:
@@ -685,7 +730,7 @@ def start_tunnel(scope):
                 return
             all_logs.append(f"=== ngrok (rc={last_rc}) ===\n{last_text.strip()}\n")
             _write_failed_log(lf, all_logs, secret_to_redact)
-            summary = _summarize_tunnel_failure(last_text, last_rc, redact_secret=secret_to_redact)
+            summary = _summarize_tunnel_failure(last_text, last_rc, redact_secret=secret_to_redact, provider="ngrok")
             suffix = f"\n{summary}" if summary else ""
             raise RuntimeError(
                 "未能建立 ngrok 隧道连接。请检查 NGROK_AUTHTOKEN、NGROK_DOMAIN 与 /content/cloudflared-failed.log。" + suffix
@@ -699,7 +744,7 @@ def start_tunnel(scope):
                 return
             all_logs.append(f"=== localhost.run (rc={last_rc}) ===\n{last_text.strip()}\n")
             _write_failed_log(lf, all_logs, "")
-            summary = _summarize_tunnel_failure(last_text, last_rc)
+            summary = _summarize_tunnel_failure(last_text, last_rc, provider="localhost.run")
             suffix = f"\n{summary}" if summary else ""
             raise RuntimeError("未能建立 localhost.run 隧道连接，请检查 /content/cloudflared-failed.log 后重试。" + suffix)
 
@@ -727,6 +772,7 @@ def start_tunnel(scope):
 
         # 5. Automatic fallbacks when TUNNEL_PROVIDER == "auto"
         if provider == "auto":
+            failures = ["Cloudflare " + _summarize_tunnel_failure(last_text, last_rc, compact=True)]
             ngrok_token = _read_colab_secret("NGROK_AUTHTOKEN", required=False)
             if ngrok_token:
                 print("⚠️ Cloudflare 临时隧道当前不可用，正在自动切换到 ngrok 备用隧道…", flush=True)
@@ -745,7 +791,10 @@ def start_tunnel(scope):
                 except Exception as exc:
                     err_line = str(exc).replace(ngrok_token, "[REDACTED]")
                     all_logs.append(f"=== ngrok fallback error ===\n{err_line}\n")
-                    last_text = err_line
+                    last_text, last_rc = err_line, None
+                failures.append("ngrok " + _summarize_tunnel_failure(
+                    last_text, last_rc, redact_secret=ngrok_token, provider="ngrok", compact=True
+                ))
 
             print("⚠️ Cloudflare 临时隧道当前不可用，正在自动切换到 localhost.run 备用 HTTPS 隧道…", flush=True)
             _cleanup_log(last_logfile)
@@ -756,10 +805,18 @@ def start_tunnel(scope):
                     _commit_tunnel(scope, proc, url, "localhost.run", lf, previous)
                     return
                 all_logs.append(f"=== localhost.run fallback (rc={l_rc}) ===\n{l_text.strip()}\n")
-                last_logfile, last_text, last_rc = lf, (l_text or last_text), (l_rc if l_rc is not None else last_rc)
+                last_logfile, last_text, last_rc = lf, l_text, l_rc
             except Exception as exc:
                 all_logs.append(f"=== localhost.run fallback error ===\n{exc}\n")
-                last_text = str(exc)
+                last_text, last_rc = "SSH 启动失败", None
+            failures.append("localhost.run " + _summarize_tunnel_failure(
+                last_text, last_rc, provider="localhost.run"
+            ))
+            _write_failed_log(last_logfile, all_logs, secret_to_redact)
+            raise RuntimeError(
+                "未能获取可用的公网地址。已保留原后端，请保持当前运行时，勾选 RECONNECT_TUNNEL 重试。"
+                "详细日志见 /content/cloudflared-failed.log。\n" + "\n".join(failures)
+            )
 
         _write_failed_log(last_logfile, all_logs, secret_to_redact)
         summary = _summarize_tunnel_failure(last_text, last_rc, redact_secret=secret_to_redact)

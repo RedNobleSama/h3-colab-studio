@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import runpy
 from contextlib import ExitStack, nullcontext, redirect_stdout
 from pathlib import Path
 import shutil
@@ -247,6 +248,41 @@ class TestQuickStart(unittest.TestCase):
         self.colab.userdata.get.assert_not_called()
         self.output.eval_js.assert_not_called()
         self.assertFalse(self.calls)
+
+    def test_step_three_recovers_app_lhr_without_restarting_worker_or_disabling_auth(self):
+        self.use_step_three()
+        self.source = self.source.replace('TUNNEL_PROVIDER = "auto"', 'TUNNEL_PROVIDER = "localhost.run"')
+        self.tunnel_link = "tunneled with tls termination, https://demo.app.lhr.life"
+        accepted = False
+        probes = []
+
+        def check(request, **kw):
+            if not isinstance(request, str) and request.full_url.startswith("https://"):
+                probes.append(request.full_url)
+                self.assertIsNone(request.get_header("Authorization"))
+                if not accepted:
+                    return io.BytesIO(b"{}")
+            return self.stats(request, **kw)
+
+        with patch("shutil.which", return_value="/usr/bin/ssh"), patch("urllib.request.urlopen", side_effect=check):
+            with self.assertRaisesRegex(RuntimeError, "未触发访问口令拦截"):
+                self.run_cell()
+            self.assertNotIn("tunnel_url", self.active)
+            worker, token = self.active["comfy_proc"], self.active["_worker_token"]
+            accepted = True
+            # Also exercise the recovery cell for a notebook already running on Colab.
+            script = self.root / "reconnect.py"
+            script.write_text(build_notebook.RECONNECT_SRC.replace("/content", str(self.root)))
+            restore = runpy.run_path(str(script))["reuse_worker"]
+            self.assertTrue(restore(self.active, self.active.get("_h3_start_signature"), reconnect=True))
+            self.assertEqual(self.active["tunnel_url"], "https://demo.app.lhr.life")
+            self.assertEqual(set(probes), {"https://demo.app.lhr.life/system_stats"})
+            self.assertIs(self.active["comfy_proc"], worker)
+            self.assertEqual(self.active["_worker_token"], token)
+            worker.terminate.assert_not_called()
+            self.assertEqual(self.process.call_count, 3)
+            self.run_cell()
+            self.assertEqual(self.process.call_count, 3)
 
     def test_tunnel_failure_preserves_previous_address_and_processes(self):
         self.use_step_three()

@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
@@ -71,8 +72,11 @@ class TestColabPersistenceUpgrades(unittest.TestCase):
             "NAMED_TUNNEL_URL": "https://h3.example.com/",
         }
         colab_mod = SimpleNamespace(userdata=SimpleNamespace(get=Mock(return_value=token)))
+        denial = urllib.error.HTTPError("https://h3.example.com/system_stats", 401, "denied", {}, None)
         with patch.dict(sys.modules, {"google.colab": colab_mod}), \
                 patch("subprocess.Popen", side_effect=fake_popen), \
+                patch("urllib.request.urlopen", side_effect=denial) as probe, \
+                patch.object(reconnect, "start_tunnel_watchdog"), \
                 patch("time.sleep"), \
                 patch("tempfile.NamedTemporaryFile") as ntf:
             log = self.root / "tunnel.log"
@@ -85,6 +89,9 @@ class TestColabPersistenceUpgrades(unittest.TestCase):
                 reconnect.start_tunnel(scope)
 
         self.assertEqual(scope["tunnel_url"], "https://h3.example.com")
+        probe.assert_called_once()
+        self.assertEqual(probe.call_args.args[0].full_url, denial.url)
+        self.assertIsNone(probe.call_args.args[0].get_header("Authorization"))
         self.assertEqual(captured["cmd"], [str(bin_path), "tunnel", "--no-autoupdate", "run"])
         self.assertNotIn(token, " ".join(captured["cmd"]))
         self.assertEqual(captured["env"]["TUNNEL_TOKEN"], token)
