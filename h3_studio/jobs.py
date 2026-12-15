@@ -48,9 +48,11 @@ from .rewriter import (
     strip_sd_references, with_character_reference,
 )
 from .workflows import (
+    DEFAULT_IMAGE_ENGINE,
+    H3_IMAGE_MAX_REFS,
     build_enhanced_video_workflow,
+    build_h3_image_workflow,
     build_lite_video_workflow,
-    build_ph3_image_workflow,
     build_sd_image_workflow,
     check_image_wiring,
     execution_error,
@@ -432,9 +434,9 @@ def resolve_image_inputs(req: dict[str, Any]) -> tuple[str, list[dict[str, Any]]
     if req.get("character_id") is not None or req.get("co_star_ids") or "cast_roles" in req:
         raise ValueError("人物参考仅支持参考生视频模式。")
     prompt = str(req.get("prompt") or "")
-    engine = req.get("engine", "ph3")
-    if engine not in ("ph3", *sd.SD_ENGINES):
-        raise ValueError("未知的生图引擎，请选择 P-H3、SDXL 或 SD 1.5。")
+    engine = req.get("engine", DEFAULT_IMAGE_ENGINE)
+    if engine not in (DEFAULT_IMAGE_ENGINE, *sd.SD_ENGINES):
+        raise ValueError("未知的生图引擎，请选择 MiniMax H3 Image、SDXL 或 SD 1.5。")
     index = {a["id"]: a for a in list_assets()}
     img_tray: list[dict[str, Any]] = []
     for entry in req.get("tray") or []:
@@ -447,11 +449,11 @@ def resolve_image_inputs(req: dict[str, Any]) -> tuple[str, list[dict[str, Any]]
         elif engine in sd.SD_ENGINES:
             raise ValueError("Stable Diffusion 图生图只接受图片素材。")
     if engine in sd.SD_ENGINES and len(img_tray) > 1:
-        raise ValueError("Stable Diffusion 图生图仅支持一张输入图，多图编辑请使用 P-H3。")
+        raise ValueError("Stable Diffusion 图生图仅支持一张输入图，多图编辑请使用 MiniMax H3 Image。")
     tagged, chosen = replace_mentions(prompt, {"image": img_tray}, pin_first_image=True)
     refs = chosen["image"]
-    if len(refs) > 8:
-        raise ValueError("P-H3-Image 最多支持 8 张参考图（第 1 张为待编辑主图）。")
+    if len(refs) > H3_IMAGE_MAX_REFS:
+        raise ValueError(f"MiniMax-H3-Image 最多支持 {H3_IMAGE_MAX_REFS} 张参考图（第 1 张为待编辑主图）。")
     return tagged, refs
 
 
@@ -859,6 +861,13 @@ def _submit_video(req: dict[str, Any], *, batch: tuple[str, int, int] | None = N
     return _queue_single(job, wf, COMFY)
 
 
+def _h3_image_models(colab_url: str, cfg: dict[str, Any]) -> tuple[str | None, str | None]:
+    resolved = COMFY.resolve_h3_image_models(colab_url, cfg)
+    if isinstance(resolved, tuple) and len(resolved) == 2 and all(isinstance(x, str) and x for x in resolved):
+        return resolved
+    return None, None
+
+
 def prepare_image_job(req: dict[str, Any]) -> tuple[dict, dict]:
     """Check the entire stack and upload the optional source once before any image submission."""
     if _segmented(req) or "segment_prompts" in req or "action_review_consent" in req:
@@ -868,7 +877,7 @@ def prepare_image_job(req: dict[str, Any]) -> tuple[dict, dict]:
     project = projects.job_fields(req)
 
     tagged, refs = resolve_image_inputs(req)
-    engine = req.get("engine", "ph3")
+    engine = req.get("engine", DEFAULT_IMAGE_ENGINE)
     is_sd = engine in sd.SD_ENGINES
     final_prompt = str(req.get("final_prompt") or "").strip() or tagged.strip()
     if is_sd:
@@ -900,9 +909,13 @@ def prepare_image_job(req: dict[str, Any]) -> tuple[dict, dict]:
         task = "I2I" if refs else "T2I"
         details = {**params, "sampler": sd.SAMPLER, "scheduler": sd.SCHEDULER}
     else:
-        wf, seed = build_ph3_image_workflow(cfg, final_prompt, size, refs, seed=req.get("seed", -1))
+        unet_name, clip_name = _h3_image_models(colab_url, cfg)
+        wf, seed = build_h3_image_workflow(
+            cfg, final_prompt, size, refs, seed=req.get("seed", -1),
+            unet_name=unet_name, clip_name=clip_name,
+        )
         task = "Edit" if refs else "T2I"
-        details = {"image_size": req.get("image_size", "1.3K"), "steps": 8}
+        details = {"image_size": req.get("image_size", "1.3K"), "steps": int(cfg["h3_image"].get("steps", 6))}
     _prepare_gpu(cfg, colab_url, engine, details.get("checkpoint"))
     job: dict[str, Any] = {
         "colab_url": colab_url,
@@ -968,7 +981,7 @@ def _estimate_job(job: dict[str, Any], st: dict[str, Any] | None, stats: dict[st
         sp = float(stats.get("img_step", 2.2))
         if not steps:
             pct = max(3, min(28, int(100 * elapsed / (elapsed + pre + total_steps * sp))))
-            model = sd.LABELS.get(job.get("engine"), "P-H3")
+            model = sd.LABELS.get(job.get("engine"), "H3 Image")
             return {"stage": "prepare", "label": f"加载 {model} 模型", "percent": pct, "eta": round(max(3.0, pre - elapsed) + total_steps * sp), "step": 0, "max": total_steps, "live": MONITOR.connected}
         durs = [steps[i][0] - steps[i - 1][0] for i in range(1, len(steps))]
         if durs:
@@ -1822,7 +1835,11 @@ def _run_single_migration(job: dict[str, Any]) -> None:
                 source_image = refs[0]["remote_name"] if refs else None
                 wf, seed = build_sd_image_workflow(job["final_prompt"], size, params, source_image=source_image, seed=job.get("seed", -1))
             else:
-                wf, seed = build_ph3_image_workflow(cfg, job["final_prompt"], size, refs, seed=job.get("seed", -1))
+                unet_name, clip_name = _h3_image_models(url, cfg)
+                wf, seed = build_h3_image_workflow(
+                    cfg, job["final_prompt"], size, refs, seed=job.get("seed", -1),
+                    unet_name=unet_name, clip_name=clip_name,
+                )
             _prepare_gpu(cfg, url, engine, job.get("checkpoint"))
         elif mode in ("text", "ref", "frames"):
             req = {
@@ -2173,7 +2190,7 @@ def _output_fields(job: dict, entry: dict) -> dict:
     if job.get("mode") == "training":
         return lora_jobs.output_fields(job, entry)
     is_image = job.get("mode") == "image"
-    error = check_image_wiring(entry, job.get("refs") or [], job.get("engine", "ph3")) if is_image else None
+    error = check_image_wiring(entry, job.get("refs") or [], job.get("engine", DEFAULT_IMAGE_ENGINE)) if is_image else None
     if job.get("mode") == "enhance":
         saved = (entry.get("outputs") or {}).get("sv") or {}
         output = find_saved_video({"outputs": {"sv": saved}})

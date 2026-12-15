@@ -27,6 +27,7 @@ if INSTALLER_ID == "963184f1d75c9f6f7ca30b0dd3d1c053e37adb5b74f64e30842eaafc76a4
     INSTALLER_ID = "46218d1850a74bd6adb253675ef76e8d959d28db3464d295393ec237bfe9ddbf"
 
 PROFILES = {
+    "只生图 · H3 Image": {"INSTALL_IMAGE"},
     "只生图 · SDXL": {"INSTALL_SDXL"},
     "SDXL 人物到 H3 视频": {"INSTALL_H3", "INSTALL_ENHANCED", "INSTALL_SDXL"},
     "仅 H3 增强视频": {"INSTALL_H3", "INSTALL_ENHANCED"},
@@ -86,7 +87,7 @@ CELLS = [
     md(
         """# H3 Colab Studio · MiniMax H3 与 Stable Diffusion 共用的 Colab GPU
 
-本地 **H3 Colab Studio** 通过一个 Cloudflare 地址访问同一台 ComfyUI。SD 绘图、P-H3 修图和 H3 视频共用任务队列，轮流使用显存。首次切换模型可能需要等候加载。
+本地 **H3 Colab Studio** 通过一个 Cloudflare 地址访问同一台 ComfyUI。MiniMax-H3-Image、SD 绘图和 H3 视频共用任务队列，轮流使用显存。首次切换模型可能需要等候加载。
 - **推荐选择 L4 GPU**。A100 也可运行。H3 int8 需要 Compute Capability ≥ 8.0 且驱动 ≥ 580，T4 不支持。
 - 默认安装 [SDXL 1.0 Base](https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/blob/main/sd_xl_base_1.0.safetensors)（6.94 GB）。可选 [SD 1.5 镜像](https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5)（4.27 GB）。两个模型均可公开下载。
 - 在本地控制台点 **用 SD 生成人物图**。选好成品后点 **用作人物参考**，填写动作和场景，再提交 H3 视频。每段都会引用这张人物图，开场构图可自由变化。
@@ -97,7 +98,7 @@ CELLS = [
 | 步骤 | 操作 |
 |---|---|
 | ① 环境检查与安装 | 校验 GPU、驱动和磁盘，安装 ComfyUI、CUDA 13 PyTorch 及 H3 增强节点。SD 使用 ComfyUI 内置节点。 |
-| ② 下载模型 | 核心 H3 约 37 GB，增强套件约 13 GB，P-H3 约 10 GB。加上 SDXL 后默认约 67 GB。已有模型通过校验后会复用。 |
+| ② 下载模型 | 核心 H3 约 37 GB，增强套件约 13 GB，MiniMax-H3-Image（w4a8）约 14 GB（复用 H3 文本编码器）。加上 SDXL 后默认约 71 GB。已有模型通过校验后会复用。 |
 | ③ 启动后端 | 查看 ComfyUI 已识别的 checkpoint，复制 `https://xxxx.trycloudflare.com` 到本地 Web 控制台或 CLI。同一内核下，设置不变时重跑会复用后端。 |
 | ④ 诊断日志 / 原生界面（可选） | 查看 GPU、内存与 ComfyUI 日志，或通过 Colab 内建代理打开原生 ComfyUI。 |
 
@@ -203,12 +204,14 @@ print("✅ ① 环境就绪，请继续运行 ② 准备模型。")
         "MODEL_CACHE_SRC = " + repr(MODEL_CACHE_SRC) + "\n"
         "ENHANCE_FILES = " + repr(ENHANCE_FILES) + "\n"
         "#@markdown " + PROFILE_LABEL + "\n" + PROFILE_FORM + "\n" +
-        """#@markdown **H3 核心模型**（约 37 GB）。关闭时同时跳过下方依赖它的增强视频套件和 P-H3-Image。取消勾选不会删除已安装的模型。
+        """#@markdown **H3 核心模型**（约 37 GB）。关闭时同时跳过下方依赖它的增强视频套件；MiniMax-H3-Image 可独立安装。取消勾选不会删除已安装的模型。
 INSTALL_H3 = True  #@param {type:"boolean"}
 #@markdown **增强视频套件**（+约 13 GB）包含 SelfLift 两段放大、语义桥、动作/剧情 LoRA 和视频延伸所需组件。
 INSTALL_ENHANCED = True  #@param {type:"boolean"}
-#@markdown **P-H3-Image 生图/修图**（+约 10 GB）复用 H3 底座，支持文生图与最多 8 张参考图编辑。
+#@markdown **MiniMax-H3-Image 生图/修图**（复用 H3 文本编码器时 w4a8 约 +14 GB / int8_convrot 约 +22 GB；未装 H3 视频时额外下载共享文本编码器约 16 GB）。支持最高 4K 与最多 16 张参考图编辑。
 INSTALL_IMAGE = True  #@param {type:"boolean"}
+#@markdown **MiniMax-H3-Image 量化版本** · `w4a8`（~12.5 GB，Colab L4 24GB 显存更稳更快）；`int8_convrot`（~21 GB，画质最接近原版 BF16，推荐 A100）。
+H3_IMAGE_QUANT = "w4a8"  #@param ["w4a8", "int8_convrot"]
 #@markdown **Stable Diffusion XL 1.0 Base**（+6.94 GB）使用 Stability AI 发布的单文件模型。
 INSTALL_SDXL = True  #@param {type:"boolean"}
 #@markdown **Stable Diffusion 1.5**（+4.27 GB）使用原 RunwayML 仓库的社区镜像。
@@ -342,12 +345,25 @@ if INSTALL_H3 and INSTALL_ENHANCED:
         (ASSETS_REPO, "latent_upscale_models/minimax_h3_latent_upscaler_3d_fp16_V2.safetensors", "latent_upscale_models"),
     ]
 
-if INSTALL_H3 and INSTALL_IMAGE:
+H3_IMAGE_UNETS = {
+    "w4a8": ("diffusion_models/minimax_h3_image_pruned_w4a8.safetensors", 13),
+    "int8_convrot": ("diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors", 21),
+}
+
+if INSTALL_IMAGE:
+    if H3_IMAGE_QUANT not in H3_IMAGE_UNETS:
+        raise ValueError("H3_IMAGE_QUANT 仅支持 w4a8 或 int8_convrot。")
+    _h3i_unet, _ = H3_IMAGE_UNETS[H3_IMAGE_QUANT]
     MODEL_LIST += [
-        ("PrunaAI/P-H3-Image-Comfy", "loras/p-h3-image_lora_bf16.safetensors", "loras"),
-        ("PrunaAI/P-H3-Image-Comfy", "text_encoders/p-h3-image_text_encoder_int8_convrot.safetensors", "text_encoders"),
-        ("PrunaAI/P-H3-Image-Comfy", "vae/p-h3-image_vae_int8_convrot.safetensors", "vae"),
+        ("Comfy-Org/MiniMax-H3-Image", _h3i_unet, "diffusion_models"),
+        ("Comfy-Org/MiniMax-H3-Image", "vae/minimax_h3_image_vae_fp16.safetensors", "vae"),
     ]
+    if not INSTALL_H3:
+        MODEL_LIST.append((
+            "Comfy-Org/MiniMax-H3-Image",
+            "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+            "text_encoders",
+        ))
 
 # 文件大小及 SHA-256 来自 Hugging Face 仓库中的 LFS 指针。
 SD_MODELS = [
@@ -394,9 +410,14 @@ def _prepare_hf():
 t0 = time.time()
 _cache_tools = {}
 exec(MODEL_CACHE_SRC, _cache_tools)
+_est_gb = (
+    (37 if INSTALL_H3 else 0)
+    + (13 if (INSTALL_H3 and INSTALL_ENHANCED) else 0)
+    + ((H3_IMAGE_UNETS[H3_IMAGE_QUANT][1] + 1 + (0 if INSTALL_H3 else 16)) if INSTALL_IMAGE else 0)
+)
 total_bytes, needed = _cache_tools["install_models"](
     COMFY, MODEL_LIST, MODEL_CHECKS, CACHE, DRIVE_DIRECT, VERIFY_DRIVE_MODELS,
-    37 + (13 if INSTALL_ENHANCED else 0) + (10 if INSTALL_IMAGE else 0),
+    _est_gb,
     persistent=bool(globals().get("_H3_DRIVE_ACTIVE")), before_download=_prepare_hf,
     report=H3_STARTUP_REPORT["models"],
 )
@@ -587,6 +608,13 @@ if log_path.exists():
     print("=== ComfyUI 关键日志（最近 40 行）===")
     print("\\n".join(hits[-40:]) or "（暂无关键日志）")
 
+for cf_label, cf_path in (("Cloudflare 失败日志", Path("/content/cloudflared-failed.log")),
+                          ("Cloudflare 当前日志", Path("/content/cloudflared.log"))):
+    if cf_path.exists():
+        cf_lines = [ln for ln in cf_path.read_text(encoding="utf-8", errors="ignore").splitlines() if ln.strip()]
+        print(f"=== {cf_label}（最近 20 行）===")
+        print("\\n".join(cf_lines[-20:]) or "（空）")
+
 if OPEN_NATIVE_COMFYUI and globals().get("ENABLE_TOKEN", False):
     print("当前令牌保护下请使用本地 H3 Colab Studio。原生网页不会发送访问令牌。")
 elif OPEN_NATIVE_COMFYUI:
@@ -672,8 +700,8 @@ QUICK_INTRO = """# H3 Colab Studio · 一格启动
 选择 **L4 / A100**，保存笔记本到自己的 Drive。选择需要的模型，运行下方唯一的代码单元，按提示挂载私人 Google Drive。使用上次的设置时，只需运行这一格。
 
 - **统一目录 `MyDrive/h3-colab`**。环境缓存（`environment/`）、模型（`models/`）、口型缓存（`latentsync/`）、人物 LoRA（`loras/`）和成品备份（`outputs/`）全部集中在 `MyDrive/<DRIVE_DIR>` 中，可修改 `DRIVE_DIR`。
-- **选预设**。从人物图开始拍片选「SDXL 人物到 H3 视频」，先出图选「只生图 · SDXL」，仅对成片修复、补帧选「仅视频后期」。自定义保留下方每项勾选。
-- **首次**准备环境并缓存所选模型。自定义默认 H3、增强套件、P-H3 和 SDXL 约需 **67 GB**，环境另计。启动后运行 `H3_STARTUP_REPORT` 可查看耗时、复用来源和新获取的权重字节数。
+- **选预设**。从人物图开始拍片选「SDXL 人物到 H3 视频」，只用官方 H3 生图选「只生图 · H3 Image」，轻量出图选「只生图 · SDXL」，仅对成片修复、补帧选「仅视频后期」。自定义保留下方每项勾选。
+- **首次**准备环境并缓存所选模型。自定义默认 H3、增强套件、MiniMax-H3-Image（w4a8）和 SDXL 约需 **71 GB**，环境另计。启动后运行 `H3_STARTUP_REPORT` 可查看耗时、复用来源和新获取的权重字节数。
 - **新实例**从 `MyDrive/h3-colab/environment` 恢复 Python 依赖和节点（仅校验 Python/ABI/路径，不再因无关预装包更新整包重装）。默认直接读取 `models/` 中的权重，首次加载可能较慢。Drive 较慢时可关闭 `DRIVE_DIRECT`，先把缓存复制到本机磁盘。请勿共享此目录。
 - **成品自动备份到 Drive**。默认将每次完成的视频/图片/LoRA 同步落盘到 `MyDrive/h3-colab/outputs`，即使隧道断开或实例回收，换新实例后本机仍可直接找回成品，无需重算。
 - **固定域名与口令（可选）**。在 Colab 密钥配置 `H3_COLAB_TOKEN` + `CLOUDFLARE_TUNNEL_TOKEN`，勾选 `USE_CUSTOM_TOKEN` 与 `USE_NAMED_TUNNEL` 并填入固定 `https://` 地址，重启后无需重新复制地址和口令。
@@ -705,8 +733,9 @@ def quick_cells():
     labels = {
         "DRIVE_DIR": "Google Drive 统一存储目录（位于 MyDrive 下，默认 h3-colab，存放环境、模型、LoRA 与成品备份）。",
         "MODEL_PROFILE": PROFILE_LABEL,
-        "INSTALL_H3": "H3 核心视频模型约 37 GB，下方增强套件和 P-H3 依赖它。",
-        "INSTALL_ENHANCED": "增强视频套件约 13 GB，P-H3 生图约 10 GB。",
+        "INSTALL_H3": "H3 核心视频模型约 37 GB，下方增强套件依赖它；MiniMax-H3-Image 与它共用 16 GB 文本编码器，也可独立安装。",
+        "INSTALL_ENHANCED": "增强视频套件约 13 GB；MiniMax-H3-Image（w4a8）约 +14 GB（独立安装约 30 GB）。",
+        "H3_IMAGE_QUANT": "MiniMax-H3-Image 量化：w4a8（~12.5 GB，L4 更稳更快）或 int8_convrot（~21 GB，A100 推荐）。",
         "INSTALL_SDXL": "SDXL 约 7 GB，SD 1.5 约 4.3 GB。",
         "INSTALL_SEEDVR2": "可选视频后期：高清修复、补帧、口型同步。LatentSync 需独立环境，预留 18–20 GB 磁盘，含仅限非商业研究的 InsightFace 权重。",
         "DRIVE_DIRECT": "直接从 Drive 加载已验证模型。取消后先复制到实例磁盘。",
@@ -719,9 +748,10 @@ def quick_cells():
         "VERIFY_DRIVE_MODELS": "维护选项：完整复核模型、重建环境或强制重启。完成后取消勾选。",
         "RECONNECT_TUNNEL": "仅链接失效时勾选，重建隧道并保留队列、令牌和成品。完成后取消勾选。",
     }
-    order = ["DRIVE_DIR", "MODEL_PROFILE", *PROFILE_FLAGS, "DRIVE_DIRECT",
-             "BACKUP_OUTPUTS_TO_DRIVE", "USE_DRIVE_LORAS", "USE_CUSTOM_TOKEN",
-             "USE_NAMED_TUNNEL", "NAMED_TUNNEL_URL", "NODE_REVISIONS_JSON",
+    order = ["DRIVE_DIR", "MODEL_PROFILE", "INSTALL_H3", "INSTALL_ENHANCED", "INSTALL_IMAGE",
+             "H3_IMAGE_QUANT", "INSTALL_SDXL", "INSTALL_SD15", "INSTALL_SEEDVR2", "INSTALL_RIFE",
+             "INSTALL_LATENTSYNC", "DRIVE_DIRECT", "BACKUP_OUTPUTS_TO_DRIVE", "USE_DRIVE_LORAS",
+             "USE_CUSTOM_TOKEN", "USE_NAMED_TUNNEL", "NAMED_TUNNEL_URL", "NODE_REVISIONS_JSON",
              "RECONNECT_TUNNEL", "VERIFY_DRIVE_MODELS", "REBUILD_ENV", "RESTART_WORKER"]
     if set(options) != set(order) | fixed.keys() | {"ENABLE_TOKEN"}:
         raise ValueError("快速启动与分步启动参数未同步。")

@@ -161,7 +161,8 @@ class TestWorkerClient(StudioTestCase):
             for key, value in node["inputs"].items():
                 if isinstance(value, str) and value.endswith(".safetensors"):
                     fields.setdefault(key, [[]])[0].append(value)
-        catalog["UNETLoader"]["input"]["required"]["unet_name"] = ["COMBO", {"options": [cfg["ph3"]["unet"]]}]
+        video_unet = next(n["inputs"]["unet_name"] for n in graph.values() if n["class_type"] == "UNETLoader")
+        catalog["UNETLoader"]["input"]["required"]["unet_name"] = ["COMBO", {"options": [video_unet]}]
         stats = {"devices": [{"name": "Fake GPU"}]}
         with patch.object(COMFY, "request_json", side_effect=[stats, catalog, {}] * 4):
             self.assertTrue(COMFY.check_connection(NEW)["capabilities"]["motion_context"])
@@ -179,7 +180,30 @@ class TestWorkerClient(StudioTestCase):
             catalog["UNETLoader"]["input"]["required"]["unet_name"] = [["other.safetensors"]]
             caps = COMFY.check_connection(NEW)["capabilities"]
             self.assertFalse(caps["enhanced"])
-            self.assertIn(cfg["ph3"]["unet"], caps["missing"]["enhanced"])
+            self.assertIn(video_unet, caps["missing"]["enhanced"])
+
+    def test_h3_image_auto_detects_installed_quant_variant(self):
+        cfg = config.load_config()
+        h3_nodes = {
+            "UNETLoader": {"input": {"required": {"unet_name": [["minimax_h3_image_pruned_int8_convrot.safetensors"]]}}},
+            "CLIPLoader": {"input": {"required": {"clip_name": [["qwen3vl_32b_minimax_h3_int8_convrot.safetensors"]]}}},
+            "VAELoader": {"input": {"required": {"vae_name": [["minimax_h3_image_vae_fp16.safetensors"]]}}},
+            "MiniMaxH3ImageConditioning": {"input": {"required": {}}},
+            "ConditioningZeroOut": {"input": {"required": {}}},
+            "KSampler": {"input": {"required": {}}},
+            "VAEDecode": {"input": {"required": {}}},
+            "SaveImage": {"input": {"required": {}}},
+            "LoadImage": {"input": {"required": {}}},
+        }
+        stats = {"devices": [{"name": "A100"}]}
+        with patch.object(COMFY, "request_json", side_effect=[stats, h3_nodes, {}]):
+            caps = COMFY.check_connection(NEW)["capabilities"]
+        self.assertTrue(caps["h3_image"])
+        self.assertEqual(caps["h3_image_unet"], "minimax_h3_image_pruned_int8_convrot.safetensors")
+        self.assertEqual(
+            COMFY.resolve_h3_image_models(NEW, cfg),
+            ("minimax_h3_image_pruned_int8_convrot.safetensors", "qwen3vl_32b_minimax_h3_int8_convrot.safetensors"),
+        )
 
     def test_monitor_accepts_progress_after_missing_start_event_and_closes_on_failure(self):
         monitor = WebSocketMonitor()

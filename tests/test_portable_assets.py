@@ -117,7 +117,7 @@ class TestPortableAssets(unittest.TestCase):
         self.assertEqual(portable_assets.describe(image("a", sd_recipe=valid))["sd_recipe"], valid)
         for patch in ({"denoise": True}, {"denoise": 0.5}, {"task": "I2I"}, {"tray": ["one", "two"]},
                       {"tray": ["a"]}, {"tray": [{}]}, {"tray": ["one"], "task": "I2I", "denoise": -2},
-                      {"engine": "ph3"}, {"checkpoint": "https://worker.invalid/x.safetensors"},
+                      {"engine": "h3_image"}, {"checkpoint": "https://worker.invalid/x.safetensors"},
                       {"lora_name": "../secret.safetensors"}, {"lora_name": "sd15/other.safetensors"},
                       {"cfg": float("nan")}, {"seed": False}, {"steps": -4}, {"width": []},
                       {"prompt": {"key": "private"}}, {"aspect": {}}, {"sampler": "other"}):

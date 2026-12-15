@@ -28,7 +28,7 @@ const state = {
 const $ = (id) => document.getElementById(id);
 
 const IMAGE_ENGINES = {
-  ph3: { label: "P-H3 Image" },
+  h3_image: { label: "MiniMax H3 Image" },
   sdxl: { label: "SDXL 1.0", checkpoint: "sd_xl_base_1.0.safetensors", side: 1024 },
   sd15: { label: "SD 1.5", checkpoint: "v1-5-pruned-emaonly.safetensors", side: 512 },
 };
@@ -89,11 +89,11 @@ function soundCheck(job) {
 }
 
 function imageEngine() {
-  return $("imgEngineInput").value || "ph3";
+  return $("imgEngineInput").value || "h3_image";
 }
 
 function usingSD() {
-  return state.mode === "image" && imageEngine() !== "ph3";
+  return state.mode === "image" && imageEngine() !== "h3_image";
 }
 
 function toast(msg, kind = "") {
@@ -179,7 +179,7 @@ function renderColabStatus(info, errMsg = "") {
     ["H3 核心模型", "core_h3"],
     ["SelfLift 增强", "enhanced"],
     ["Motion Context 延伸", "motion_context"],
-    ["P-H3 生图/修图", "ph3_image"],
+    ["H3-Image 生图/修图", "h3_image"],
     ["Stable Diffusion", "sd_image"],
   ];
   if ("end_guide" in caps) list.push(["分段尾帧引导", "end_guide"]);
@@ -603,7 +603,7 @@ function renderTray() {
       : usingSD()
       ? '<div class="empty-hint">留空可直接生图。选择一张底图可修改现有画面。</div>'
       : state.mode === "image"
-        ? '<div class="empty-hint">添加图片可修图或融合。第一张为主图，最多 8 张。</div>'
+        ? '<div class="empty-hint">添加图片可修图或融合。第一张为主图，最多 16 张。</div>'
         : '<div class="empty-hint">点图片上的「设为人物」固定主角。选视频后勾选「延伸」可续拍。</div>';
     return;
   }
@@ -780,7 +780,7 @@ function updateImageUI() {
   if (image) {
     $("trayTitle").textContent = sd ? "底图（可选，限 1 张）" : "参考图（可选）";
     if (!sd) {
-      $("imageEngineNote").textContent = "适合多图融合和修图。要用 SD 画人物，请选 SDXL 或 SD 1.5。";
+      $("imageEngineNote").textContent = "MiniMax 官方开源生图模型（6 步出图、支持最高 4K 与 16 张参考图）。要用 SD 画人物，请选 SDXL 或 SD 1.5。";
       $("imageEngineNote").classList.remove("caution");
     }
     updateImageCount();
@@ -1842,7 +1842,7 @@ function renderJobs() {
     const description = isEnhance && job.enhancement
       ? [job.enhancement.source_name, job.enhancement.audio_name].filter(Boolean).join(" · ")
       : job.edit_title || job.restored_title || job.prompt || job.final_prompt || segments[0]?.prompt;
-    const imageModel = isImg ? IMAGE_ENGINES[job.engine || "ph3"] : null;
+    const imageModel = isImg ? IMAGE_ENGINES[job.engine || "h3_image"] : null;
     const sd = !!imageModel?.checkpoint;
     const statusMap = {
       preparing: [job.retake_only ? "准备重拍" : "准备下一段", "warn"],
@@ -2385,7 +2385,7 @@ function init() {
   });
 
   $("btnCreateCharacter").addEventListener("click", () => {
-    if (imageEngine() === "ph3") {
+    if (imageEngine() === "h3_image") {
       const caps = state.colabInfo?.capabilities;
       $("imgEngineInput").value = caps?.sdxl === false && caps?.sd15 ? "sd15" : "sdxl";
     }

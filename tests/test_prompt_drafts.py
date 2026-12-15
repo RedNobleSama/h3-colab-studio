@@ -251,7 +251,7 @@ class TestDrafts(StudioTestCase):
         with self.assertRaises(ValueError):
             jobs.run_rewrite(dict(mode="image", engine="sdxl", from_scratch=True))
         self.http.assert_not_called()
-        for engine in ("ph3", "sdxl", "sd15"):
+        for engine in ("h3_image", "sdxl", "sd15"):
             req = dict(self.base, mode="image", engine=engine, prompt="", from_scratch=True)
             self.assertEqual(jobs.run_rewrite(req)["prompt"], "soft portrait in daylight")
         self.answer("At sunrise a rider crosses a bridge.")

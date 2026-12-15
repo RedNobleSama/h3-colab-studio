@@ -94,7 +94,7 @@ class TestEnhanceNotebook(unittest.TestCase):
         self.addCleanup(self.fixture.doCleanups)
 
     def test_standalone_and_verified_incremental_downloads(self):
-        flags = dict(INSTALL_H3=False, INSTALL_SDXL=False)
+        flags = dict(INSTALL_H3=False, INSTALL_IMAGE=False, INSTALL_SDXL=False)
         self.assertFalse(self.fixture.install(**flags)["MODEL_LIST"])
         with patch.dict(test_sd_notebook.CHECKPOINTS, WEIGHTS), patch("shutil.which", return_value="/bin/ffmpeg"):
             opts = dict(**flags, INSTALL_SEEDVR2=True, INSTALL_RIFE=True)
@@ -117,7 +117,7 @@ class TestEnhanceNotebook(unittest.TestCase):
 
     def test_optional_lipsync_install(self):
         with patch("subprocess.run") as run:
-            self.fixture.install(INSTALL_H3=False, INSTALL_SDXL=False, INSTALL_LATENTSYNC=True)
+            self.fixture.install(INSTALL_H3=False, INSTALL_IMAGE=False, INSTALL_SDXL=False, INSTALL_LATENTSYNC=True)
         self.assertFalse(self.fixture.downloads)
         installer = self.fixture.root / "ai_lipsync_install.py"
         run.assert_called_once()

@@ -17,7 +17,7 @@ class TestSDAdapter(StudioTestCase):
     def test_filter_catalog_and_connect_both_clip_branches(self):
         cfg = config.load_config()
         inventory = catalog(MODELS)
-        names = [ADAPTER, ADAPTER, "../outside.safetensors", "bad.ckpt", cfg["ph3"]["lora"], "Motion_Repair.safetensors"]
+        names = [ADAPTER, ADAPTER, "../outside.safetensors", "bad.ckpt", "p-h3-image_lora_bf16.safetensors", "Motion_Repair.safetensors"]
         for spec in ([names], ["COMBO", {"options": names}]):
             inventory["LoraLoader"] = {"input": {"required": {"lora_name": spec}}}
             self.assertEqual(_capabilities(inventory, cfg)["sd_loras"], [ADAPTER])
@@ -42,7 +42,7 @@ class TestSDAdapter(StudioTestCase):
         with patch.object(jobs, "COMFY") as client:
             for bad in (dict(lora_strength=float("nan")), dict(lora_strength=3), dict(lora_strength=True),
                         dict(lora_name=""), dict(lora_name=["x"]), dict(lora_name="../outside.safetensors"),
-                        dict(lora_name="Motion_Repair.safetensors"), dict(engine="sd15"), dict(engine="ph3")):
+                        dict(lora_name="Motion_Repair.safetensors"), dict(engine="sd15"), dict(engine="h3_image")):
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
                     jobs.submit_image_job({**req, "lora_strength": 1, **bad})
             self.assertFalse(client.mock_calls)

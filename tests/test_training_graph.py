@@ -101,7 +101,7 @@ class TestTrainingGraph(unittest.TestCase):
             dict(steps=10.0), dict(steps=9), dict(steps=2001), dict(rank=64), dict(rank=4.0),
             dict(learning_rate="0.0001"), dict(learning_rate=float("nan")), dict(learning_rate=0.002),
             dict(backup=1), dict(seed=True), dict(seed=-2), dict(seed=2**53),
-            dict(engine="ph3"), dict(checkpoint="../outside.safetensors"),
+            dict(engine="h3_image"), dict(checkpoint="../outside.safetensors"),
             dict(checkpoint=sd.DEFAULT_CHECKPOINTS["sd15"]),
             dict(images=None), dict(images=[{}]), dict(images=[{"id": str(i)} for i in range(33)]),
             dict(images=[{"id": "1"}, {"id": "1"}]), dict(images=[None, None]),

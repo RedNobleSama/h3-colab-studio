@@ -72,7 +72,7 @@ async function studio({workspace = false, assets = [], cache = new Map(), refere
   }
   $("secondsInput").value = "10";
   $("engineInput").value = "enhanced";
-  $("imgEngineInput").value = "ph3";
+  $("imgEngineInput").value = "h3_image";
   $("imgAspectInput").value = "auto";
   $("imgSizeInput").value = "1.3K";
   $("sdStepsInput").value = "25";
@@ -697,14 +697,14 @@ function chooseImageEngine($, engine) {
   $("imgEngineInput").onchange();
 }
 
-test("P-H3 保持默认。SDXL 与 SD 1.5 不依赖连接检测，三种改写草稿独立", async () => {
+test("MiniMax H3 Image 保持默认。SDXL 与 SD 1.5 不依赖连接检测，三种改写草稿独立", async () => {
   const { ctx, $, calls, responses, setUrl } = await studio();
   ctx.setMode("image");
   setUrl("https://worker.invalid");
   $("promptInput").value = "雨夜";
-  responses["/api/rewrite"] = { prompt: "P-H3 image" };
+  responses["/api/rewrite"] = { prompt: "H3-Image prompt" };
   await ctx.doRewrite();
-  assert.equal(calls[0].body.engine, "ph3");
+  assert.equal(calls[0].body.engine, "h3_image");
   assert.equal(calls[0].body.image_size, "1.3K");
   chooseImageEngine($, "sdxl");
   assert.equal($("finalPromptInput").value, "");
@@ -725,8 +725,8 @@ test("P-H3 保持默认。SDXL 与 SD 1.5 不依赖连接检测，三种改写�
   chooseImageEngine($, "sd15");
   assert.equal($("finalPromptInput").value, "");
   assert.equal(ctx.collectRequestPayload().checkpoint, "v1-5-pruned-emaonly.safetensors");
-  chooseImageEngine($, "ph3");
-  assert.equal($("finalPromptInput").value, "P-H3 image");
+  chooseImageEngine($, "h3_image");
+  assert.equal($("finalPromptInput").value, "H3-Image prompt");
   assert.equal(ctx.collectRequestPayload().negative_prompt, undefined);
   chooseImageEngine($, "sdxl");
   assert.equal($("finalPromptInput").value, "cinematic rainy night");
@@ -1039,7 +1039,7 @@ test("部分候选提交失败时有持续提示，不自动重试，非 SD 引�
   $("btnCreateCharacter").onclick();
   $("promptInput").value = "portrait";
   $("sdCountInput").value = "4";
-  chooseImageEngine($, "ph3");
+  chooseImageEngine($, "h3_image");
   assert.equal(ctx.collectRequestPayload().count, undefined);
   assert.equal($("sdCountParam").classList.hidden, true);
   chooseImageEngine($, "sd15");

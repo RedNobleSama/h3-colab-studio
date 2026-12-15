@@ -31,14 +31,14 @@ class TestSDCLI(StudioTestCase):
         self.assertEqual(status, expected, err.getvalue())
         return err.getvalue() if status else out.getvalue()
 
-    def test_default_ph3_multi_image_and_size(self):
+    def test_default_h3_image_multi_image_and_size(self):
         self.invoke("image", "--image", "first.png", "--image", "style.png", "--prompt", "改为蓝色")
         req = self.submit_image_job.call_args.args[0]
-        self.assertEqual(req["engine"], "ph3")
+        self.assertEqual(req["engine"], "h3_image")
         self.assertEqual(req["image_size"], "1.3K")
         self.assertEqual(req["tray"], [{"id": "first.png"}, {"id": "style.png"}])
-        self.invoke("image", "--engine", "ph3", "--size", "2K", "--prompt", "oil painting")
-        self.assertEqual(self.submit_image_job.call_args.args[0]["image_size"], "2K")
+        self.invoke("image", "--engine", "h3_image", "--size", "4K", "--prompt", "oil painting")
+        self.assertEqual(self.submit_image_job.call_args.args[0]["image_size"], "4K")
         self.run_rewrite.assert_not_called()
 
     def test_compare_two_loras_rewrites_once_and_finishes_both(self):
@@ -90,8 +90,8 @@ class TestSDCLI(StudioTestCase):
         self.assertEqual(export.read_bytes(), b"image")
 
     def test_rewrite_only_prints_prompt_and_uses_selected_engine(self):
-        for engine in ("sd15", "sdxl", "ph3"):
-            option = ["--engine", engine] if engine != "ph3" else []
+        for engine in ("sd15", "sdxl", "h3_image"):
+            option = ["--engine", engine] if engine != "h3_image" else []
             result = self.invoke("rewrite", "--mode", "image", *option, "--image", "input.png", "--prompt", "下雪")
             req = self.run_rewrite.call_args.args[0]
             self.assertEqual(req["engine"], engine)
@@ -107,7 +107,7 @@ class TestSDCLI(StudioTestCase):
                 self.invoke("image", "--engine", "sdxl", "--rewrite", "--image", "input.png", *invalid, expected=1)
         self.invoke("image", "--engine", "sdxl", "--denoise", "0.5", expected=1)
         self.invoke("image", "--engine", "sdxl", "--image", "clip.mp4", expected=1)
-        self.invoke("image", "--engine", "ph3", "--cfg", "0", expected=1)
+        self.invoke("image", "--engine", "h3_image", "--cfg", "0", expected=1)
         self.invoke("rewrite", "--engine", "sd15", "--mode", "text", expected=1)
         self.invoke("rewrite", "--engine", "sdxl", "--mode", "image", "--video", "a.mp4", expected=1)
         self.invoke("rewrite", "--engine", "sd15", "--mode", "image", "--image", "a.png",

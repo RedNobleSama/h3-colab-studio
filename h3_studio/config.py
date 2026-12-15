@@ -80,12 +80,25 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "audio_context_length": 24,
         "tail_seconds": 3.0,
     },
-    "ph3": {
-        "unet": "Minimax-h3_Singularity_x_10Eros-Max_PRISM_int8.safetensors",
-        "lora": "p-h3-image_lora_bf16.safetensors",
-        "clip": "p-h3-image_text_encoder_int8_convrot.safetensors",
-        "vae": "p-h3-image_vae_int8_convrot.safetensors",
-        "sigmas": "1.0, 0.984753, 0.967905, 0.951688, 0.925372, 0.881923, 0.810083, 0.528718, 0.0",
+    "h3_image": {
+        "unet": "minimax_h3_image_pruned_w4a8.safetensors",
+        "unet_candidates": [
+            "minimax_h3_image_pruned_w4a8.safetensors",
+            "minimax_h3_image_pruned_int8_convrot.safetensors",
+            "minimax_h3_image_pruned_fp8_scaled.safetensors",
+            "minimax_h3_image_pruned_nvfp4.safetensors",
+            "minimax_h3_image_pruned_bf16.safetensors",
+        ],
+        "clip": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "clip_candidates": [
+            "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+            "qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+        ],
+        "vae": "minimax_h3_image_vae_fp16.safetensors",
+        "steps": 6,
+        "cfg": 1.0,
+        "sampler_name": "euler",
+        "scheduler": "simple",
     },
 }
 

@@ -59,15 +59,16 @@ class TestStudio(StudioTestCase):
         cleared = load_config()
         self.assertEqual(cleared["rewriter"]["gemini"]["api_key"], "")
 
-    def test_workflows_enhanced_lite_and_ph3(self) -> None:
+    def test_workflows_enhanced_lite_and_h3_image(self) -> None:
         from h3_studio.config import load_config
         from h3_studio.workflows import (
             N_COND,
             N_IMG_ENC,
+            N_IMG_SAMPLER,
             N_SAMPLER,
             build_enhanced_video_workflow,
+            build_h3_image_workflow,
             build_lite_video_workflow,
-            build_ph3_image_workflow,
             check_image_wiring,
             image_dims,
             video_dims,
@@ -76,6 +77,7 @@ class TestStudio(StudioTestCase):
         cfg = load_config()
         self.assertEqual(video_dims("16:9", "540p"), (960, 544))
         self.assertEqual(image_dims("16:9", "2K"), (2048, 1152))
+        self.assertEqual(image_dims("16:9", "4K"), (4096, 2304))
 
         chosen = {
             "image": [{"remote_name": "h3s_p1.png"}],
@@ -158,14 +160,29 @@ class TestStudio(StudioTestCase):
                 self.assertLessEqual(frames, MAX_VIDEO_FRAMES)
                 self.assertEqual(frames % 17, 5)
 
-        # P-H3-Image editing workflow & wiring check
+        # MiniMax-H3-Image editing workflow & wiring check (up to 16 references)
         refs = [{"remote_name": "img1.png"}, {"remote_name": "img2.png"}]
-        g_img, img_seed = build_ph3_image_workflow(cfg, "Edit <Picture 1> with <Picture 2>", (1344, 1344), refs, seed=123)
+        g_img, img_seed = build_h3_image_workflow(cfg, "Edit <Picture 1> with <Picture 2>", (2048, 2048), refs, seed=123)
         self.assertEqual(img_seed, 123)
+        self.assertEqual(g_img[N_IMG_ENC]["class_type"], "MiniMaxH3ImageConditioning")
         self.assertEqual(g_img[N_IMG_ENC]["inputs"]["images.image_1"], ["ir1", 0])
         self.assertEqual(g_img[N_IMG_ENC]["inputs"]["images.image_2"], ["ir2", 0])
+        self.assertEqual(g_img[N_IMG_SAMPLER]["class_type"], "KSampler")
+        self.assertEqual(g_img[N_IMG_SAMPLER]["inputs"]["steps"], 6)
+        self.assertEqual(g_img[N_IMG_SAMPLER]["inputs"]["cfg"], 1.0)
+        self.assertEqual(g_img[N_IMG_SAMPLER]["inputs"]["sampler_name"], "euler")
+        self.assertEqual(g_img[N_IMG_SAMPLER]["inputs"]["scheduler"], "simple")
+        self.assertEqual(g_img["iu"]["inputs"]["unet_name"], cfg["h3_image"]["unet"])
+        self.assertEqual(g_img["il"]["inputs"]["clip_name"], cfg["h3_image"]["clip"])
+        self.assertEqual(g_img["iv"]["inputs"]["vae_name"], cfg["h3_image"]["vae"])
         self.assertIsNone(check_image_wiring({"prompt": [0, "pid", g_img]}, ["img1.png", "img2.png"]))
         self.assertIsNotNone(check_image_wiring({"prompt": [0, "pid", g_img]}, ["img1.png", "wrong.png"]))
+        # 16 references allowed, 17 rejected
+        many = [{"remote_name": f"r{i}.png"} for i in range(16)]
+        g_16, _ = build_h3_image_workflow(cfg, "Combine refs", (1344, 1344), many, seed=1)
+        self.assertEqual(g_16[N_IMG_ENC]["inputs"]["images.image_16"], ["ir16", 0])
+        with self.assertRaises(ValueError):
+            build_h3_image_workflow(cfg, "Too many", (1344, 1344), many + [{"remote_name": "r17.png"}], seed=1)
 
     def test_mentions_and_normalize_base(self) -> None:
         from h3_studio.rewriter import normalize_base, replace_mentions

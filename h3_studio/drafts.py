@@ -295,7 +295,7 @@ def _creative(rw: dict, req: dict) -> dict:
             raise ValueError("请选择视频模式。")
         tagged, images = jobs.resolve_image_inputs(req)
         refs, task = {"image": images}, "image"
-        data.update(engine=req.get("engine", "ph3"), edit=bool(images))
+        data.update(engine=req.get("engine", "h3_image"), edit=bool(images))
     else:
         seconds = req.get("seconds", 10)
         if type(seconds) not in (float, int) or not 4 <= seconds <= config.MAX_VIDEO_SECONDS:

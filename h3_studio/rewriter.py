@@ -1,4 +1,4 @@
-"""Gemini and OpenAI-compatible prompt rewriting for H3, P-H3-Image and Stable Diffusion."""
+"""Gemini and OpenAI-compatible prompt rewriting for H3, MiniMax-H3-Image and Stable Diffusion."""
 from __future__ import annotations
 
 import base64
@@ -756,7 +756,7 @@ def _call_image_rewriter(
 def rewrite_image_prompt(cfg: dict[str, Any], tagged_text: str, refs: list[dict[str, Any]]) -> dict[str, Any]:
     rw = cfg["rewriter"]
     side = int(rw.get("image_side", 768))
-    spec = (GUIDES_DIR / "p_h3_image_spec.txt").read_text(encoding="utf-8")
+    spec = (GUIDES_DIR / "h3_image_spec.txt").read_text(encoding="utf-8")
     system = spec + "\n\nReturn only the final rewritten prompt as plain text."
     parts: list[tuple[str, Any]] = [("text", f"User input: {tagged_text}\nNumber of input images: {len(refs)}")]
     for idx, item in enumerate(refs, start=1):
@@ -769,7 +769,12 @@ def rewrite_image_prompt(cfg: dict[str, Any], tagged_text: str, refs: list[dict[
     if m:
         try:
             parsed = json.loads(m.group(0))
-            out = str(parsed.get("rewritten_prompt") or parsed.get("prompt") or out).strip()
+            out = str(
+                parsed.get("expanded_caption")
+                or parsed.get("rewritten_prompt")
+                or parsed.get("prompt")
+                or out
+            ).strip()
         except ValueError:
             pass
     result["prompt"] = out

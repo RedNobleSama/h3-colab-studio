@@ -258,6 +258,99 @@ class TestResilienceAndCloudRunner(StudioTestCase):
             self.assertEqual(fin["remote_output"]["filename"], "h3_cloud_series_track01.mp4")
             transfer.assert_called_once()
 
+    def test_start_tunnel_uses_http2_and_retries_after_quick_tunnel_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "cloudflared"
+            binary.write_bytes(b"fake")
+            binary.chmod(0o755)
+            cmds = []
+
+            def fake_popen(cmd, *, env, stdout, stderr):
+                cmds.append(cmd)
+                proc = Mock()
+                if len(cmds) == 1:
+                    stdout.write("ERR failed to request quick Tunnel: 429 Too Many Requests\n")
+                    stdout.flush()
+                    proc.poll.return_value = 1
+                else:
+                    stdout.write("INF | https://recovered-h3.trycloudflare.com |\n")
+                    stdout.flush()
+                    proc.poll.return_value = None
+                return proc
+
+            logs = []
+
+            def fake_ntf(*args, **kwargs):
+                p = root / f"tunnel-{len(logs)}.log"
+                p.write_text("", encoding="utf-8")
+                logs.append(p)
+                ctx = Mock()
+                ctx.__enter__ = Mock(return_value=SimpleNamespace(name=str(p)))
+                ctx.__exit__ = Mock(return_value=False)
+                return ctx
+
+            scope = {"_H3_TUNNEL_BIN": str(binary)}
+            with patch("subprocess.Popen", side_effect=fake_popen), \
+                    patch("time.sleep"), \
+                    patch("tempfile.NamedTemporaryFile", side_effect=fake_ntf), \
+                    patch("colab.reconnect.start_tunnel_watchdog"), \
+                    patch.object(Path, "replace", lambda self, target: self):
+                reconnect.start_tunnel(scope)
+
+            self.assertEqual(len(cmds), 2)
+            self.assertIn("--protocol", cmds[0])
+            self.assertIn("http2", cmds[0])
+            self.assertEqual(scope["tunnel_url"], "https://recovered-h3.trycloudflare.com")
+
+    def test_start_tunnel_failure_includes_redacted_summary_and_repairs_broken_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "cloudflared"
+            binary.write_bytes(b"corrupt")
+            calls = []
+
+            def fake_popen(cmd, *, env, stdout, stderr):
+                calls.append(cmd)
+                if len(calls) == 1:
+                    raise OSError(8, "Exec format error")
+                stdout.write("ERR failed to request quick Tunnel: 429 Too Many Requests https://spoof.invalid/x\n")
+                stdout.flush()
+                proc = Mock()
+                proc.poll.return_value = 1
+                return proc
+
+            def fake_run(cmd, **kw):
+                if cmd[0] == "wget":
+                    Path(cmd[3]).write_bytes(b"repaired")
+
+            logs = []
+
+            def fake_ntf(*args, **kwargs):
+                p = root / f"fail-{len(logs)}.log"
+                p.write_text("", encoding="utf-8")
+                logs.append(p)
+                ctx = Mock()
+                ctx.__enter__ = Mock(return_value=SimpleNamespace(name=str(p)))
+                ctx.__exit__ = Mock(return_value=False)
+                return ctx
+
+            scope = {"_H3_TUNNEL_BIN": str(binary)}
+            with patch("subprocess.Popen", side_effect=fake_popen), \
+                    patch("subprocess.run", side_effect=fake_run) as run_mock, \
+                    patch("time.sleep"), \
+                    patch("tempfile.NamedTemporaryFile", side_effect=fake_ntf), \
+                    patch.object(Path, "replace", lambda self, target: self):
+                with self.assertRaises(RuntimeError) as raised:
+                    reconnect.start_tunnel(scope)
+
+            msg = str(raised.exception)
+            self.assertIn("未能获取新的 Cloudflare 地址", msg)
+            self.assertIn("429 Too Many Requests", msg)
+            self.assertIn("进程退出码：1", msg)
+            self.assertNotIn("https://spoof.invalid/x", msg)
+            self.assertTrue(any(c.args[0][0] == "wget" for c in run_mock.call_args_list))
+
 
 if __name__ == "__main__":
     unittest.main()

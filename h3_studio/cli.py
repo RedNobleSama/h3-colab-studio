@@ -186,7 +186,7 @@ def _read_segment_prompts(path: str, count: int) -> list[str]:
 
 
 def _image_engine(args: argparse.Namespace) -> str:
-    engine = args.engine or "ph3"
+    engine = args.engine or "h3_image"
     if engine in sd.SD_ENGINES and args.image:
         if len(args.image) > 1:
             raise ValueError("Stable Diffusion 图生图仅支持一张 --image 输入图。")
@@ -588,14 +588,14 @@ def _cmd_video(args: argparse.Namespace) -> int:
 
 def _cmd_image(args: argparse.Namespace) -> int:
     engine = _image_engine(args)
-    label = sd.LABELS.get(engine, "P-H3-Image")
+    label = sd.LABELS.get(engine, "MiniMax-H3-Image")
     req: dict[str, Any] = {"mode": "image", "engine": engine, "aspect": args.aspect, "seed": args.seed}
     sd_keys = ("checkpoint", "negative_prompt", "steps", "cfg", "denoise", "lora_name", "lora_strength",
                "style_lora_name", "style_lora_strength")
     params = {key: getattr(args, key) for key in sd_keys if getattr(args, key) is not None}
     if engine in sd.SD_ENGINES:
         if args.size is not None:
-            raise ValueError("--size 仅适用于 P-H3-Image，SD 自动按模型和 --aspect 选择尺寸。")
+            raise ValueError("--size 仅适用于 MiniMax-H3-Image，SD 自动按模型和 --aspect 选择尺寸。")
         req.update(params)
         sd.options(req, has_image=bool(args.image))
     else:
@@ -916,7 +916,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s_rw = sub.add_parser("rewrite", help="使用外部 LLM API 生成或改写提示词")
     s_rw.add_argument("--mode", choices=["ref", "frames", "text", "image"], default="ref")
-    s_rw.add_argument("--engine", choices=("ph3", *sd.SD_ENGINES), help="--mode image 的生图引擎（默认 ph3）")
+    s_rw.add_argument("--engine", choices=("h3_image", *sd.SD_ENGINES), help="--mode image 的生图引擎（默认 h3_image）")
     s_rw.add_argument("--prompt", default="")
     s_rw.add_argument("--prompt-file")
     s_rw.add_argument("--from-scratch", action="store_true", help="允许描述留空，由配置的 AI 根据可选参考素材从零构思")
@@ -996,15 +996,15 @@ def build_parser() -> argparse.ArgumentParser:
     s_vid.add_argument("--timeout-min", type=_timeout_minutes, help="总等待时间（分钟，默认每段 40 分钟）")
     s_vid.set_defaults(func=_cmd_video)
 
-    s_img = sub.add_parser("image", help="在 Colab 上使用 P-H3-Image 或 Stable Diffusion 生图或编辑图片")
+    s_img = sub.add_parser("image", help="在 Colab 上使用 MiniMax-H3-Image 或 Stable Diffusion 生图或编辑图片")
     s_img.add_argument("--url", help="Colab trycloudflare 地址")
-    s_img.add_argument("--engine", choices=("ph3", *sd.SD_ENGINES), default="ph3", help="生图引擎（默认 ph3）")
+    s_img.add_argument("--engine", choices=("h3_image", *sd.SD_ENGINES), default="h3_image", help="生图引擎（默认 h3_image）")
     s_img.add_argument("--prompt", default="")
     s_img.add_argument("--prompt-file")
     s_img.add_argument("--rewrite", action="store_true", help="先用 Gemini/OpenAI 为所选引擎改写提示词")
-    s_img.add_argument("--image", action="append", help="待编辑图片（SD 限一张，P-H3 最多 8 张且第 1 张为主图）")
+    s_img.add_argument("--image", action="append", help="待编辑图片（SD 限一张，MiniMax-H3-Image 最多 16 张且第 1 张为主图）")
     s_img.add_argument("--aspect", default="auto", choices=["auto", "16:9", "9:16", "1:1", "4:3", "3:4", "21:9"])
-    s_img.add_argument("--size", choices=["1K", "1.3K", "1.6K", "2K", "2.7K"], help="仅 P-H3-Image（默认 1.3K）")
+    s_img.add_argument("--size", choices=["1K", "1.3K", "1.6K", "2K", "2.7K", "4K"], help="仅 MiniMax-H3-Image（默认 1.3K）")
     s_img.add_argument("--seed", type=int, default=-1)
     s_img.add_argument("--out", help="另存为指定 png 路径")
     s_img.add_argument("--timeout-min", type=_timeout_minutes, default=20)

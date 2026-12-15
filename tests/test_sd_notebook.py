@@ -40,9 +40,11 @@ class TestSDNotebook(unittest.TestCase):
         path.write_bytes(b"?" * len(path.name) if path.name in self.corrupt else path.name.encode())
         return str(path)
 
-    def install(self, profile="自定义", **flags):
+    def install(self, profile="自定义", quant=None, **flags):
         source = build_notebook.CELLS[2]["source"].replace("/content", self.root.as_posix())
         source = source.replace('MODEL_PROFILE = "自定义"', f'MODEL_PROFILE = "{profile}"')
+        if quant is not None:
+            source = source.replace('H3_IMAGE_QUANT = "w4a8"', f'H3_IMAGE_QUANT = "{quant}"')
         for flag, enabled in flags.items():
             source = source.replace(f"{flag} = {not enabled} ", f"{flag} = {enabled} ")
         for name, (size, digest) in CHECKPOINTS.items():
@@ -158,3 +160,25 @@ class TestSDNotebook(unittest.TestCase):
             self.assertEqual(request.call_args.args[0], "http://127.0.0.1:8188/object_info/CheckpointLoaderSimple")
             self.assertEqual(state["checkpoints"], [XL])
             self.assertIn("未识别到 " + V15, output.getvalue())
+
+    def test_h3_image_standalone_profile_and_quant_selection(self):
+        standalone = self.install("只生图 · H3 Image")
+        self.assertEqual(
+            standalone["MODEL_LIST"],
+            [
+                ("Comfy-Org/MiniMax-H3-Image", "diffusion_models/minimax_h3_image_pruned_w4a8.safetensors", "diffusion_models"),
+                ("Comfy-Org/MiniMax-H3-Image", "vae/minimax_h3_image_vae_fp16.safetensors", "vae"),
+                ("Comfy-Org/MiniMax-H3-Image", "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors", "text_encoders"),
+            ],
+        )
+        self.downloads.clear()
+        int8 = self.install("只生图 · H3 Image", quant="int8_convrot")
+        self.assertEqual(
+            int8["MODEL_LIST"][0],
+            ("Comfy-Org/MiniMax-H3-Image", "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors", "diffusion_models"),
+        )
+        # Reuses VAE and text encoder, only downloads the new int8_convrot UNET.
+        self.assertEqual(
+            self.downloads,
+            [("Comfy-Org/MiniMax-H3-Image", "diffusion_models/minimax_h3_image_pruned_int8_convrot.safetensors")],
+        )

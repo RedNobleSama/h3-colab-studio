@@ -72,7 +72,7 @@ class TestSDRewriter(StudioTestCase):
         self.assertEqual(rewriter.strip_sd_references(original), original)
 
     def test_bad_input_rejected_locally(self):
-        for prompt, refs, engine in (("tag", self.refs * 2, "sdxl"), ("tag", [], "ph3"),
+        for prompt, refs, engine in (("tag", self.refs * 2, "sdxl"), ("tag", [], "h3_image"),
                                      ("<Picture 1>", self.refs, "sd15"),
                                      ("tag", [{"local_path": str(self.data_dir / "missing")}], "sd15")):
             with self.subTest(prompt=prompt, refs=refs, engine=engine), self.assertRaises(ValueError):
@@ -85,9 +85,9 @@ class TestSDRewriter(StudioTestCase):
                 self.http.return_value = {"candidates": [{"content": {"parts": [{"text": text}]}}]}
                 rewriter.rewrite_sd_prompt(self.cfg, "下雪", [], "sdxl")
 
-    def test_ph3_preserves_numbered_picture_edits(self):
+    def test_h3_image_preserves_numbered_picture_edits(self):
         self.rw["provider"] = "openai"
-        text = '{"rewritten_prompt":"Make <Picture 1> warmer."}'
+        text = '{"expanded_caption":"Make <Picture 1> warmer."}'
         self.http.return_value = {"choices": [{"message": {"content": text}}]}
         result = rewriter.rewrite_image_prompt(self.cfg, "<Picture 1> 暖色", self.refs)
         self.assertEqual(result["task"], "Edit")

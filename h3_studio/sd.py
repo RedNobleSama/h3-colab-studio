@@ -6,7 +6,7 @@ import math
 from functools import lru_cache
 from typing import Any
 
-from .config import DEFAULT_CONFIG, TEMPLATES_DIR
+from .config import TEMPLATES_DIR
 
 DEFAULT_CHECKPOINTS = {
     "sdxl": "sd_xl_base_1.0.safetensors",
@@ -57,7 +57,7 @@ def valid_checkpoint(name: Any) -> bool:
 def _h3_adapters() -> set[str]:
     graph = json.loads((TEMPLATES_DIR / "wf_enhanced.json").read_text(encoding="utf-8"))
     names = {node["inputs"]["lora_name"] for node in graph.values() if "lora_name" in node.get("inputs", {})}
-    names.add(DEFAULT_CONFIG["ph3"]["lora"])
+    names.add("p-h3-image_lora_bf16.safetensors")
     return names
 
 

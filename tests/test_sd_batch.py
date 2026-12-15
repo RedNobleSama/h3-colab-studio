@@ -43,7 +43,7 @@ class TestSDBatch(StudioTestCase):
             conn.close()
 
     def test_single_response_is_unchanged(self):
-        for params in ({}, {"count": 1}, {"engine": "ph3", "count": 1}):
+        for params in ({}, {"count": 1}, {"engine": "h3_image", "count": 1}):
             with self.subTest(params=params):
                 body = self.generate(**params)
                 self.assertEqual(set(body), {"ok", "job"})
@@ -96,7 +96,7 @@ class TestSDBatch(StudioTestCase):
         Image.new("RGB", (32, 64), "teal").save(source)
         item = jobs.add_asset_file(source)
         params = dict(count=2, compare_loras=True, lora_name=primary, style_lora_name=style, tray=[item["id"]])
-        for delta in [dict(compare_loras=1), dict(count=1), dict(count=3), dict(engine="ph3"),
+        for delta in [dict(compare_loras=1), dict(count=1), dict(count=3), dict(engine="h3_image"),
                       dict(style_lora_name=primary), dict(lora_name=""), dict(style_lora_name="sd15/x.safetensors"),
                       dict(style_lora_name="../ink.safetensors"), dict(style_lora_strength=2.1),
                       dict(style_lora_strength=True), dict(style_lora_strength=0), dict(seed=2**53),
@@ -114,7 +114,7 @@ class TestSDBatch(StudioTestCase):
             for seed in (-2, 2**53, None, True, 1.5, "1"):
                 with self.subTest(seed=seed):
                     self.generate(expected=400, seed=seed, count=2)
-            self.generate(expected=400, count=2, engine="ph3")
+            self.generate(expected=400, count=2, engine="h3_image")
             remote.assert_not_called()
         self.assertEqual(jobs.list_jobs(), [])
 

@@ -19,7 +19,7 @@ class TestPersistentModels(unittest.TestCase):
         self.content = self.local.name.encode()
 
     def install(self, **kwargs):
-        flags = {"INSTALL_H3": False, "USE_DRIVE_CACHE": True, "DRIVE_DIRECT": True}
+        flags = {"INSTALL_H3": False, "INSTALL_IMAGE": False, "USE_DRIVE_CACHE": True, "DRIVE_DIRECT": True}
         return self.fx.install(**{**flags, **kwargs})
 
     def test_direct_first_install_warm_reuse_and_force_verify(self):

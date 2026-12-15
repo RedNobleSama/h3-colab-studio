@@ -18,7 +18,7 @@ globalThis.studioProjects = (() => {
     prompts[promptContext] = {text: $("finalPromptInput").value, source: state.rewriteSource};
     const values = Object.fromEntries(fields.map(key => [key, $(key).value]));
     if ($("actionNotes").value) values.actionNotes = $("actionNotes").value;
-    if (values.imgEngineInput === "ph3" || !values.sdLora) values.sdStyleLora = "";
+    if (values.imgEngineInput === "h3_image" || !values.sdLora) values.sdStyleLora = "";
     return {
       version: 1, mode: state.mode, media, prompts,
       values,

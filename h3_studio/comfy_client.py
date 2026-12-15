@@ -24,8 +24,8 @@ from typing import Any
 from . import USER_AGENT, enhance_graph, sd, transfers
 from .config import checked_worker_token, load_config, normalize_url, worker_token
 from .workflows import (
-    N_IMG_SAMPLER, build_enhanced_video_workflow, build_lite_video_workflow,
-    build_ph3_image_workflow, build_sd_image_workflow,
+    N_IMG_SAMPLER, build_enhanced_video_workflow, build_h3_image_workflow,
+    build_lite_video_workflow, build_sd_image_workflow,
 )
 
 SAMPLER_NODES = {"397", "54", N_IMG_SAMPLER, "train", "enhance"}
@@ -191,6 +191,26 @@ def _missing_items(catalog: dict[str, Any], graph: dict[str, Any]) -> list[str]:
     return sorted(missing)
 
 
+def _resolve_h3_image_models(catalog: dict[str, Any], cfg: dict[str, Any]) -> tuple[str, str]:
+    """Select the installed MiniMax-H3-Image UNET and CLIP weights (e.g. w4a8 or int8_convrot)."""
+    h3i = cfg["h3_image"]
+    unet_choices = set(_model_choices(catalog.get("UNETLoader") or {}, "unet_name"))
+    clip_choices = set(_model_choices(catalog.get("CLIPLoader") or {}, "clip_name"))
+    unet = h3i["unet"]
+    if unet not in unet_choices:
+        for cand in h3i.get("unet_candidates") or ():
+            if cand in unet_choices:
+                unet = cand
+                break
+    clip = h3i["clip"]
+    if clip not in clip_choices:
+        for cand in h3i.get("clip_candidates") or ():
+            if cand in clip_choices:
+                clip = cand
+                break
+    return unet, clip
+
+
 def _capabilities(catalog: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     """Compare the default workflows against ComfyUI's installed nodes and model choices."""
     size = (960, 544)
@@ -200,7 +220,10 @@ def _capabilities(catalog: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any
     motion, *_ = build_enhanced_video_workflow(
         cfg, "", "Ref2VA", {"image": [ref]}, seconds=10, size=size, seed=0, extend_tail_remote="tail.mp4"
     )
-    ph3, _ = build_ph3_image_workflow(cfg, "", (1024, 1024), [ref], seed=0)
+    h3_unet, h3_clip = _resolve_h3_image_models(catalog, cfg)
+    h3_img, _ = build_h3_image_workflow(
+        cfg, "", (1024, 1024), [ref], seed=0, unet_name=h3_unet, clip_name=h3_clip
+    )
     checkpoints = _sd_checkpoints(catalog)
     options = sd.options({"engine": "sdxl"}, has_image=True)
     sd_graph, _ = build_sd_image_workflow("", (1024, 1024), options, source_image="frame.png", seed=0)
@@ -209,15 +232,17 @@ def _capabilities(catalog: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any
     # The core badge represents shared video weights, not Lite-only sampler nodes.
     core = {key: node for key, node in lite.items() if node["class_type"] in {"UNETLoader", "VAELoader", "CLIPLoader"}}
     graphs = {"core_h3": core, "lite": lite, "enhanced": enhanced, "motion_context": motion,
-              "ph3_image": ph3, "sd_image": sd_graph}
+              "h3_image": h3_img, "sd_image": sd_graph}
     missing = {name: _missing_items(catalog, graph) for name, graph in graphs.items()}
     missing["end_guide"] = [] if "MiniMaxH3AddGuide" in catalog else ["MiniMaxH3AddGuide"]
     missing.update(enhance_graph.missing_features(catalog))
     for engine, filename in sd.DEFAULT_CHECKPOINTS.items():
         missing[engine] = [*missing["sd_image"], *([] if filename in checkpoints else [filename])]
     node_names = {node["class_type"] for graph in graphs.values() for node in graph.values()}
+    unet_choices = set(_model_choices(catalog.get("UNETLoader") or {}, "unet_name"))
     return {
         **{name: not entries for name, entries in missing.items()},
+        "h3_image_unet": h3_unet if h3_unet in unet_choices else "",
         "sd_checkpoints": checkpoints,
         "sd_loras": _sd_loras(catalog),
         "missing": missing,
@@ -230,6 +255,7 @@ class ComfyClient:
 
     def __init__(self) -> None:
         self._upload_cache: dict[tuple[str, str], tuple[int, int, str]] = {}
+        self._h3_image_models: dict[str, tuple[str, str]] = {}
         self._lock = threading.Lock()
 
     def _require_url(self, url: str) -> str:
@@ -288,7 +314,7 @@ class ComfyClient:
             raise ComfyError(f"无法连接 Colab ComfyUI（{base}）：{exc.reason}") from exc
 
     def check_connection(self, url: str, *, token: str | None = None) -> dict[str, Any]:
-        """Verify reachability, GPU VRAM, and installed H3 enhanced / P-H3-Image capabilities."""
+        """Verify reachability, GPU VRAM, and installed H3 enhanced / MiniMax-H3-Image capabilities."""
         base = self._require_url(url)
         t0 = time.time()
         token = worker_token(base) if token is None else checked_worker_token(base, token)
@@ -302,7 +328,10 @@ class ComfyClient:
         catalog = self.request_json(base, "/object_info", timeout=30, token=token)
         if not isinstance(catalog, dict) or not catalog:
             raise ComfyError("无法读取 ComfyUI 节点清单，请检查算力地址。")
-        capabilities = _capabilities(catalog, load_config())
+        cfg = load_config()
+        capabilities = _capabilities(catalog, cfg)
+        with self._lock:
+            self._h3_image_models[base] = _resolve_h3_image_models(catalog, cfg)
 
         queue_info = {}
         queue_error = "任务队列 · 队列格式异常，请确认地址指向 ComfyUI。"
@@ -354,6 +383,29 @@ class ComfyClient:
         if missing:
             raise ComfyError("分段或续拍所需的节点或模型未就绪，尚未提交本段。请检查 Colab 增强套件。缺少 "
                              + "、".join(sorted(missing)[:10]))
+
+    def resolve_h3_image_models(self, url: str, cfg: dict[str, Any], *, probe: bool = False) -> tuple[str, str]:
+        """Pick the installed MiniMax-H3-Image UNET/CLIP variant on the worker (e.g. w4a8 vs int8_convrot)."""
+        base = self._require_url(url)
+        with self._lock:
+            cached = self._h3_image_models.get(base)
+        if cached:
+            return cached
+        if not probe:
+            return cfg["h3_image"]["unet"], cfg["h3_image"]["clip"]
+        catalog: dict[str, Any] = {}
+        for node_type in ("UNETLoader", "CLIPLoader"):
+            try:
+                info = self.request_json(base, f"/object_info/{node_type}", timeout=15)
+            except (ComfyError, OSError, ValueError):
+                continue
+            if isinstance(info, dict) and isinstance(info.get(node_type), dict):
+                catalog[node_type] = info[node_type]
+        resolved = _resolve_h3_image_models(catalog, cfg)
+        if catalog:
+            with self._lock:
+                self._h3_image_models[base] = resolved
+        return resolved
 
     def ensure_sd_checkpoint(self, url: str, checkpoint: str) -> None:
         """Check the selected worker before transmitting an img2img source."""

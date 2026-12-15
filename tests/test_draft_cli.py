@@ -118,7 +118,7 @@ class TestDraftCLI(StudioTestCase):
 
     def test_pair_rejects_non_sd_and_incompatible_media_before_import(self):
         with patch.object(cli, "add_asset_file") as add:
-            for options in ((), ("--mode", "image"), ("--mode", "image", "--engine", "ph3"),
+            for options in ((), ("--mode", "image"), ("--mode", "image", "--engine", "h3_image"),
                             ("--mode", "text", "--engine", "sdxl"),
                             ("--mode", "image", "--engine", "sdxl", "--segmented"),
                             ("--mode", "image", "--engine", "sd15", "--audio", "a.wav")):

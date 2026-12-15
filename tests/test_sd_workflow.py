@@ -53,7 +53,7 @@ class TestSDWorkflow(StudioTestCase):
             caps = _capabilities(catalog(models, combo=combo), cfg)
             self.assertTrue(caps["sdxl"] and caps["sd15"] and caps["sd_image"])
             self.assertCountEqual(caps["sd_checkpoints"], MODELS)
-            self.assertFalse(caps["ph3_image"])
+            self.assertFalse(caps["h3_image"])
         custom = catalog([CUSTOM])
         caps = _capabilities(custom, cfg)
         self.assertTrue(caps["sd_image"])

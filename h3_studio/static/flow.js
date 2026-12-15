@@ -179,7 +179,7 @@ globalThis.studioFlow = (() => {
     if (payload.segmented && activeSeries > 0) {
       warnings.push(`当前已有 ${activeSeries} 条长视频正在排队或执行，建议等其完成或先存节点暂停后再提交，避免断线波及多条任务。`);
     }
-    const missing = isImage ? (payload.engine === "ph3" ? "ph3_image" : "sd_image") : payload.engine;
+    const missing = isImage ? (payload.engine === "h3_image" ? "h3_image" : "sd_image") : payload.engine;
     if (caps?.[missing] === false) warnings.push("算力端未检测到 " + engine + " 所需的模型或节点。" +
       (caps.missing?.[missing] || []).slice(0, 4).join("、"));
     $("planWarning").textContent = warnings.join(" ");

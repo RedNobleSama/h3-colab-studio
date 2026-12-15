@@ -78,7 +78,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--generate", action="store_true", help="实际消耗 GPU，生成并保存一张 SD 图片和一段 4 秒 480p H3 视频")
     parser.add_argument("--long-take", action="store_true", help="配合 --generate 改为 30 秒连续镜头，3 段，异常时暂停")
     parser.add_argument("--auto-direct", action="store_true", help="配合 --generate --long-take 同意将相邻分镜、连续性要求和结尾 3 帧发送给改写服务，可能计费")
-    parser.add_argument("--require", choices=("sdxl", "sd15", "sd_image", "ph3_image", "lite", "enhanced",
+    parser.add_argument("--require", choices=("sdxl", "sd15", "sd_image", "h3_image", "lite", "enhanced",
                                               "motion_context", "seedvr2", "rife", "latentsync"), action="append", default=[],
                         help="要求可用的工作流（可重复指定）")
     args = parser.parse_args(argv)

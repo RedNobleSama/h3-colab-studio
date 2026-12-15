@@ -8,7 +8,7 @@
 
 基于 [dseditor/minimax-h3-colab](https://github.com/dseditor/minimax-h3-colab) 重构的 **「本地 Web 控制台 + CLI + Google Colab GPU 算力后端」** 项目：
 
-- **算力在 Colab**。在 Google Colab（推荐 L4 GPU）运行一个 ComfyUI 实例。MiniMax H3 视频、P-H3-Image 生图/修图、Stable Diffusion XL 和 SD 1.5 生图及[人物 LoRA 训练](#训练专属人物-lora)共用一个 Cloudflare 地址和一条任务队列，按顺序使用 GPU。
+- **算力在 Colab**。在 Google Colab（推荐 L4 GPU）运行一个 ComfyUI 实例。MiniMax H3 视频、MiniMax-H3-Image 生图/修图、Stable Diffusion XL 和 SD 1.5 生图及[人物 LoRA 训练](#训练专属人物-lora)共用一个 Cloudflare 地址和一条任务队列，按顺序使用 GPU。
 - **[多主角拍摄](#分配戏份动作和对白)**。用 SD 成图或素材库里的图片选出 1–3 位人物，按人安排外观、动作和台词。可让 AI 分配戏份，拍后可[对照人物主图](#核对人物与动作对象)检查角色互换与交接方向。
 - **[动作与物体](#动作与物体)**。拍前核对操作顺序、接触和落点，拍后可[复核实际画面](#复核动作)。也可让 AI [自动检查动作并重拍](#自动检查动作并重拍)，只重做有问题的镜头。
 - **[连续长镜头与 AI 导演](#连续长镜头与-ai-导演)**。让各段共享人物和镜头要求，按需启用剪辑点看图续写。已完成的长视频可以[只重拍一段](#审核方式和重拍)，保留前后镜头，审核后在本机拼接新版。
@@ -44,7 +44,7 @@ h3-colab-studio/
 │   ├── config.py                  # 配置与密钥分离存储（data/secrets.json）
 │   ├── media.py                   # ffmpeg / ffprobe 媒体解析、缩略图、尾帧提取与拼接
 │   ├── comfy_client.py            # 远程 ComfyUI HTTP + WSS 客户端与上传去重缓存
-│   ├── workflows.py               # H3 视频、P-H3-Image 与 Stable Diffusion 工作流
+│   ├── workflows.py               # H3 视频、MiniMax-H3-Image 与 Stable Diffusion 工作流
 │   ├── sd.py                      # SD 模型选择、画幅和采样参数校验
 │   ├── training.py                # SD 人物 LoRA 训练参数、节点检查与工作流
 │   ├── lora_jobs.py               # 选图预处理、训练任务、权重下载校验和重装
@@ -86,7 +86,7 @@ h3-colab-studio/
 │   ├── cli.py                     # 命令行入口
 │   ├── static/                    # 本地 Web Studio 前端（HTML/CSS/JS）
 │   ├── templates/wf_enhanced.json # H3 增强工作流模板
-│   └── guides/p_h3_image_spec.txt # P-H3-Image 提示词改写规范
+│   └── guides/h3_image_spec.txt   # MiniMax-H3-Image 提示词改写规范
 ├── tests/                         # 单元测试与工作流验证
 ├── h3                             # 快捷启动脚本
 └── pyproject.toml
@@ -111,6 +111,7 @@ h3-colab-studio/
 
 | 目标 | 预设 | 本次准备 |
 | --- | --- | --- |
+| 只用官方 H3 生图/修图 | 只生图 · H3 Image | MiniMax-H3-Image（w4a8）+ 共享文本编码器 + VAE，约 30 GB |
 | 先画人物，选定后在同一实例拍片 | SDXL 人物到 H3 视频 | SDXL、H3 和增强套件，约 57 GB |
 | 只准备人物图 | 只生图 · SDXL | SDXL，约 7 GB |
 | 已有人物或只做视频 | 仅 H3 增强视频 | H3 和增强套件，约 50 GB |
@@ -144,7 +145,7 @@ h3-colab-studio/
 - 在任务卡点击 **「存节点 · 本段后暂停」** 或 **「保存节点并暂停」**，会将当前进度快照保存到本机 `data/checkpoints/`，已下载分段全部保留，随时可在新算力端续跑（单次生图/视频任务同样支持换地址重新生成）。
 - 更换 Colab 实例并完成「连接检测」后，可在连接弹窗直接点 **「恢复断线任务」**：先零算力扫描远端队列、历史与 `MyDrive/h3-colab/outputs` 成品备份，未找到成品的任务再按断点批量续跑。
 
-默认的 H3 核心、增强套件、P-H3 和 SDXL 权重约 **67 GB**，环境归档、额外模型和备份另占空间。只做 SDXL 生图可取消 `INSTALL_H3`，权重约 7 GB。只用 SDXL 生图接 H3 视频、用不到 P-H3 时，可取消 `INSTALL_IMAGE`，节省约 10 GB。首次缓存仍需实例磁盘临时存放下载中的单个模型。
+默认的 H3 核心、增强套件、MiniMax-H3-Image（w4a8，复用 H3 文本编码器）和 SDXL 权重约 **71 GB**，环境归档、额外模型和备份另占空间。只做 SDXL 生图可取消 `INSTALL_H3` 和 `INSTALL_IMAGE`，权重约 7 GB。只用 SDXL 生图接 H3 视频、用不到 H3-Image 时，可取消 `INSTALL_IMAGE`，节省约 14 GB。首次缓存仍需实例磁盘临时存放下载中的单个模型。
 
 | 运行场景 | 启动时的行为 |
 | --- | --- |
@@ -225,11 +226,11 @@ python3 -m pip install -e .  # 首次使用时安装依赖
 
 | 图片引擎 | Colab 第 ② 步 | 额外下载 | 适用场景 |
 |---|---|---|---|
-| P-H3 Image | `INSTALL_IMAGE` 默认开启 | 约 10 GB | 默认图片引擎，可使用最多 8 张参考图 |
+| MiniMax H3 Image | `INSTALL_IMAGE` 默认开启（可选 `w4a8` / `int8_convrot`） | 约 14 GB（复用 H3 文本编码器）或 30 GB（独立安装） | 默认图片引擎，6 步出图、支持最高 4K 与最多 16 张参考图 |
 | SDXL 1.0 Base | `INSTALL_SDXL` 默认开启 | [6.94 GB](https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/blob/main/sd_xl_base_1.0.safetensors) | 文生图或单图图生图，方形 1024×1024 |
 | SD 1.5 | `INSTALL_SD15` 按需开启 | [4.27 GB，社区镜像](https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5/blob/main/v1-5-pruned-emaonly.safetensors) | 文生图或单图图生图，方形 512×512 |
 
-1. 在本地控制台点 **连接检测**。在「参考视频」的空素材槽点 **用 SD 生成人物图**，或在「生图 / 修图」选择 **SDXL 1.0** 或 **SD 1.5**。只需要 SD 和 H3 视频时，可在 Colab 第 ② 步取消勾选 `INSTALL_IMAGE`，省去 P-H3 生图模型。
+1. 在本地控制台点 **连接检测**。在「参考视频」的空素材槽点 **用 SD 生成人物图**，或在「生图 / 修图」选择 **SDXL 1.0** 或 **SD 1.5**。只需要 SD 和 H3 视频时，可在 Colab 第 ② 步取消勾选 `INSTALL_IMAGE`，省去 MiniMax-H3-Image 模型。
 2. 文生图时留空底图。图生图时从素材库选择一张图片，调节降噪强度（0.01–1，默认 0.7），数值越低越接近底图。自动画幅会选择接近底图比例的尺寸，必要时居中裁切。无底图时默认 1:1。
 3. 输入英文正向提示词，或主动使用 **AI 改写为英文**。模型文件、LoRA、采样参数和负面提示词可在 **图片高级设置** 中调整。默认使用 DPM++ 2M、Karras、25 步、CFG 7。选择 **候选图片数量**（默认 1 张，最多 4 张），提交后可在任务卡查看进度、提示词和参数，下载 PNG。
 4. 如果生成了多张，点任一任务的 **对比本组** 查看同组候选，点击图片可看原图。挑一张脸部清晰、单人、背景简洁的图，点 **用作人物参考**。系统会将成品存入本地素材库，切回「参考视频」并将人物固定为 `@图片1`。重复使用同一成品会复用素材。生图和视频的描述、底图和改写草稿分开保留。
@@ -576,7 +577,7 @@ python3 -m pip install -e .  # 首次使用时安装依赖
 
 ## AI 视频增强
 
-**第一次使用**。上传本项目新版 [Colab 笔记本](colab/H3_Colab_Worker.ipynb)，运行 ① 更新 ComfyUI。② 中的三项视频增强默认关闭，按需勾选并运行。等现有队列空闲并下载成品后，勾选 `RESTART_WORKER` 重跑 ③。在工作台填写新地址和口令，点 **连接检测**。仅增强已有视频时可关闭 `INSTALL_H3` 和两个 SD 模型开关。关闭 H3 会一并跳过 SelfLift 套件和 P-H3-Image 的下载，现有文件会保留。
+**第一次使用**。上传本项目新版 [Colab 笔记本](colab/H3_Colab_Worker.ipynb)，运行 ① 更新 ComfyUI。② 中的三项视频增强默认关闭，按需勾选并运行。等现有队列空闲并下载成品后，勾选 `RESTART_WORKER` 重跑 ③。在工作台填写新地址和口令，点 **连接检测**。仅增强已有视频时可关闭 `INSTALL_H3`、`INSTALL_IMAGE` 和两个 SD 模型开关，现有文件会保留。
 
 | ② 的选项 | 用途 | 安装与限制 |
 |---|---|---|
@@ -717,7 +718,7 @@ python3 colab/smoke_worker.py --require seedvr2 --require rife
 ./h3 video --mode frames --first start.png --last end.png \
   --prompt "镜头从日出缓慢过渡到星空。" --rewrite --seconds 10
 
-# 6. P-H3-Image 文生图 / 多图编辑（最多 8 张）
+# 6. MiniMax-H3-Image 文生图 / 多图编辑（最多 16 张，支持 1K–4K）
 ./h3 image --image person.jpg --image jacket.jpg \
   --prompt "让 @图片1 中的人穿上 @图片2 的夹克，站在东京涉谷雨夜街头，保持人物五官和发型不变。" \
   --rewrite --size 2K --out edited.png
@@ -757,7 +758,7 @@ python3 colab/smoke_worker.py --require seedvr2 --require rife
   --prompt "Slowly pan towards the lighthouse as the waves roll in." --out coast.mp4
 ```
 
-`./h3 rewrite --mode image --engine sdxl --prompt "晨雾中的海边灯塔"` 只调用提示词改写服务。省略 `--engine` 时图片命令仍默认使用 P-H3。SD 模式用 `--aspect` 选择画幅，`--size` 仅用于 P-H3。
+`./h3 rewrite --mode image --engine sdxl --prompt "晨雾中的海边灯塔"` 只调用提示词改写服务。省略 `--engine` 时图片命令仍默认使用 `h3_image`（MiniMax-H3-Image）。SD 模式用 `--aspect` 选择画幅，`--size` 仅用于 MiniMax-H3-Image。
 
 命令行用 `--from-scratch` 允许留空描述。以下命令使用已配置的 LLM，可能计费，只输出提示词，不提交 Colab 任务。
 
@@ -931,4 +932,4 @@ python3 colab/smoke_worker.py --generate --long-take --require sdxl --require mo
 ## 致谢与参考
 
 - 参考项目：[dseditor/minimax-h3-colab](https://github.com/dseditor/minimax-h3-colab)
-- 模型与节点：MiniMax H3、`OliviaRossi/Minimax-h3_Singularity-x-10Eros-Max_PRISM`、`Comfy-Org/MiniMax-H3`、`PrunaAI/P-H3-Image-Comfy`、`facok/comfyui-SelfLift`、`T8mars/comfyui-minimax-h3-audio-T8`、`NikoDemon80/ComfyUI-H3-Motion-Context`。
+- 模型与节点：MiniMax H3、`OliviaRossi/Minimax-h3_Singularity-x-10Eros-Max_PRISM`、`Comfy-Org/MiniMax-H3`、`Comfy-Org/MiniMax-H3-Image`、`facok/comfyui-SelfLift`、`T8mars/comfyui-minimax-h3-audio-T8`、`NikoDemon80/ComfyUI-H3-Motion-Context`。

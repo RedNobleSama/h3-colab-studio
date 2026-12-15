@@ -180,7 +180,7 @@ class TestCast(StudioTestCase):
         asset = jobs.save_output_to_library(job["id"])
         self.assertNotIn("sd_recipe", asset)
         profile = jobs.set_character_profile(asset["id"], "旅人", views={"right": "scene"})
-        for fields in (dict(engine="ph3", checkpoint="other.safetensors"), dict(checkpoint="   ")):
+        for fields in (dict(engine="h3_image", checkpoint="other.safetensors"), dict(checkpoint="   ")):
             config.save_json(config.JOBS_PATH, [dict(job, **fields)])
             self.assertEqual(jobs.save_output_to_library(job["id"]), profile)
         job["checkpoint"] = "v1-5-pruned-emaonly.safetensors"

@@ -1,4 +1,4 @@
-"""ComfyUI workflows for MiniMax H3 video, P-H3-Image and Stable Diffusion."""
+"""ComfyUI workflows for MiniMax H3 video, MiniMax-H3-Image and Stable Diffusion."""
 from __future__ import annotations
 
 import json
@@ -34,7 +34,11 @@ IMAGE_SIZES: dict[str, int] = {
     "1.6K": 1664,
     "2K": 2048,
     "2.7K": 2720,
+    "4K": 4096,
 }
+
+DEFAULT_IMAGE_ENGINE = "h3_image"
+H3_IMAGE_MAX_REFS = 16
 
 
 def round32(x: float) -> int:
@@ -398,55 +402,55 @@ def build_lite_video_workflow(
     return wf, actual_seed, int(steps), 0
 
 
-def build_ph3_image_workflow(
+def build_h3_image_workflow(
     cfg: dict[str, Any],
     prompt: str,
     size: tuple[int, int],
     refs: list[dict[str, Any]],
     seed: Any = -1,
+    *,
+    unet_name: str | None = None,
+    clip_name: str | None = None,
 ) -> tuple[dict[str, Any], int]:
-    """Build P-H3-Image workflow (text-to-image or up to 8-image editing on top of H3 PRISM UNET)."""
-    if len(refs) > 8:
-        raise ValueError("P-H3-Image 编辑最多支持 8 张参考图（第 1 张为待编辑主图）。")
-    p = cfg["ph3"]
+    """Build native MiniMax-H3-Image workflow (text-to-image or up to 16-image editing)."""
+    if len(refs) > H3_IMAGE_MAX_REFS:
+        raise ValueError(f"MiniMax-H3-Image 编辑最多支持 {H3_IMAGE_MAX_REFS} 张参考图（第 1 张为待编辑主图）。")
+    h3i = cfg["h3_image"]
     w, h = size
     actual_seed = resolve_seed(seed)
 
     g: dict[str, Any] = {
-        "iu": {"class_type": "UNETLoader", "inputs": {"unet_name": p["unet"], "weight_dtype": "default"}},
-        "ilo": {
-            "class_type": "LoraLoaderBypassModelOnly",
-            "inputs": {"model": ["iu", 0], "lora_name": p["lora"], "strength_model": 1.0},
-        },
-        "ish": {
-            "class_type": "MiniMaxH3SigmaShift",
-            "inputs": {"model": ["ilo", 0], "shift_video": 1.0, "shift_audio": 1.0},
+        "iu": {
+            "class_type": "UNETLoader",
+            "inputs": {"unet_name": unet_name or h3i["unet"], "weight_dtype": "default"},
         },
         "il": {
             "class_type": "CLIPLoader",
-            "inputs": {"clip_name": p["clip"], "type": "minimax", "device": "default"},
+            "inputs": {"clip_name": clip_name or h3i["clip"], "type": "minimax", "device": "default"},
         },
-        "iv": {"class_type": "VAELoader", "inputs": {"vae_name": p["vae"]}},
+        "iv": {"class_type": "VAELoader", "inputs": {"vae_name": h3i["vae"]}},
         N_IMG_ENC: {
-            "class_type": "PH3ImageConditioning",
+            "class_type": "MiniMaxH3ImageConditioning",
             "inputs": {"clip": ["il", 0], "vae": ["iv", 0], "prompt": prompt, "width": w, "height": h},
         },
-        "ig": {"class_type": "BasicGuider", "inputs": {"model": ["ish", 0], "conditioning": [N_IMG_ENC, 0]}},
-        "in": {"class_type": "RandomNoise", "inputs": {"noise_seed": actual_seed}},
-        "is": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
-        "im": {"class_type": "ManualSigmas", "inputs": {"sigmas": p["sigmas"]}},
+        "iz": {"class_type": "ConditioningZeroOut", "inputs": {"conditioning": [N_IMG_ENC, 0]}},
         N_IMG_SAMPLER: {
-            "class_type": "SamplerCustomAdvanced",
+            "class_type": "KSampler",
             "inputs": {
-                "noise": ["in", 0],
-                "guider": ["ig", 0],
-                "sampler": ["is", 0],
-                "sigmas": ["im", 0],
+                "seed": actual_seed,
+                "steps": int(h3i.get("steps", 6)),
+                "cfg": float(h3i.get("cfg", 1.0)),
+                "sampler_name": h3i.get("sampler_name", "euler"),
+                "scheduler": h3i.get("scheduler", "simple"),
+                "denoise": 1.0,
+                "model": ["iu", 0],
+                "positive": [N_IMG_ENC, 0],
+                "negative": ["iz", 0],
                 "latent_image": [N_IMG_ENC, 1],
             },
         },
         "id": {"class_type": "VAEDecode", "inputs": {"samples": [N_IMG_SAMPLER, 0], "vae": ["iv", 0]}},
-        N_IMG_SAVE: {"class_type": "SaveImage", "inputs": {"images": ["id", 0], "filename_prefix": "H3ColabStudio/img"}},
+        N_IMG_SAVE: {"class_type": "SaveImage", "inputs": {"images": ["id", 0], "filename_prefix": "H3ColabStudio/h3img"}},
     }
     for i, item in enumerate(refs, start=1):
         g[f"ir{i}"] = {"class_type": "LoadImage", "inputs": {"image": item["remote_name"]}}
@@ -504,7 +508,7 @@ def build_sd_image_workflow(
     return graph, actual_seed
 
 
-def check_image_wiring(entry: dict[str, Any], remote_names: list[str], engine: str = "ph3") -> str | None:
+def check_image_wiring(entry: dict[str, Any], remote_names: list[str], engine: str = DEFAULT_IMAGE_ENGINE) -> str | None:
     """Reject an edit that ran without the requested reference image(s)."""
     if not remote_names:
         return None
@@ -525,7 +529,7 @@ def check_image_wiring(entry: dict[str, Any], remote_names: list[str], engine: s
         link = enc.get("inputs", {}).get(f"images.image_{i}")
         src = ran.get(link[0], {}) if isinstance(link, list) and link else {}
         if src.get("class_type") != "LoadImage" or src.get("inputs", {}).get("image") != rname:
-            return f"参考图第 {i} 张未正确接入 {enc.get('class_type', 'PH3ImageConditioning')} 的 images.image_{i}"
+            return f"参考图第 {i} 张未正确接入 {enc.get('class_type', 'MiniMaxH3ImageConditioning')} 的 images.image_{i}"
     return None
 
 

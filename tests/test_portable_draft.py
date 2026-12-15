@@ -25,7 +25,7 @@ def workspace():
                   "video": {"prompt": "lead @图片1 base", "tray": refs}},
         "prompts": {"video": {"text": "lead", "source": shot},
                     "sdxl": {"text": "base", "source": source("image", [{"id": "base"}])},
-                    "ph3": {"text": "", "source": None}},
+                    "h3_image": {"text": "", "source": None}},
         "values": {"imgEngineInput": "sdxl", "engineInput": "enhanced", "secondsNumberInput": "30", "sdLoraWeight": ".5",
                    "sdLora": "sdxl/lead.safetensors", "sdCheckpointInput": "custom/base.safetensors",
                    "videoTakes": "@图片2 lead\n@图片3 cafe", "continuityNotes": "lead 侧光"},
@@ -72,7 +72,7 @@ class TestPortableDraft(unittest.TestCase):
         params = self.draft["values"]
         params.update(sdStyleLora="sdxl/ink.safetensors", sdStyleLoraWeight="-0.4")
         self.assertEqual(portable.remap(self.draft, self.mapping)["values"], params)
-        for change in [dict(sdStyleLoraWeight="3"), dict(sdStyleLora=params["sdLora"]), dict(imgEngineInput="ph3"),
+        for change in [dict(sdStyleLoraWeight="3"), dict(sdStyleLora=params["sdLora"]), dict(imgEngineInput="h3_image"),
                        dict(sdLora=""), dict(sdStyleLora="sd15/oil.safetensors")]:
             with self.subTest(change=change), self.assertRaises(ValueError):
                 portable.collect(dict(self.draft, values=dict(params, **change)))
@@ -217,7 +217,7 @@ class TestPortableDraft(unittest.TestCase):
                 self.assertEqual(clean["media"], d["media"])
                 self.assertEqual(clean["storyboard"]["segments"], d["storyboard"]["segments"])
                 self.assertEqual(clean["prompts"]["video"]["text"], d["prompts"]["video"]["text"])
-                self.assertIsNone(clean["prompts"]["ph3"]["source"])
+                self.assertIsNone(clean["prompts"]["h3_image"]["source"])
                 if field == "image":
                     self.assertEqual(clean["prompts"]["sdxl"]["source"], "stale")
                     self.assertEqual(clean["storyboard"], d["storyboard"])

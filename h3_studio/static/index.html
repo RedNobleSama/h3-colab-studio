@@ -263,7 +263,7 @@
           <label class="param">
             <span>图片引擎</span>
             <select id="imgEngineInput">
-              <option value="ph3" selected>P-H3 Image</option>
+              <option value="h3_image" selected>MiniMax H3 Image</option>
               <option value="sdxl">SDXL 1.0</option>
               <option value="sd15">SD 1.5</option>
             </select>
@@ -309,7 +309,7 @@
             <div class="muted" id="castSummary"></div>
           </div>
           <div class="tray-items" id="trayItems"></div>
-          <div class="param-warn hidden" role="alert" id="sdTrayWarning">SD 图生图仅支持一张底图。请移除多余的图片，或切换至 P-H3 Image 进行多图编辑。</div>
+          <div class="param-warn hidden" role="alert" id="sdTrayWarning">SD 图生图仅支持一张底图。请移除多余的图片，或切换至 MiniMax H3 Image 进行多图编辑。</div>
         </div>
 
         <div class="frames-box hidden" id="framesBox">
@@ -501,8 +501,9 @@
               <option value="1K">1K (1024)</option>
               <option value="1.3K" selected>1.3K (1344)</option>
               <option value="1.6K">1.6K (1664)</option>
-              <option value="2K">2K (2048 · P-H3 推荐)</option>
+              <option value="2K">2K (2048 · 官方推荐)</option>
               <option value="2.7K">2.7K (2720)</option>
+              <option value="4K">4K (4096 · A100 推荐)</option>
             </select>
           </label>
           <label class="param">

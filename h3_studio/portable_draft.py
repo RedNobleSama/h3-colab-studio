@@ -20,8 +20,8 @@ _OPTIONS = {
     "soundMode": sound_prompt.MODES,
     "engineInput": ("enhanced", "lite"), "fastInput": ("true", "false"),
     "intensityInput": ("off", "low", "mid", "high"), "resInput": ("480p", "540p", "720p"),
-    "aspectInput": _ASPECTS, "imgAspectInput": _ASPECTS, "imgEngineInput": ("ph3", "sdxl", "sd15"),
-    "imgSizeInput": ("1K", "1.3K", "1.6K", "2K", "2.7K"),
+    "aspectInput": _ASPECTS, "imgAspectInput": _ASPECTS, "imgEngineInput": ("h3_image", "sdxl", "sd15"),
+    "imgSizeInput": ("1K", "1.3K", "1.6K", "2K", "2.7K", "4K"),
 }
 _NUMBERS = {"secondsNumberInput", "seedInput", "imgSeedInput", "sdStepsInput", "sdCfgInput",
             "sdDenoiseInput", "sdLoraWeight", "sdStyleLoraWeight"}
@@ -139,7 +139,7 @@ def collect(draft: dict) -> list[str]:
         _fields(draft["singleCasting"], {"cast_ids", "shot_cast"}, "单段出场安排")
         _performances(draft["singleCasting"], 1)
     prompts = draft.get("prompts", {})
-    _fields(prompts, {"video", "sdxl", "sd15", "ph3"}, "最终提示词")
+    _fields(prompts, {"video", "sdxl", "sd15", "h3_image"}, "最终提示词")
     for item in prompts.values():
         _fields(item, {"source", "text"}, "最终提示词")
         if not isinstance(item.get("text"), str) or (item.get("source") is not None and not isinstance(item["source"], str)):
