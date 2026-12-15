@@ -57,6 +57,20 @@ def _tunnel_url(url):
     ))
 
 
+def _ngrok_url(url):
+    import re
+    return isinstance(url, str) and bool(re.fullmatch(
+        r"https://[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?\.ngrok(?:-free)?\.(?:app|dev|io)/?", url, re.I
+    ))
+
+
+def _lhr_url(url):
+    import re
+    return isinstance(url, str) and bool(re.fullmatch(
+        r"https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.lhr\.life/?", url, re.I
+    ))
+
+
 def _named_tunnel_url(url):
     import re
     import urllib.parse
@@ -75,12 +89,34 @@ def _named_tunnel_url(url):
     return cleaned
 
 
+def _clean_ngrok_domain(raw):
+    import re
+    import urllib.parse
+    if not isinstance(raw, str):
+        return ""
+    cleaned = raw.strip().rstrip("/")
+    if not cleaned:
+        return ""
+    if "://" in cleaned:
+        parsed = urllib.parse.urlsplit(cleaned)
+        if parsed.scheme != "https" or parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+            return ""
+        cleaned = (parsed.hostname or "").strip()
+    if (not cleaned or any(ch.isspace() for ch in cleaned) or "." not in cleaned
+            or not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?", cleaned, re.I)):
+        return ""
+    return cleaned.lower()
+
+
 def _valid_active_url(scope):
     url = scope.get("tunnel_url")
     if scope.get("USE_NAMED_TUNNEL"):
         expected = _named_tunnel_url(scope.get("NAMED_TUNNEL_URL", ""))
         return bool(expected and url and url.rstrip("/") == expected)
-    return _tunnel_url(url)
+    ngrok_domain = _clean_ngrok_domain(scope.get("NGROK_DOMAIN", ""))
+    if ngrok_domain and (scope.get("TUNNEL_PROVIDER", "auto") in ("auto", "ngrok")):
+        return bool(url and url.rstrip("/").lower() == f"https://{ngrok_domain}")
+    return _tunnel_url(url) or _ngrok_url(url) or _lhr_url(url)
 
 
 def _publish_tunnel_state(scope):
@@ -95,7 +131,8 @@ def _publish_tunnel_state(scope):
     record = {
         "version": 1,
         "url": url,
-        "named": bool(scope.get("USE_NAMED_TUNNEL")),
+        "provider": scope.get("tunnel_provider", "cloudflare"),
+        "named": bool(scope.get("USE_NAMED_TUNNEL") or _clean_ngrok_domain(scope.get("NGROK_DOMAIN", ""))),
         "token_protected": bool(scope.get("ENABLE_TOKEN", True)),
         "updated_at": round(time.time(), 1),
     }
@@ -133,6 +170,7 @@ def _download_cloudflared(binary):
     import subprocess
     import tempfile
     from pathlib import Path
+    binary.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=binary.parent) as folder:
         part = Path(folder) / "cloudflared"
         subprocess.run(
@@ -144,25 +182,147 @@ def _download_cloudflared(binary):
         part.replace(binary)
 
 
+def _download_ngrok(binary):
+    import subprocess
+    import tarfile
+    import tempfile
+    from pathlib import Path
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=binary.parent) as folder:
+        archive = Path(folder) / "ngrok.tgz"
+        subprocess.run(
+            ["wget", "-q", "-O", str(archive),
+             "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz"],
+            check=True,
+        )
+        with tarfile.open(archive, "r:gz") as tf:
+            member = next((m for m in tf.getmembers() if m.name.endswith("ngrok") and m.isfile()), None)
+            if member is None:
+                raise RuntimeError("下载的 ngrok 压缩包缺少可执行文件。")
+            part = Path(folder) / "ngrok"
+            with tf.extractfile(member) as src:
+                part.write_bytes(src.read())
+        part.chmod(0o755)
+        part.replace(binary)
+
+
+def _read_colab_secret(name, *, required=False):
+    try:
+        from google.colab import userdata
+        value = (userdata.get(name) or "").strip()
+    except Exception:
+        if required:
+            raise RuntimeError(f"无法读取 Colab 密钥 {name}，请检查密钥名称和笔记本访问权限。") from None
+        return ""
+    if not value and required:
+        raise RuntimeError(f"未在 Colab 密钥中找到 {name}，请先在左侧「🔑 密钥」添加并开启笔记本访问权限。")
+    return value
+
+
+def _public_dns_ready(host):
+    """Query Cloudflare 1.1.1.1 DoH to verify a newly issued quick-tunnel hostname actually published."""
+    import json
+    import urllib.parse
+    import urllib.request
+
+    url = "https://cloudflare-dns.com/dns-query?" + urllib.parse.urlencode({"name": host, "type": "A"})
+    req = urllib.request.Request(url, headers={"Accept": "application/dns-json", "User-Agent": "H3ColabStudio/1"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.load(resp)
+        if not isinstance(data, dict):
+            return None
+        status = data.get("Status")
+        if status == 0 and data.get("Answer"):
+            return True
+        if status == 3:
+            return False
+        return None
+    except Exception:
+        return None
+
+
+def _probe_public_url(url, *, expect_auth=True):
+    """Verify the public HTTPS URL reaches ComfyUI end-to-end without transmitting the Bearer token."""
+    import json
+    import urllib.error
+    import urllib.request
+
+    headers = {"User-Agent": "H3ColabStudio-Probe/1"}
+    if _ngrok_url(url):
+        headers["ngrok-skip-browser-warning"] = "1"
+    req = urllib.request.Request(url.rstrip("/") + "/system_stats", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            if expect_auth:
+                return False, "公网地址未触发访问口令拦截（HTTP 200），已拒绝放行"
+            data = json.load(resp)
+            ok = isinstance(data, dict) and isinstance(data.get("devices"), list)
+            return ok, "" if ok else "公网地址返回格式异常"
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        exc.close()
+        if expect_auth and code == 401:
+            return True, ""
+        return False, f"公网自检返回 HTTP {code}"
+    except Exception as exc:
+        return False, f"公网自检失败 ({type(exc).__name__})"
+
+
+def _verify_public_tunnel(url, scope, proc, *, wait_secs=24):
+    """Confirm DNS and HTTPS reachability before announcing a tunnel URL to the user."""
+    import time
+    import urllib.parse
+
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    is_trycf = host.endswith(".trycloudflare.com")
+    expect_auth = bool(scope.get("ENABLE_TOKEN", True))
+    last_reason = "公网可达性校验超时"
+    checks = max(1, (int(wait_secs) + 2) // 3)
+    for idx in range(checks):
+        if not _alive(proc):
+            return False, "隧道进程在公网自检期间已退出"
+        if is_trycf:
+            dns_ok = _public_dns_ready(host)
+            if dns_ok is False:
+                last_reason = "Cloudflare 临时隧道 DNS 尚未下发（1.1.1.1 返回 NXDOMAIN）"
+                if idx + 1 < checks:
+                    time.sleep(3)
+                continue
+        ok, reason = _probe_public_url(url, expect_auth=expect_auth)
+        if ok:
+            return True, ""
+        last_reason = reason or last_reason
+        if idx + 1 < checks:
+            time.sleep(3)
+    return False, last_reason
+
+
 def _summarize_tunnel_failure(text, exit_code=None, *, redact_secret=""):
     import re
     cleaned = text or ""
     if redact_secret:
         cleaned = cleaned.replace(redact_secret, "[REDACTED]")
-    # Never echo untrusted URLs from cloudflared output.
+    # Never echo untrusted URLs from tunnel output.
     sanitized = re.sub(r"https?://\S+", "[URL]", cleaned)
     lower = cleaned.lower()
     hints = []
     if "429" in lower or "too many requests" in lower or "rate limit" in lower:
-        hints.append("Cloudflare 临时隧道限流 (429 Too Many Requests)，请等待 1–2 分钟后勾选 RECONNECT_TUNNEL 重试，或改用固定隧道 (USE_NAMED_TUNNEL)")
+        hints.append("Cloudflare 临时隧道限流 (429 Too Many Requests)，请改用 TUNNEL_PROVIDER=auto/localhost.run、免费 ngrok 固定域名或 Cloudflare 固定隧道")
+    elif "nxdomain" in lower:
+        hints.append("Cloudflare 临时隧道 DNS 下发延迟或卡顿 (NXDOMAIN)，建议改用免费 ngrok 固定域名（NGROK_DOMAIN）、localhost.run 或 Cloudflare 固定隧道")
     elif "failed to request quick tunnel" in lower or any(code in lower for code in (" 500 ", " 502 ", " 503 ", " 504 ", "status code: 5")):
-        hints.append("Cloudflare TryCloudflare 接口暂时不可用，请稍后勾选 RECONNECT_TUNNEL 重试，或改用固定隧道")
+        hints.append("Cloudflare TryCloudflare 接口暂时不可用，请稍后重试或切换固定隧道")
     elif "quic" in lower or "context deadline exceeded" in lower or "i/o timeout" in lower:
         hints.append("连接 Cloudflare 边缘节点超时（已尝试 HTTP/2 与默认协议），请稍后重试")
+    elif "err_ngrok_105" in lower or "invalid authtoken" in lower or "authentication failed" in lower:
+        hints.append("ngrok 令牌校验失败，请检查 Colab 密钥 NGROK_AUTHTOKEN")
+    elif "err_ngrok_3200" in lower or "err_ngrok_334" in lower or "already online" in lower:
+        hints.append("ngrok 固定域名已被另一实例占用，请先关闭旧实例或更换 NGROK_DOMAIN")
     elif "unauthorized" in lower or "invalid tunnel" in lower or "credentials" in lower:
         hints.append("固定隧道令牌校验失败，请检查 CLOUDFLARE_TUNNEL_TOKEN")
     elif "permission denied" in lower or "exec format error" in lower or "no such file" in lower:
-        hints.append("cloudflared 程序不可执行或已损坏")
+        hints.append("隧道程序不可执行或已损坏")
     elif "no such host" in lower or "lookup " in lower:
         hints.append("DNS 解析失败，请检查 Colab 网络连接")
 
@@ -178,7 +338,7 @@ def _summarize_tunnel_failure(text, exit_code=None, *, redact_secret=""):
 
 
 def start_tunnel_watchdog(scope):
-    """Auto-heal cloudflared if the tunnel process exits while ComfyUI is still alive."""
+    """Auto-heal the tunnel if the tunnel process exits while ComfyUI is still alive."""
     import threading
 
     existing = scope.get("_h3_tunnel_watchdog")
@@ -199,7 +359,7 @@ def start_tunnel_watchdog(scope):
                 if _alive(scope.get("tunnel_proc")) and _valid_active_url(scope):
                     backoff = 5
                     continue
-                print("⚠️ [隧道守护] 检测到 Cloudflare 隧道进程已退出，正在自动重建（保留 ComfyUI 与队列）…", flush=True)
+                print("⚠️ [隧道守护] 检测到公网隧道进程已退出，正在自动重建（保留 ComfyUI 与队列）…", flush=True)
                 _restore_tunnel(scope)
                 print(f"✅ [隧道守护] 已恢复新地址：{scope.get('tunnel_url', '').rstrip('/')}", flush=True)
                 backoff = 5
@@ -216,160 +376,413 @@ def start_tunnel_watchdog(scope):
     t.start()
 
 
-def start_tunnel(scope):
-    """Bring up the replacement before retiring the old tunnel. Never restart ComfyUI here."""
-    import errno
+def _base_tunnel_env():
     import os
+    return {
+        k: v for k, v in os.environ.items()
+        if k not in ("HF_TOKEN", "H3_COLAB_TOKEN", "H3_AUTH_SHA256",
+                     "CLOUDFLARE_TUNNEL_TOKEN", "TUNNEL_TOKEN", "NGROK_AUTHTOKEN")
+    }
+
+
+def _launch_cloudflared_attempts(scope, binary, attempts, proc_env, *, use_named, named_url, named_token, verify_public):
+    import errno
     import re
     import subprocess
     import tempfile
     import time
     from pathlib import Path
 
+    candidate = None
+    logfile = None
+    repaired_binary = False
+    attempt_logs = []
+    last_text = ""
+    last_rc = None
+    try:
+        for idx, (cmd, wait_secs, label) in enumerate(attempts, 1):
+            with tempfile.NamedTemporaryFile(mode="w", dir="/content", delete=False, prefix="h3-tunnel-") as log:
+                logfile = Path(log.name)
+            try:
+                with logfile.open("a") as out:
+                    candidate = subprocess.Popen(cmd, env=proc_env, stdout=out, stderr=subprocess.STDOUT)
+            except OSError as exc:
+                if repaired_binary:
+                    raise
+                repaired_binary = True
+                if exc.errno == errno.EACCES and binary.exists():
+                    try:
+                        binary.chmod(0o755)
+                        with logfile.open("a") as out:
+                            candidate = subprocess.Popen(cmd, env=proc_env, stdout=out, stderr=subprocess.STDOUT)
+                    except OSError:
+                        _download_cloudflared(binary)
+                        with logfile.open("a") as out:
+                            candidate = subprocess.Popen(cmd, env=proc_env, stdout=out, stderr=subprocess.STDOUT)
+                else:
+                    _download_cloudflared(binary)
+                    with logfile.open("a") as out:
+                        candidate = subprocess.Popen(cmd, env=proc_env, stdout=out, stderr=subprocess.STDOUT)
+
+            matched_url = ""
+            for _ in range(wait_secs):
+                time.sleep(1)
+                if not _alive(candidate):
+                    break
+                text = logfile.read_text(encoding="utf-8", errors="ignore")
+                if use_named:
+                    ready = bool(re.search(r"Registered tunnel connection|Connected to ", text, re.I))
+                    matched_url = named_url if ready else ""
+                else:
+                    match = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com(?=[\s/|]|$)", text)
+                    matched_url = match.group() if match and _tunnel_url(match.group()) else ""
+                if matched_url:
+                    break
+
+            if matched_url:
+                if verify_public:
+                    ok, reason = _verify_public_tunnel(matched_url, scope, candidate, wait_secs=18 if use_named else 24)
+                    if not ok:
+                        last_text = logfile.read_text(encoding="utf-8", errors="ignore") + f"\n{reason}\n"
+                        last_rc = candidate.poll() if candidate is not None else None
+                        attempt_logs.append(f"=== Cloudflare {idx}/{len(attempts)} ({label}, rc={last_rc}) ===\n{last_text.strip()}\n")
+                        _stop(candidate)
+                        candidate = None
+                        if idx < len(attempts):
+                            logfile.unlink(missing_ok=True)
+                            logfile = None
+                            print(f"⚠️ Cloudflare 隧道公网自检未通过（{reason}），准备切换重试…", flush=True)
+                            time.sleep(3)
+                        continue
+                proc = candidate
+                candidate = None
+                return proc, matched_url, logfile, attempt_logs, "", None
+
+            last_text = logfile.read_text(encoding="utf-8", errors="ignore")
+            last_rc = candidate.poll() if candidate is not None else None
+            attempt_logs.append(f"=== Cloudflare {idx}/{len(attempts)} ({label}, rc={last_rc}) ===\n{last_text.strip()}\n")
+            _stop(candidate)
+            candidate = None
+            if idx < len(attempts):
+                logfile.unlink(missing_ok=True)
+                logfile = None
+                low = last_text.lower()
+                delay = 10 * idx if ("429" in low or "too many requests" in low or "rate limit" in low) else 4 * idx
+                print(f"⚠️ Cloudflare 隧道第 {idx}/{len(attempts)} 次尝试未成功（{label}），{delay} 秒后切换重试…", flush=True)
+                time.sleep(delay)
+
+        return None, "", logfile, attempt_logs, last_text, last_rc
+    except BaseException:
+        _stop(candidate)
+        if logfile is not None:
+            logfile.unlink(missing_ok=True)
+        raise
+
+
+def _launch_ngrok(scope, *, domain, token, verify_public):
+    import re
+    import subprocess
+    import tempfile
+    import time
+    from pathlib import Path
+
+    cf_bin = Path(scope.get("_H3_TUNNEL_BIN", "/content/cloudflared"))
+    ngrok_bin = Path(scope.get("_H3_NGROK_BIN") or (cf_bin.parent / "ngrok"))
+    if not ngrok_bin.exists():
+        print("正在下载 ngrok 客户端…", flush=True)
+        _download_ngrok(ngrok_bin)
+
+    cmd = [str(ngrok_bin), "http", "127.0.0.1:8188", "--log", "stdout", "--log-format", "logfmt"]
+    if domain:
+        cmd += ["--domain", domain]
+    proc_env = dict(_base_tunnel_env(), NGROK_AUTHTOKEN=token)
+    candidate = None
+    logfile = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir="/content", delete=False, prefix="h3-ngrok-") as log:
+            logfile = Path(log.name)
+        with logfile.open("a") as out:
+            candidate = subprocess.Popen(cmd, env=proc_env, stdout=out, stderr=subprocess.STDOUT)
+        matched_url = ""
+        for _ in range(30):
+            time.sleep(1)
+            if not _alive(candidate):
+                break
+            text = logfile.read_text(encoding="utf-8", errors="ignore")
+            match = re.search(r"url=(https://[a-z0-9.-]+\.ngrok(?:-free)?\.(?:app|dev|io))", text, re.I)
+            if match:
+                cand_url = match.group(1).rstrip("/")
+                if domain and cand_url.lower() != f"https://{domain}":
+                    continue
+                if _ngrok_url(cand_url):
+                    matched_url = cand_url
+                    break
+        if matched_url:
+            if verify_public:
+                ok, reason = _verify_public_tunnel(matched_url, scope, candidate, wait_secs=18)
+                if not ok:
+                    last_text = logfile.read_text(encoding="utf-8", errors="ignore") + f"\n{reason}\n"
+                    last_rc = candidate.poll()
+                    _stop(candidate)
+                    candidate = None
+                    return None, "", logfile, last_text, last_rc
+            proc = candidate
+            candidate = None
+            return proc, matched_url, logfile, "", None
+        last_text = logfile.read_text(encoding="utf-8", errors="ignore")
+        last_rc = candidate.poll() if candidate is not None else None
+        _stop(candidate)
+        candidate = None
+        return None, "", logfile, last_text, last_rc
+    except BaseException:
+        _stop(candidate)
+        if logfile is not None:
+            logfile.unlink(missing_ok=True)
+        raise
+
+
+def _launch_localhost_run(scope, *, verify_public):
+    import re
+    import shutil
+    import subprocess
+    import tempfile
+    import time
+    from pathlib import Path
+
+    ssh = shutil.which("ssh")
+    if not ssh:
+        return None, "", None, "系统未安装 ssh 客户端，无法启用 localhost.run 备用隧道。", 127
+    cmd = [
+        ssh, "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=3",
+        "-o", "ExitOnForwardFailure=yes", "-T", "-R", "80:127.0.0.1:8188", "nokey@localhost.run",
+    ]
+    candidate = None
+    logfile = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir="/content", delete=False, prefix="h3-lhr-") as log:
+            logfile = Path(log.name)
+        with logfile.open("a") as out:
+            candidate = subprocess.Popen(
+                cmd, env=_base_tunnel_env(), stdin=subprocess.DEVNULL,
+                stdout=out, stderr=subprocess.STDOUT,
+            )
+        matched_url = ""
+        for _ in range(30):
+            time.sleep(1)
+            if not _alive(candidate):
+                break
+            text = logfile.read_text(encoding="utf-8", errors="ignore")
+            match = re.search(r"https://[a-z0-9-]+\.lhr\.life", text, re.I)
+            if match and _lhr_url(match.group()):
+                matched_url = match.group().rstrip("/")
+                break
+        if matched_url:
+            if verify_public:
+                ok, reason = _verify_public_tunnel(matched_url, scope, candidate, wait_secs=18)
+                if not ok:
+                    last_text = logfile.read_text(encoding="utf-8", errors="ignore") + f"\n{reason}\n"
+                    last_rc = candidate.poll()
+                    _stop(candidate)
+                    candidate = None
+                    return None, "", logfile, last_text, last_rc
+            proc = candidate
+            candidate = None
+            return proc, matched_url, logfile, "", None
+        last_text = logfile.read_text(encoding="utf-8", errors="ignore")
+        last_rc = candidate.poll() if candidate is not None else None
+        _stop(candidate)
+        candidate = None
+        return None, "", logfile, last_text, last_rc
+    except BaseException:
+        _stop(candidate)
+        if logfile is not None:
+            logfile.unlink(missing_ok=True)
+        raise
+
+
+def _commit_tunnel(scope, proc, url, provider, logfile, previous):
+    if logfile is not None:
+        logfile.replace("/content/cloudflared.log")
+    scope.update(tunnel_proc=proc, tunnel_url=url, tunnel_provider=provider)
+    _publish_tunnel_state(scope)
+    start_tunnel_watchdog(scope)
+    try:
+        _stop(previous)
+    except Exception:
+        print("⚠️ 旧隧道未确认关闭，旧地址可能仍可访问，请勿分享。")
+
+
+def start_tunnel(scope):
+    """Bring up a publicly verified HTTPS tunnel before retiring the old one. Never restart ComfyUI here."""
+    from pathlib import Path
+
     with _tunnel_lock(scope):
-        binary = Path(scope.get("_H3_TUNNEL_BIN", "/content/cloudflared"))
-        if not binary.exists():
-            _download_cloudflared(binary)
+        provider = str(scope.get("TUNNEL_PROVIDER") or "auto").strip().lower()
+        if provider not in ("auto", "cloudflare", "ngrok", "localhost.run"):
+            raise ValueError("TUNNEL_PROVIDER 仅支持 auto、cloudflare、ngrok 或 localhost.run。")
 
         use_named = bool(scope.get("USE_NAMED_TUNNEL"))
-        named_url = ""
-        named_token = ""
+        raw_ngrok_domain = str(scope.get("NGROK_DOMAIN") or "").strip()
+        ngrok_domain = _clean_ngrok_domain(raw_ngrok_domain)
+        if raw_ngrok_domain and not ngrok_domain:
+            raise ValueError("NGROK_DOMAIN 格式无效，请填写类似 my-h3.ngrok-free.app 的域名。")
+
+        previous = scope.get("tunnel_proc")
+        verify_public = bool(scope.get("_H3_VERIFY_PUBLIC_TUNNEL", True))
+        all_logs = []
+        last_text = ""
+        last_rc = None
+        secret_to_redact = ""
+        last_logfile = None
+
+        def _cleanup_log(lf):
+            if lf is not None:
+                lf.unlink(missing_ok=True)
+
+        # 1. Cloudflare Named Tunnel (permanent fixed domain — highest priority when enabled)
         if use_named:
             named_url = _named_tunnel_url(scope.get("NAMED_TUNNEL_URL", ""))
             if not named_url:
                 raise ValueError("启用固定隧道时，请填写有效的 https:// 固定域名（例如 https://h3.example.com）。")
-            from google.colab import userdata
-            try:
-                named_token = (userdata.get("CLOUDFLARE_TUNNEL_TOKEN") or "").strip()
-            except Exception:
-                raise RuntimeError("无法读取 Colab 密钥 CLOUDFLARE_TUNNEL_TOKEN，请检查密钥和笔记本访问权限。") from None
+            named_token = _read_colab_secret("CLOUDFLARE_TUNNEL_TOKEN", required=True)
             if not 20 <= len(named_token) <= 4096 or any(not 33 <= ord(c) <= 126 for c in named_token):
                 raise ValueError("CLOUDFLARE_TUNNEL_TOKEN 格式无效，请在 Cloudflare Zero Trust 复制完整隧道令牌。")
-
-        # Each process must write to its own log, or stale lines can identify the old tunnel.
-        previous = scope.get("tunnel_proc")
-        base_env = {
-            k: v for k, v in os.environ.items()
-            if k not in ("HF_TOKEN", "H3_COLAB_TOKEN", "H3_AUTH_SHA256", "CLOUDFLARE_TUNNEL_TOKEN", "TUNNEL_TOKEN")
-        }
-        if use_named:
-            proc_env = dict(base_env, TUNNEL_TOKEN=named_token)
+            secret_to_redact = named_token
+            binary = Path(scope.get("_H3_TUNNEL_BIN", "/content/cloudflared"))
+            if not binary.exists():
+                _download_cloudflared(binary)
+            proc_env = dict(_base_tunnel_env(), TUNNEL_TOKEN=named_token)
             attempts = [
                 ([str(binary), "tunnel", "--no-autoupdate", "run"], 45, "默认协议"),
                 ([str(binary), "tunnel", "--no-autoupdate", "--protocol", "http2", "run"], 45, "HTTP/2"),
             ]
-        else:
-            proc_env = base_env
-            attempts = [
-                ([str(binary), "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", "http://127.0.0.1:8188"], 30, "HTTP/2"),
-                ([str(binary), "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", "http://127.0.0.1:8188"], 30, "HTTP/2 重试"),
-                ([str(binary), "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:8188"], 30, "默认协议"),
-            ]
-
-        candidate = None
-        logfile = None
-        repaired_binary = False
-        attempt_logs = []
-        last_text = ""
-        last_rc = None
-        try:
-            for idx, (cmd, wait_secs, label) in enumerate(attempts, 1):
-                with tempfile.NamedTemporaryFile(mode="w", dir="/content", delete=False, prefix="h3-tunnel-") as log:
-                    logfile = Path(log.name)
-                try:
-                    with logfile.open("a") as out:
-                        candidate = subprocess.Popen(
-                            cmd,
-                            env=proc_env,
-                            stdout=out, stderr=subprocess.STDOUT,
-                        )
-                except OSError as exc:
-                    if repaired_binary:
-                        raise
-                    repaired_binary = True
-                    if exc.errno == errno.EACCES and binary.exists():
-                        try:
-                            binary.chmod(0o755)
-                            with logfile.open("a") as out:
-                                candidate = subprocess.Popen(
-                                    cmd,
-                                    env=proc_env,
-                                    stdout=out, stderr=subprocess.STDOUT,
-                                )
-                        except OSError:
-                            _download_cloudflared(binary)
-                            with logfile.open("a") as out:
-                                candidate = subprocess.Popen(
-                                    cmd,
-                                    env=proc_env,
-                                    stdout=out, stderr=subprocess.STDOUT,
-                                )
-                    else:
-                        _download_cloudflared(binary)
-                        with logfile.open("a") as out:
-                            candidate = subprocess.Popen(
-                                cmd,
-                                env=proc_env,
-                                stdout=out, stderr=subprocess.STDOUT,
-                            )
-
-                for _ in range(wait_secs):
-                    time.sleep(1)
-                    if not _alive(candidate):
-                        break
-                    text = logfile.read_text(encoding="utf-8", errors="ignore")
-                    if use_named:
-                        ready = bool(re.search(r"Registered tunnel connection|Connected to ", text, re.I))
-                        matched_url = named_url if ready else ""
-                    else:
-                        match = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com(?=[\s/|]|$)", text)
-                        matched_url = match.group() if match and _tunnel_url(match.group()) else ""
-                    if matched_url:
-                        logfile.replace("/content/cloudflared.log")
-                        scope.update(tunnel_proc=candidate, tunnel_url=matched_url)
-                        _publish_tunnel_state(scope)
-                        start_tunnel_watchdog(scope)
-                        candidate = None  # The new address is ready even if retiring the old tunnel times out.
-                        try:
-                            _stop(previous)
-                        except Exception:
-                            print("⚠️ 旧隧道未确认关闭，旧地址可能仍可访问，请勿分享。")
-                        return
-
-                last_text = logfile.read_text(encoding="utf-8", errors="ignore")
-                last_rc = candidate.poll() if candidate is not None else None
-                attempt_logs.append(f"=== Attempt {idx}/{len(attempts)} ({label}, rc={last_rc}) ===\n{last_text.strip()}\n")
-                _stop(candidate)
-                candidate = None
-                if idx < len(attempts):
-                    logfile.unlink(missing_ok=True)
-                    logfile = None
-                    low = last_text.lower()
-                    delay = 10 * idx if ("429" in low or "too many requests" in low or "rate limit" in low) else 4 * idx
-                    print(f"⚠️ Cloudflare 隧道第 {idx}/{len(attempts)} 次尝试未成功（{label}），{delay} 秒后切换重试…", flush=True)
-                    time.sleep(delay)
-
-            combined = "\n".join(attempt_logs)
-            if named_token:
-                combined = combined.replace(named_token, "[REDACTED]")
-            if logfile is not None:
-                logfile.write_text(combined, encoding="utf-8")
-                logfile.replace("/content/cloudflared-failed.log")
-            summary = _summarize_tunnel_failure(last_text, last_rc, redact_secret=named_token)
-            suffix = f"\n{summary}" if summary else ""
-            if use_named:
-                raise RuntimeError(
-                    "未能建立 Cloudflare 固定隧道连接。请检查 CLOUDFLARE_TUNNEL_TOKEN 与 /content/cloudflared-failed.log。" + suffix
-                )
-            raise RuntimeError(
-                "未能获取新的 Cloudflare 地址。已保留原后端，请检查 /content/cloudflared-failed.log 后重试。" + suffix
+            proc, url, lf, logs, last_text, last_rc = _launch_cloudflared_attempts(
+                scope, binary, attempts, proc_env,
+                use_named=True, named_url=named_url, named_token=named_token, verify_public=verify_public,
             )
-        except BaseException:
-            _stop(candidate)
-            raise
-        finally:
-            if logfile is not None:
-                logfile.unlink(missing_ok=True)
+            if proc is not None and url:
+                _commit_tunnel(scope, proc, url, "cloudflare-named", lf, previous)
+                return
+            all_logs.extend(logs)
+            last_logfile = lf
+            _write_failed_log(last_logfile, all_logs, secret_to_redact)
+            summary = _summarize_tunnel_failure(last_text, last_rc, redact_secret=secret_to_redact)
+            suffix = f"\n{summary}" if summary else ""
+            raise RuntimeError(
+                "未能建立 Cloudflare 固定隧道连接。请检查 CLOUDFLARE_TUNNEL_TOKEN 与 /content/cloudflared-failed.log。" + suffix
+            )
+
+        # 2. Explicit ngrok (or auto with NGROK_DOMAIN configured)
+        if provider == "ngrok" or (provider == "auto" and ngrok_domain):
+            ngrok_token = _read_colab_secret("NGROK_AUTHTOKEN", required=True)
+            secret_to_redact = ngrok_token
+            proc, url, lf, last_text, last_rc = _launch_ngrok(
+                scope, domain=ngrok_domain, token=ngrok_token, verify_public=verify_public,
+            )
+            if proc is not None and url:
+                _commit_tunnel(scope, proc, url, "ngrok", lf, previous)
+                return
+            all_logs.append(f"=== ngrok (rc={last_rc}) ===\n{last_text.strip()}\n")
+            _write_failed_log(lf, all_logs, secret_to_redact)
+            summary = _summarize_tunnel_failure(last_text, last_rc, redact_secret=secret_to_redact)
+            suffix = f"\n{summary}" if summary else ""
+            raise RuntimeError(
+                "未能建立 ngrok 隧道连接。请检查 NGROK_AUTHTOKEN、NGROK_DOMAIN 与 /content/cloudflared-failed.log。" + suffix
+            )
+
+        # 3. Explicit localhost.run
+        if provider == "localhost.run":
+            proc, url, lf, last_text, last_rc = _launch_localhost_run(scope, verify_public=verify_public)
+            if proc is not None and url:
+                _commit_tunnel(scope, proc, url, "localhost.run", lf, previous)
+                return
+            all_logs.append(f"=== localhost.run (rc={last_rc}) ===\n{last_text.strip()}\n")
+            _write_failed_log(lf, all_logs, "")
+            summary = _summarize_tunnel_failure(last_text, last_rc)
+            suffix = f"\n{summary}" if summary else ""
+            raise RuntimeError("未能建立 localhost.run 隧道连接，请检查 /content/cloudflared-failed.log 后重试。" + suffix)
+
+        # 4. Cloudflare Quick Tunnel (primary for "cloudflare" and "auto")
+        binary = Path(scope.get("_H3_TUNNEL_BIN", "/content/cloudflared"))
+        if not binary.exists():
+            _download_cloudflared(binary)
+        attempts = [
+            ([str(binary), "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", "http://127.0.0.1:8188"], 30, "HTTP/2"),
+            ([str(binary), "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", "http://127.0.0.1:8188"], 30, "HTTP/2 重试"),
+            ([str(binary), "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:8188"], 30, "默认协议"),
+        ]
+        if provider == "auto":
+            # In auto mode, fail over quickly after 2 Cloudflare attempts instead of waiting forever.
+            attempts = [attempts[0], attempts[2]]
+        proc, url, lf, logs, last_text, last_rc = _launch_cloudflared_attempts(
+            scope, binary, attempts, _base_tunnel_env(),
+            use_named=False, named_url="", named_token="", verify_public=verify_public,
+        )
+        if proc is not None and url:
+            _commit_tunnel(scope, proc, url, "cloudflare", lf, previous)
+            return
+        all_logs.extend(logs)
+        last_logfile = lf
+
+        # 5. Automatic fallbacks when TUNNEL_PROVIDER == "auto"
+        if provider == "auto":
+            ngrok_token = _read_colab_secret("NGROK_AUTHTOKEN", required=False)
+            if ngrok_token:
+                print("⚠️ Cloudflare 临时隧道当前不可用，正在自动切换到 ngrok 备用隧道…", flush=True)
+                _cleanup_log(last_logfile)
+                last_logfile = None
+                secret_to_redact = ngrok_token
+                try:
+                    proc, url, lf, n_text, n_rc = _launch_ngrok(
+                        scope, domain=ngrok_domain, token=ngrok_token, verify_public=verify_public,
+                    )
+                    if proc is not None and url:
+                        _commit_tunnel(scope, proc, url, "ngrok", lf, previous)
+                        return
+                    all_logs.append(f"=== ngrok fallback (rc={n_rc}) ===\n{n_text.strip()}\n")
+                    last_logfile, last_text, last_rc = lf, n_text, n_rc
+                except Exception as exc:
+                    err_line = str(exc).replace(ngrok_token, "[REDACTED]")
+                    all_logs.append(f"=== ngrok fallback error ===\n{err_line}\n")
+                    last_text = err_line
+
+            print("⚠️ Cloudflare 临时隧道当前不可用，正在自动切换到 localhost.run 备用 HTTPS 隧道…", flush=True)
+            _cleanup_log(last_logfile)
+            last_logfile = None
+            try:
+                proc, url, lf, l_text, l_rc = _launch_localhost_run(scope, verify_public=verify_public)
+                if proc is not None and url:
+                    _commit_tunnel(scope, proc, url, "localhost.run", lf, previous)
+                    return
+                all_logs.append(f"=== localhost.run fallback (rc={l_rc}) ===\n{l_text.strip()}\n")
+                last_logfile, last_text, last_rc = lf, (l_text or last_text), (l_rc if l_rc is not None else last_rc)
+            except Exception as exc:
+                all_logs.append(f"=== localhost.run fallback error ===\n{exc}\n")
+                last_text = str(exc)
+
+        _write_failed_log(last_logfile, all_logs, secret_to_redact)
+        summary = _summarize_tunnel_failure(last_text, last_rc, redact_secret=secret_to_redact)
+        suffix = f"\n{summary}" if summary else ""
+        raise RuntimeError(
+            "未能获取新的 Cloudflare 地址。已保留原后端，请检查 /content/cloudflared-failed.log 后重试。" + suffix
+        )
+
+
+def _write_failed_log(logfile, attempt_logs, redact_secret):
+    from pathlib import Path
+    combined = "\n".join(attempt_logs)
+    if redact_secret:
+        combined = combined.replace(redact_secret, "[REDACTED]")
+    try:
+        if logfile is not None:
+            logfile.write_text(combined, encoding="utf-8")
+            logfile.replace("/content/cloudflared-failed.log")
+        else:
+            Path("/content/cloudflared-failed.log").write_text(combined, encoding="utf-8")
+    except OSError:
+        if logfile is not None:
+            logfile.unlink(missing_ok=True)
 
 
 def _restore_tunnel(scope):

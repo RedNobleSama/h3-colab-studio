@@ -629,7 +629,11 @@ WORKER_FORM = """#@markdown 默认保护 HTTP 和 WebSocket。关闭保护后任
 ENABLE_TOKEN = True  #@param {type:"boolean"}
 #@markdown 勾选后读取 Colab 密钥 H3_COLAB_TOKEN。默认新启动时生成随机令牌。
 USE_CUSTOM_TOKEN = False  #@param {type:"boolean"}
-#@markdown **固定域名隧道（推荐）** · 勾选后读取 Colab 密钥 `CLOUDFLARE_TUNNEL_TOKEN` 连接固定域名，告别每次换随机地址与频繁断线。
+#@markdown **公网隧道方案** · `auto`（推荐）自动校验公网可达性，Cloudflare 临时隧道拥堵或 NXDOMAIN 时自动切换 ngrok / localhost.run；也可指定 `ngrok`、`localhost.run` 或 `cloudflare`。
+TUNNEL_PROVIDER = "auto"  #@param ["auto", "cloudflare", "ngrok", "localhost.run"]
+#@markdown **免费 ngrok 固定域名（无域名推荐）** · 填写后需在 Colab 密钥添加 `NGROK_AUTHTOKEN`（例如 `my-h3.ngrok-free.app`，免费账号可永久领 1 个固定域名，彻底告别换地址和临时隧道延迟）。
+NGROK_DOMAIN = ""  #@param {type:"string"}
+#@markdown **Cloudflare 固定域名隧道（有域名最稳）** · 勾选后读取 Colab 密钥 `CLOUDFLARE_TUNNEL_TOKEN` 连接固定域名，告别每次换随机地址与频繁断线。
 USE_NAMED_TUNNEL = False  #@param {type:"boolean"}
 #@markdown 固定隧道对应的公开 `https://` 地址（例如 `https://h3.example.com`），需在 Cloudflare Zero Trust 将该域名指向 `http://127.0.0.1:8188`。
 NAMED_TUNNEL_URL = ""  #@param {type:"string"}
@@ -650,7 +654,8 @@ def guarded_start(title, form, body, *, quick=False):
     else:
         # Cell ③ may follow a change of runtime, model suite or Drive settings in ①–②.
         settings = ("tuple(globals().get(k) for k in ('_H3_COMFY', '_H3_PYTHON', 'revisions', 'MODEL_LIST', "
-                    "'INSTALL_LATENTSYNC', 'LORA_DRIVE', 'OUTPUT_DRIVE', 'DRIVE_DIRECT', 'USE_NAMED_TUNNEL', 'NAMED_TUNNEL_URL'))")
+                    "'INSTALL_LATENTSYNC', 'LORA_DRIVE', 'OUTPUT_DRIVE', 'DRIVE_DIRECT', "
+                    "'TUNNEL_PROVIDER', 'NGROK_DOMAIN', 'USE_NAMED_TUNNEL', 'NAMED_TUNNEL_URL'))")
     source = [
         title,
         "import time",
@@ -704,7 +709,7 @@ QUICK_INTRO = """# H3 Colab Studio · 一格启动
 - **首次**准备环境并缓存所选模型。自定义默认 H3、增强套件、MiniMax-H3-Image（w4a8）和 SDXL 约需 **71 GB**，环境另计。启动后运行 `H3_STARTUP_REPORT` 可查看耗时、复用来源和新获取的权重字节数。
 - **新实例**从 `MyDrive/h3-colab/environment` 恢复 Python 依赖和节点（仅校验 Python/ABI/路径，不再因无关预装包更新整包重装）。默认直接读取 `models/` 中的权重，首次加载可能较慢。Drive 较慢时可关闭 `DRIVE_DIRECT`，先把缓存复制到本机磁盘。请勿共享此目录。
 - **成品自动备份到 Drive**。默认将每次完成的视频/图片/LoRA 同步落盘到 `MyDrive/h3-colab/outputs`，即使隧道断开或实例回收，换新实例后本机仍可直接找回成品，无需重算。
-- **固定域名与口令（可选）**。在 Colab 密钥配置 `H3_COLAB_TOKEN` + `CLOUDFLARE_TUNNEL_TOKEN`，勾选 `USE_CUSTOM_TOKEN` 与 `USE_NAMED_TUNNEL` 并填入固定 `https://` 地址，重启后无需重新复制地址和口令。
+- **固定域名与高可用隧道（推荐）**。默认 `TUNNEL_PROVIDER = "auto"` 会对生成的地址做公网 DNS 与 HTTPS 自检，遇到 Cloudflare 临时隧道延迟或限流会自动切换到备用隧道（配置了 `NGROK_AUTHTOKEN` 时优先 ngrok，否则切 `localhost.run`）。**无域名用户**可在免费 ngrok 账号领取 1 个永久固定域名，在 Colab 密钥配置 `NGROK_AUTHTOKEN` 并填入 `NGROK_DOMAIN`；**有域名用户**可配置 `CLOUDFLARE_TUNNEL_TOKEN` + `USE_NAMED_TUNNEL` + `NAMED_TUNNEL_URL`；配合 `H3_COLAB_TOKEN` + `USE_CUSTOM_TOKEN` 重启后地址与口令永久不变。
 - **同一内核**重复运行会尝试复用原服务和地址。若链接失效，保持原配置，只勾选 `RECONNECT_TUNNEL` 重跑，成功后取消勾选。用新地址和原令牌连接工作台，断线任务可点「查找原任务」。只重连隧道会保留队列和成品。
 - **完整重启**前先下载成品。修改启动配置或勾选 `RESTART_WORKER`、`REBUILD_ENV`、`VERIFY_DRIVE_MODELS` 时，只有确认原队列空闲后才会重启。维护完成后取消勾选。
 """
@@ -742,8 +747,10 @@ def quick_cells():
         "BACKUP_OUTPUTS_TO_DRIVE": "完成任务后自动备份成品到 Drive outputs/，断线或换实例也可直接拉取。",
         "USE_DRIVE_LORAS": "可选恢复人物 LoRA。训练时还需在工作台单独勾选备份。",
         "USE_CUSTOM_TOKEN": "可选使用 Colab 密钥 H3_COLAB_TOKEN，默认每次新启动时生成随机访问口令。",
-        "USE_NAMED_TUNNEL": "固定域名隧道（可选）：勾选后用 Colab 密钥 CLOUDFLARE_TUNNEL_TOKEN 连接固定地址。",
-        "NAMED_TUNNEL_URL": "固定隧道对应的公开 https:// 地址（例如 https://h3.example.com）。",
+        "TUNNEL_PROVIDER": "公网隧道：auto 自动公网自检并在 Cloudflare 异常时切换 ngrok / localhost.run。",
+        "NGROK_DOMAIN": "免费 ngrok 永久固定域名（可选，例如 my-h3.ngrok-free.app，需配置 Colab 密钥 NGROK_AUTHTOKEN）。",
+        "USE_NAMED_TUNNEL": "Cloudflare 固定域名隧道（可选）：勾选后用 Colab 密钥 CLOUDFLARE_TUNNEL_TOKEN 连接固定地址。",
+        "NAMED_TUNNEL_URL": "Cloudflare 固定隧道对应的公开 https:// 地址（例如 https://h3.example.com）。",
         "NODE_REVISIONS_JSON": "高级设置：可选固定节点版本 JSON，默认沿用环境缓存。",
         "VERIFY_DRIVE_MODELS": "维护选项：完整复核模型、重建环境或强制重启。完成后取消勾选。",
         "RECONNECT_TUNNEL": "仅链接失效时勾选，重建隧道并保留队列、令牌和成品。完成后取消勾选。",
@@ -751,7 +758,8 @@ def quick_cells():
     order = ["DRIVE_DIR", "MODEL_PROFILE", "INSTALL_H3", "INSTALL_ENHANCED", "INSTALL_IMAGE",
              "H3_IMAGE_QUANT", "INSTALL_SDXL", "INSTALL_SD15", "INSTALL_SEEDVR2", "INSTALL_RIFE",
              "INSTALL_LATENTSYNC", "DRIVE_DIRECT", "BACKUP_OUTPUTS_TO_DRIVE", "USE_DRIVE_LORAS",
-             "USE_CUSTOM_TOKEN", "USE_NAMED_TUNNEL", "NAMED_TUNNEL_URL", "NODE_REVISIONS_JSON",
+             "USE_CUSTOM_TOKEN", "TUNNEL_PROVIDER", "NGROK_DOMAIN", "USE_NAMED_TUNNEL",
+             "NAMED_TUNNEL_URL", "NODE_REVISIONS_JSON",
              "RECONNECT_TUNNEL", "VERIFY_DRIVE_MODELS", "REBUILD_ENV", "RESTART_WORKER"]
     if set(options) != set(order) | fixed.keys() | {"ENABLE_TOKEN"}:
         raise ValueError("快速启动与分步启动参数未同步。")

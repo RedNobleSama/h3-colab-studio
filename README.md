@@ -139,7 +139,10 @@ h3-colab-studio/
 - `MyDrive/h3-colab/loras/`：人物 LoRA 备份（需启用 `USE_DRIVE_LORAS`）。
 - `MyDrive/h3-colab/outputs/`：成品自动备份目录（默认 `BACKUP_OUTPUTS_TO_DRIVE=True`），ComfyUI 每完成一个视频/图片/LoRA 自动落盘一份到 Drive；即使隧道断开或实例被回收，换新 Colab 后点击「查找原任务」或「恢复断线任务」仍可直接取回成品，无需重算。
 
-**固定域名隧道与固定口令（可选）**：在 Colab 左侧「🔑 密钥」中添加 `H3_COLAB_TOKEN` 和 `CLOUDFLARE_TUNNEL_TOKEN`，在笔记本勾选 `USE_CUSTOM_TOKEN`、`USE_NAMED_TUNNEL` 并填入 `NAMED_TUNNEL_URL`（例如 `https://h3.example.com`），每次换新实例后地址和口令保持不变。
+**长期稳定固定地址与高可用隧道（推荐）**：
+- **默认自动兜底（零配置）**：`TUNNEL_PROVIDER = "auto"` 会对生成的地址做公网 DNS（1.1.1.1）与 HTTPS 自检；若 `trycloudflare.com` 出现 DNS 延迟或限流，自动切换到备用隧道（有 `NGROK_AUTHTOKEN` 时优先用 ngrok，否则自动切 `localhost.run`），不再输出不可达的假活地址。
+- **免费 ngrok 永久固定域名（无需购买域名）**：在 ngrok 免费账号领取 1 个永久 Static Domain（如 `my-h3.ngrok-free.app`），在 Colab 左侧「🔑 密钥」添加 `NGROK_AUTHTOKEN`（并建议配 `H3_COLAB_TOKEN` + 勾选 `USE_CUSTOM_TOKEN`），在笔记本填写 `NGROK_DOMAIN` 即可，本地工作台已自动兼容 ngrok 请求头与 WebSocket。
+- **Cloudflare 固定域名隧道（自有域名最稳）**：在 Colab 密钥添加 `H3_COLAB_TOKEN` 和 `CLOUDFLARE_TUNNEL_TOKEN`，在笔记本勾选 `USE_CUSTOM_TOKEN`、`USE_NAMED_TUNNEL` 并填入 `NAMED_TUNNEL_URL`（例如 `https://h3.example.com`），每次换新实例后地址和口令保持不变。
 
 **任务节点（Checkpoint）与一键恢复**：
 - 在任务卡点击 **「存节点 · 本段后暂停」** 或 **「保存节点并暂停」**，会将当前进度快照保存到本机 `data/checkpoints/`，已下载分段全部保留，随时可在新算力端续跑（单次生图/视频任务同样支持换地址重新生成）。

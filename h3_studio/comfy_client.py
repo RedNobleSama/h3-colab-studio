@@ -106,9 +106,16 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _is_ngrok_url(url: str) -> bool:
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host.endswith((".ngrok-free.app", ".ngrok-free.dev", ".ngrok.app", ".ngrok.io"))
+
+
 def _open_worker(base: str, req: urllib.request.Request, timeout: float, token: str | None = None):
     """Apply the exact worker's secret to one request, never to a redirect or URL."""
     token = worker_token(base) if token is None else checked_worker_token(base, token)
+    if _is_ngrok_url(base):
+        req.add_unredirected_header("ngrok-skip-browser-warning", "1")
     try:
         if not token:
             return urllib.request.urlopen(req, timeout=timeout)
@@ -764,8 +771,8 @@ class ComfyClient:
             except Exception as exc:
                 checks["tls_error"] = str(exc)
                 checks["advice"].append(
-                    "HTTPS/TLS 握手失败（常见原因：trycloudflare 临时隧道已断开，或 Clash Verge TUN / 代理节点提前重置 TLS 连接）。"
-                    "建议在 Clash Verge 中为目标域名配置固定稳定节点或切换固定域名隧道（USE_NAMED_TUNNEL）。"
+                    "HTTPS/TLS 握手失败（常见原因：trycloudflare 临时隧道已断开或 DNS 尚未下发，或代理节点提前重置 TLS 连接）。"
+                    "建议在 Colab 使用默认 TUNNEL_PROVIDER=auto（含公网自检与自动切换），或配置免费 ngrok 固定域名（NGROK_DOMAIN）/ Cloudflare 固定隧道（USE_NAMED_TUNNEL）。"
                 )
         try:
             stats = self.request_json(base, "/system_stats", timeout=15, token=token)
@@ -904,6 +911,7 @@ class WebSocketMonitor(threading.Thread):
         ws_path = f"{path}/ws?clientId={self.client_id}"
         token = worker_token(comfy_url) if token is None else checked_worker_token(comfy_url, token)
         authorization = f"Authorization: Bearer {token}\r\n" if token else ""
+        ngrok_hdr = "ngrok-skip-browser-warning: 1\r\n" if _is_ngrok_url(comfy_url) else ""
         handshake = (
             f"GET {ws_path} HTTP/1.1\r\n"
             f"Host: {host_header}\r\n"
@@ -912,6 +920,7 @@ class WebSocketMonitor(threading.Thread):
             f"Sec-WebSocket-Key: {key}\r\n"
             f"Sec-WebSocket-Version: 13\r\n"
             f"{authorization}"
+            f"{ngrok_hdr}"
             f"User-Agent: {USER_AGENT}\r\n\r\n"
         )
         sock.sendall(handshake.encode("ascii"))

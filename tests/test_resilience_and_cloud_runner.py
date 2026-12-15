@@ -290,10 +290,11 @@ class TestResilienceAndCloudRunner(StudioTestCase):
                 ctx.__exit__ = Mock(return_value=False)
                 return ctx
 
-            scope = {"_H3_TUNNEL_BIN": str(binary)}
+            scope = {"_H3_TUNNEL_BIN": str(binary), "TUNNEL_PROVIDER": "cloudflare"}
             with patch("subprocess.Popen", side_effect=fake_popen), \
                     patch("time.sleep"), \
                     patch("tempfile.NamedTemporaryFile", side_effect=fake_ntf), \
+                    patch("colab.reconnect._verify_public_tunnel", return_value=(True, "")), \
                     patch("colab.reconnect.start_tunnel_watchdog"), \
                     patch.object(Path, "replace", lambda self, target: self):
                 reconnect.start_tunnel(scope)
@@ -335,7 +336,7 @@ class TestResilienceAndCloudRunner(StudioTestCase):
                 ctx.__exit__ = Mock(return_value=False)
                 return ctx
 
-            scope = {"_H3_TUNNEL_BIN": str(binary)}
+            scope = {"_H3_TUNNEL_BIN": str(binary), "TUNNEL_PROVIDER": "cloudflare"}
             with patch("subprocess.Popen", side_effect=fake_popen), \
                     patch("subprocess.run", side_effect=fake_run) as run_mock, \
                     patch("time.sleep"), \
@@ -350,6 +351,113 @@ class TestResilienceAndCloudRunner(StudioTestCase):
             self.assertIn("进程退出码：1", msg)
             self.assertNotIn("https://spoof.invalid/x", msg)
             self.assertTrue(any(c.args[0][0] == "wget" for c in run_mock.call_args_list))
+
+    def test_auto_tunnel_falls_back_to_localhost_run_when_trycloudflare_dns_is_nxdomain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "cloudflared"
+            binary.write_bytes(b"fake")
+            binary.chmod(0o755)
+            cmds = []
+
+            def fake_popen(cmd, *, env, stdout, stderr, **kw):
+                cmds.append(cmd)
+                proc = Mock()
+                proc.poll.return_value = None
+                if "tunnel" in cmd:
+                    stdout.write("INF | https://stalled-dns.trycloudflare.com |\n")
+                else:
+                    stdout.write("tunneled with tls termination, https://backup-h3.lhr.life\n")
+                stdout.flush()
+                return proc
+
+            logs = []
+
+            def fake_ntf(*args, **kwargs):
+                p = root / f"auto-{len(logs)}.log"
+                p.write_text("", encoding="utf-8")
+                logs.append(p)
+                ctx = Mock()
+                ctx.__enter__ = Mock(return_value=SimpleNamespace(name=str(p)))
+                ctx.__exit__ = Mock(return_value=False)
+                return ctx
+
+            def fake_verify(url, scope, proc, **kw):
+                if url.endswith(".trycloudflare.com"):
+                    return False, "Cloudflare 临时隧道 DNS 尚未下发（1.1.1.1 返回 NXDOMAIN）"
+                return True, ""
+
+            scope = {"_H3_TUNNEL_BIN": str(binary), "TUNNEL_PROVIDER": "auto"}
+            with patch("subprocess.Popen", side_effect=fake_popen), \
+                    patch("shutil.which", return_value="/usr/bin/ssh"), \
+                    patch("time.sleep"), \
+                    patch("tempfile.NamedTemporaryFile", side_effect=fake_ntf), \
+                    patch("colab.reconnect._read_colab_secret", return_value=""), \
+                    patch("colab.reconnect._verify_public_tunnel", side_effect=fake_verify), \
+                    patch("colab.reconnect.start_tunnel_watchdog"), \
+                    patch.object(Path, "replace", lambda self, target: self):
+                reconnect.start_tunnel(scope)
+
+            self.assertEqual(scope["tunnel_url"], "https://backup-h3.lhr.life")
+            self.assertEqual(scope["tunnel_provider"], "localhost.run")
+            self.assertTrue(any("nokey@localhost.run" in c for c in cmds))
+
+    def test_ngrok_fixed_domain_and_local_client_header(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ngrok_bin = root / "ngrok"
+            ngrok_bin.write_bytes(b"fake")
+            ngrok_bin.chmod(0o755)
+            seen = {}
+
+            def fake_popen(cmd, *, env, stdout, stderr):
+                seen["cmd"] = cmd
+                seen["env"] = env
+                stdout.write("t=2026-12-15 lvl=info msg=\"started tunnel\" url=https://my-h3.ngrok-free.app\n")
+                stdout.flush()
+                proc = Mock()
+                proc.poll.return_value = None
+                return proc
+
+            logs = []
+
+            def fake_ntf(*args, **kwargs):
+                p = root / f"ngrok-{len(logs)}.log"
+                p.write_text("", encoding="utf-8")
+                logs.append(p)
+                ctx = Mock()
+                ctx.__enter__ = Mock(return_value=SimpleNamespace(name=str(p)))
+                ctx.__exit__ = Mock(return_value=False)
+                return ctx
+
+            scope = {
+                "_H3_NGROK_BIN": str(ngrok_bin),
+                "TUNNEL_PROVIDER": "auto",
+                "NGROK_DOMAIN": "https://my-h3.ngrok-free.app/",
+            }
+            with patch("subprocess.Popen", side_effect=fake_popen), \
+                    patch("time.sleep"), \
+                    patch("tempfile.NamedTemporaryFile", side_effect=fake_ntf), \
+                    patch("colab.reconnect._read_colab_secret", return_value="ngrok-secret-token-123456"), \
+                    patch("colab.reconnect._verify_public_tunnel", return_value=(True, "")), \
+                    patch("colab.reconnect.start_tunnel_watchdog"), \
+                    patch.object(Path, "replace", lambda self, target: self):
+                reconnect.start_tunnel(scope)
+
+            self.assertEqual(scope["tunnel_url"], "https://my-h3.ngrok-free.app")
+            self.assertEqual(scope["tunnel_provider"], "ngrok")
+            self.assertIn("--domain", seen["cmd"])
+            self.assertIn("my-h3.ngrok-free.app", seen["cmd"])
+            self.assertEqual(seen["env"]["NGROK_AUTHTOKEN"], "ngrok-secret-token-123456")
+
+        from h3_studio import comfy_client
+        self.assertTrue(comfy_client._is_ngrok_url("https://my-h3.ngrok-free.app"))
+        self.assertFalse(comfy_client._is_ngrok_url("https://demo.trycloudflare.com"))
+        req = comfy_client.urllib.request.Request("https://my-h3.ngrok-free.app/system_stats")
+        with patch("urllib.request.urlopen") as opened:
+            comfy_client._open_worker("https://my-h3.ngrok-free.app", req, 5, token="")
+            self.assertEqual(req.get_header("Ngrok-skip-browser-warning"), "1")
+            opened.assert_called_once()
 
 
 if __name__ == "__main__":

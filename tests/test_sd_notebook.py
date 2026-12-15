@@ -145,7 +145,8 @@ class TestSDNotebook(unittest.TestCase):
         for choices in ([[XL]], ["COMBO", {"options": [XL]}]):
             stats = {"devices": [{"name": "Test", "vram_total": 1}]}
             catalog = {"CheckpointLoaderSimple": {"input": {"required": {"ckpt_name": choices}}}}
-            responses = [io.BytesIO(json.dumps(data).encode()) for data in (stats, catalog)]
+            doh = {"Status": 0, "Answer": [{"data": "104.16.230.132"}]}
+            responses = [io.BytesIO(json.dumps(data).encode()) for data in (stats, catalog, doh, stats)]
             output = io.StringIO()
             state = {"SD_CHECKS": {XL: None, V15: None}}
             with (patch("subprocess.Popen", side_effect=start) as launch,
@@ -157,7 +158,7 @@ class TestSDNotebook(unittest.TestCase):
                 finally:
                     state["comfy_log"].close()
             self.assertEqual(launch.call_count, 2)
-            self.assertEqual(request.call_args.args[0], "http://127.0.0.1:8188/object_info/CheckpointLoaderSimple")
+            self.assertEqual(request.call_args_list[1].args[0], "http://127.0.0.1:8188/object_info/CheckpointLoaderSimple")
             self.assertEqual(state["checkpoints"], [XL])
             self.assertIn("未识别到 " + V15, output.getvalue())
 

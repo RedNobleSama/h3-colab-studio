@@ -93,8 +93,9 @@ class TestQuickStart(unittest.TestCase):
         self.calls.append(cmd)
 
     def start_process(self, cmd, *, stdout, **kw):
-        if "tunnel" in cmd:
-            self.assertEqual(Path(cmd[0]), self.home / "cloudflared")
+        if "tunnel" in cmd or "nokey@localhost.run" in cmd:
+            if "tunnel" in cmd:
+                self.assertEqual(Path(cmd[0]), self.home / "cloudflared")
             self.assertFalse({"HF_TOKEN", "H3_AUTH_SHA256", "H3_COLAB_TOKEN"} & kw["env"].keys())
             stdout.write(self.tunnel_link)
             stdout.close()
@@ -111,6 +112,14 @@ class TestQuickStart(unittest.TestCase):
 
     def stats(self, request, **kw):
         url = request if isinstance(request, str) else request.full_url
+        if url.startswith("https://cloudflare-dns.com/dns-query"):
+            self.assertIsNone(request.get_header("Authorization"))
+            return io.BytesIO(json.dumps({"Status": 0, "Answer": [{"data": "104.16.230.132"}]}).encode())
+        if url.startswith("https://") and url.endswith("/system_stats"):
+            self.assertIsNone(request.get_header("Authorization"))
+            if self.active.get("ENABLE_TOKEN", True):
+                raise urllib.error.HTTPError(url, 401, "denied", {}, None)
+            return io.BytesIO(json.dumps({"devices": [{"name": "L4", "vram_total": 1}]}).encode())
         self.assertTrue(url.startswith("http://127.0.0.1:8188/"))
         if isinstance(request, str):
             raise urllib.error.HTTPError(request, 401, "denied", {}, None)
