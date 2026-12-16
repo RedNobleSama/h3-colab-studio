@@ -156,6 +156,11 @@
       <label>算力地址<input id="colabUrlInput" type="text" placeholder="https://xxxx.trycloudflare.com" autocomplete="off" spellcheck="false" /></label>
       <label>访问口令<input id="workerToken" type="password" placeholder="Colab 口令" aria-label="Colab 访问口令" autocomplete="off" /></label>
       <p>地址没变时可以留空，沿用已保存的口令。随机口令可在 Colab 运行 <code>show_colab_token()</code> 再查看。</p>
+      <div class="tunnel-panel">
+        <label><input type="checkbox" id="autoTunnelSync" checked>断线后自动切换地址</label>
+        <div id="tunnelStatus" role="status">首次连接后，工作台会与原 Colab 实例配对。</div>
+        <p>临时地址（trycloudflare / ngrok 免费域名）会在断线时自动换址，保留原队列、不重复提交。固定域名（推荐）地址不会变化，无需切换。关闭开关可停止本机自动切换。</p>
+      </div>
       <div class="cap-strip" id="capStrip"><span id="gpuSummary" role="status">尚未连接。连接前可以先准备素材和分镜。</span><div class="cap-badges" id="capBadges"></div></div>
       <div id="workerSync" class="worker-sync" role="status" hidden></div>
       <details id="workerRecovery" hidden>
@@ -165,7 +170,7 @@
           <li>若原 Colab 内核还在，保持配置不变，只勾选 <code>RECONNECT_TUNNEL</code>，运行一键版或分步版 ③，获取新地址后取消勾选。不要重启算力端。</li>
           <li>如果换了新实例，连接新地址后点下方「一键恢复断线任务」：会先自动扫描队列、历史和 <code>MyDrive/h3-colab/outputs</code> 成品备份（零 GPU 消耗），找不到的任务再按断点续跑。</li>
         </ol>
-        <p>建议在一键版中保持默认 <code>DRIVE_DIR = "h3-colab"</code> 与成品备份开启，也可配置固定域名隧道（<code>USE_NAMED_TUNNEL</code>）。</p>
+        <p>建议保持默认 <code>DRIVE_DIR = "h3-colab"</code> 与成品备份开启。想彻底告别换地址：有域名就配 <code>USE_NAMED_TUNNEL</code> + <code>NAMED_TUNNEL_URL</code> + 密钥 <code>CLOUDFLARE_TUNNEL_TOKEN</code>；没有域名就用免费 ngrok Static Domain（<code>NGROK_DOMAIN</code> + 密钥 <code>NGROK_AUTHTOKEN</code>）。再配 <code>H3_COLAB_TOKEN</code> + <code>USE_CUSTOM_TOKEN</code>，之后启动会自动优先复用固定地址。</p>
       </details>
       <details id="workerAdvice" class="hidden worker-advice"><summary>算力配置建议</summary><div id="workerAdviceBody"></div></details>
     </div>

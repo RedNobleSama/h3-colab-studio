@@ -346,3 +346,9 @@ button[aria-busy="true"]::before {
 .package-item > input { margin: 0 6px 0 0; }
 #packageStatus:empty, #packageInfo:empty, #packageNote:empty { display: none; }
 #packageStatus, #packageInfo { overflow-wrap: anywhere; }
+
+.tunnel-panel { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
+#workerDialog .tunnel-panel label { display: flex; align-items: center; gap: 8px; margin: 0; cursor: pointer; }
+#workerDialog .tunnel-panel input { flex: none; width: 16px; height: 16px; margin: 0; }
+#tunnelStatus { font-size: 13px; line-height: 1.5; margin-top: 6px; color: var(--text); }
+#workerDialog .tunnel-panel p { margin: 4px 0 0; font-size: 12px; }

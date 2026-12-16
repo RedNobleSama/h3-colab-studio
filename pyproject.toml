@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "h3-colab-studio"
-version = "0.34.1"
+version = "0.34.2"
 description = "Local Web Studio and CLI for MiniMax H3, MiniMax-H3-Image and Stable Diffusion on Colab ComfyUI"
 readme = "README.md"
 requires-python = ">=3.10"

@@ -42,6 +42,7 @@ AUDIO_EXT = {".wav", ".mp3", ".flac", ".ogg", ".m4a", ".aac"}
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "colab_url": "",
+    "auto_tunnel_sync": True,
     "auto_free_on_switch": False,
     "rewriter": {
         "provider": "gemini",  # "gemini" | "openai"
@@ -324,6 +325,8 @@ def save_config(patch: dict[str, Any]) -> dict[str, Any]:
                 rw["vision_model"] = model.strip()
         if "auto_free_on_switch" in filtered and not isinstance(filtered["auto_free_on_switch"], bool):
             raise ValueError("自动释放显存选项必须为布尔值。")
+        if "auto_tunnel_sync" in filtered and not isinstance(filtered["auto_tunnel_sync"], bool):
+            raise ValueError("自动同步地址选项必须为布尔值。")
         if "colab_url" in filtered:
             filtered["colab_url"] = normalize_url(filtered["colab_url"])
 

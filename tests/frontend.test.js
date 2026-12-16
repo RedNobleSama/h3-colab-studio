@@ -3088,3 +3088,25 @@ test("剪辑另存时创建独立项目，切换到新项目并保留当前创�
   assert.equal(stored.dirty, false);
   assert.equal(JSON.parse(stored.serialized).edit, undefined);
 });
+
+test("自动换址只跟随已配对的原地址，保留用户输入及未保存的口令", async () => {
+  const {ctx, $, state, responses, calls} = await studio();
+  const old = "https://a.trycloudflare.com", url = "https://b.app.lhr.life";
+  state.config.colab_url = old;
+  responses["/api/colab/sync"] = {enabled:true, state:"ready", previous:[old], url, changed_at:1};
+  responses["/api/colab/check"] = {url, gpu:"L4", has_colab_token:true, capabilities:{}};
+  $("colabUrlInput").value = "https://manual.invalid";
+  await ctx.refreshTunnelSync();
+  assert.equal($("colabUrlInput").value, "https://manual.invalid");
+  $("colabUrlInput").value = old;
+  $("workerToken").value = "draft";
+  await ctx.refreshTunnelSync();
+  assert.equal($("workerToken").value, "draft");
+  assert.equal($("colabUrlInput").value, old);
+  $("workerToken").value = "";
+  await ctx.refreshTunnelSync();
+  assert.equal($("colabUrlInput").value, url);
+  assert.equal(state.config.colab_url, url);
+  assert.match($("tunnelStatus").textContent, /备用通道就绪/);
+  assert.deepEqual(calls.filter(c=>c.url.endsWith("/check")).map(c=>c.body), [{colab_url:url,save:false}]);
+});

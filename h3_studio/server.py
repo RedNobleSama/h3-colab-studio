@@ -19,6 +19,7 @@ from . import (action_logic, action_review, cast_review, checkpoints, clips, cut
                lora_jobs, package_transfers, postprocess, presets, project_package, projects, recovery, reference_check)
 from .batch import submit_images, submit_videos, submit_views
 from .comfy_client import COMFY, MONITOR, ComfyError
+from .tunnel_sync import SYNC
 from .config import (
     DATA_DIR,
     LIBRARY_DIR,
@@ -277,6 +278,9 @@ class StudioHandler(BaseHTTPRequestHandler):
                 self._serve_file(target, cache="public, max-age=3600")
                 return
 
+            if path == "/api/colab/sync":
+                self._send_json({"ok": True, **SYNC.snapshot()})
+                return
             if path == "/api/config":
                 cfg = load_config()
                 self._send_json({
@@ -530,6 +534,8 @@ class StudioHandler(BaseHTTPRequestHandler):
 
             if path == "/api/config":
                 cfg = _save_config(body)
+                if "auto_tunnel_sync" in body:
+                    SYNC.wake.set()
                 self._send_json({"ok": True, "config": public_config(cfg)})
                 return
 
@@ -548,7 +554,10 @@ class StudioHandler(BaseHTTPRequestHandler):
                     patch = {"colab_url": info["url"]}
                     if token:
                         patch["colab_token"] = token
-                    saved = _save_config(patch, started=started)
+                    with STORAGE_LOCK:
+                        saved = _save_config(patch, started=started)
+                        if saved["colab_url"] == info["url"] and started == _last_url_update:
+                            SYNC.reset()
                     if info.get("queue") and saved.get("colab_url") == info["url"]:
                         wake_reconnected(info["url"])
                 self._send_json(info)
@@ -822,6 +831,8 @@ def run_server(host: str | None = None, port: int = 8190, *, save_host: bool = F
         stop_event = threading.Event()
         poller = threading.Thread(target=_background_poller, args=(stop_event,), daemon=True)
         poller.start()
+        sync = threading.Thread(target=SYNC.run, args=(stop_event, _save_config), name="h3-tunnel-sync", daemon=True)
+        sync.start()
         address, port = httpd.server_address
         local = "127.0.0.1" if address == "0.0.0.0" else host
         print(f"H3 Colab Studio Web Console running at http://{local}:{port}", flush=True)
@@ -835,5 +846,7 @@ def run_server(host: str | None = None, port: int = 8190, *, save_host: bool = F
             print("\nShutting down H3 Colab Studio...")
         finally:
             stop_event.set()
+            SYNC.wake.set()
+            sync.join(timeout=2)
             edit_queue.shutdown()
             poller.join(timeout=2)

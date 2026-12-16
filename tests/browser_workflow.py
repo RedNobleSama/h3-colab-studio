@@ -96,6 +96,49 @@ class BrowserWorkflow(unittest.TestCase):
             return json.dumps(report)
         return answer
 
+    def test_mobile_follows_paired_worker_without_reloading_or_submitting(self):
+        import hashlib
+        import hmac
+        from h3_studio import tunnel_sync
+        token = "test-token-isolated-worker"
+        original = config.load_config()["colab_url"]
+        backup = original.replace("127.0.0.1", "localhost")
+        key = hashlib.sha256(token.encode()).digest()
+
+        class PairedWorker(fixture.LocalVideoHandler):
+            def do_GET(self):
+                if self.path == "/h3/tunnel":
+                    if self.server.lost and self.headers["Host"].startswith("127."):
+                        return self.send_error(502)
+                    body = json.dumps(["a"*32, original, backup])
+                    message = "h3-response:" + self.headers["X-H3-Nonce"] + ":" + body
+                    return self.respond({"route": body, "proof": hmac.new(key, message.encode(), "sha256").hexdigest()})
+                return super().do_GET()
+
+        sync = tunnel_sync.TunnelSync()
+        self.worker.RequestHandlerClass = PairedWorker
+        self.worker.lost = False
+        config.save_config({"colab_token": token})
+        with patch.object(server, "SYNC", sync), patch.object(tunnel_sync, "_temporary",
+                                                             side_effect=lambda u:u in (original, backup)):
+            sync.tick(server._save_config)
+            page = self.open(360)
+            get = page.locator
+            get("#workerOpen").click()
+            expect(get("#tunnelStatus")).to_contain_text("备用通道就绪")
+            self.worker.lost = True
+            sync.tick(server._save_config)
+            sync.tick(server._save_config)
+            expect(get("#colabUrlInput")).to_have_value(backup)
+            expect(get("#workerLabel")).to_have_text("Colab 已连接")
+            expect(get("#tunnelStatus")).to_contain_text("已切换")
+            self.assertFalse(get("#workerDialog").evaluate("el => el.scrollWidth > el.clientWidth + 2"))
+            get("#autoTunnelSync").uncheck()
+            expect(get("#tunnelStatus")).to_contain_text("已关闭")
+            self.assertFalse(config.load_config()["auto_tunnel_sync"])
+            self.assertFalse(self.worker.prompts)
+            self.assertFalse(self.errors + self.outside)
+
     def test_worker_recovery_mobile_recovers_original_queue_without_new_submission(self):
         class NetworkWorker(fixture.LocalVideoHandler):
             def do_GET(self):

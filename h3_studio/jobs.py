@@ -2633,6 +2633,23 @@ def _sync_failed(job: dict[str, Any], reason: str | Exception) -> None:
                 sync_since=job.get("sync_since", now), sync_failures=failures, retry_after=now + delay)
 
 
+def follow_worker(previous: list[str], url: str) -> None:
+    """Repoint only a verified session's live records. Never replay a submission."""
+    with storage_transaction():
+        records = load_json(JOBS_PATH, [])
+        changed = False
+        for job in records:
+            if job.get("colab_url") not in previous or job["id"] in _TRANSFERRING:
+                continue
+            if job["status"] not in REMOTE_STATES + ("review", "paused"):
+                continue
+            job["colab_url"] = url
+            job.pop("retry_after", None)
+            changed = True
+        if changed:
+            save_json(JOBS_PATH, records)
+
+
 def wake_reconnected(url: str) -> None:
     """Allow the next normal poll to check this verified endpoint. Do not move or replay jobs."""
     with storage_transaction():

@@ -320,5 +320,103 @@ class TestCheckpointsAndRecovery(unittest.TestCase):
         start.assert_called_once()
 
 
+class TestFixedTunnelPriority(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.token = "cf-secret-token-" + "x" * 30
+        self.proc = Mock(**{"poll.return_value": None})
+        binary = self.root / "cloudflared"
+        binary.write_bytes(b"fake")
+        binary.chmod(0o755)
+        self.binary = binary
+
+    def remember(self, provider, url):
+        (self.root / "tunnel.json").write_text(json.dumps({
+            "version": 2, "url": "https://old.trycloudflare.com",
+            "fixed": {"provider": provider, "url": url},
+        }), encoding="utf-8")
+
+    def scope(self, **extra):
+        return dict(_H3_DRIVE_ROOT=self.root, TUNNEL_PROVIDER="auto",
+                    _H3_TUNNEL_BIN=str(self.binary), _H3_VERIFY_PUBLIC_TUNNEL=False, **extra)
+
+    def launch(self, calls, quick_url="https://fresh.trycloudflare.com"):
+        def fake(scope, binary, attempts, env, *, use_named, named_url, named_token, verify_public):
+            calls.append(("named" if use_named else "quick", named_url))
+            if use_named and calls[-1] == ("named", "https://down.example.com"):
+                return None, "", None, ["=== named ===\n"], "no tunnel", 1
+            if use_named:
+                return self.proc, named_url, None, [], "", None
+            return self.proc, quick_url, None, [], "", None
+        return fake
+
+    def start(self, scope, secret, calls):
+        with patch("colab.reconnect._read_colab_secret", side_effect=lambda name, required=False: secret.get(name, "")), \
+                patch("colab.reconnect._launch_cloudflared_attempts", side_effect=self.launch(calls)), \
+                patch("colab.reconnect._write_failed_log"), \
+                patch("colab.reconnect.start_tunnel_watchdog"):
+            reconnect.start_tunnel(scope)
+
+    def test_auto_reuses_remembered_named_domain_before_quick_tunnel(self):
+        self.remember("named", "https://h3.example.com/")
+        scope, calls = self.scope(), []
+        self.start(scope, {"CLOUDFLARE_TUNNEL_TOKEN": self.token}, calls)
+        self.assertEqual(calls, [("named", "https://h3.example.com")])
+        self.assertEqual(scope["tunnel_url"], "https://h3.example.com")
+        self.assertEqual(scope["tunnel_provider"], "cloudflare-named")
+        self.assertEqual(scope["_h3_tunnel_fixed"], {"provider": "named", "url": "https://h3.example.com"})
+        self.assertTrue(reconnect._valid_active_url(scope))
+        self.assertFalse(reconnect._wants_backup(scope))
+        saved = json.loads((self.root / "tunnel.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["fixed"], {"provider": "named", "url": "https://h3.example.com"})
+        self.assertTrue(saved["named"])
+
+    def test_remembered_domain_needs_its_colab_secret(self):
+        self.remember("named", "https://h3.example.com/")
+        scope, calls = self.scope(), []
+        self.start(scope, {}, calls)
+        self.assertEqual(calls, [("quick", "")])
+        self.assertEqual(scope["tunnel_url"], "https://fresh.trycloudflare.com")
+        self.assertNotIn("_h3_tunnel_fixed", scope)
+
+    def test_failed_remembered_domain_falls_back_and_is_retried_next_time(self):
+        self.remember("named", "https://down.example.com/")
+        scope, calls = self.scope(), []
+        self.start(scope, {"CLOUDFLARE_TUNNEL_TOKEN": self.token}, calls)
+        self.assertEqual(calls, [("named", "https://down.example.com"), ("quick", "")])
+        self.assertEqual(scope["tunnel_provider"], "cloudflare")
+        self.assertNotIn("_h3_tunnel_fixed", scope)
+        saved = json.loads((self.root / "tunnel.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["fixed"], {"provider": "named", "url": "https://down.example.com/"})
+
+    def test_remembered_ngrok_domain_uses_fixed_hostname(self):
+        self.remember("ngrok", "my-h3.ngrok-free.app")
+        scope, calls = self.scope(), []
+        launched = {}
+
+        def fake_ngrok(scope, *, domain, token, verify_public):
+            launched.update(domain=domain, token=token)
+            return self.proc, "https://my-h3.ngrok-free.app", None, "", None
+
+        with patch("colab.reconnect._read_colab_secret", return_value="ngrok-secret-token-123456"), \
+                patch("colab.reconnect._launch_ngrok", side_effect=fake_ngrok), \
+                patch("colab.reconnect.start_tunnel_watchdog"):
+            reconnect.start_tunnel(scope)
+        self.assertEqual(launched["domain"], "my-h3.ngrok-free.app")
+        self.assertEqual(scope["tunnel_provider"], "ngrok")
+        self.assertEqual(scope["_h3_tunnel_fixed"], {"provider": "ngrok", "url": "my-h3.ngrok-free.app"})
+        self.assertTrue(reconnect._valid_active_url(scope))
+
+    def test_notebook_puts_fixed_domain_before_temporary_tunnel(self):
+        from colab import build_notebook
+        form = build_notebook.WORKER_FORM
+        self.assertLess(form.index("USE_NAMED_TUNNEL"), form.index("TUNNEL_PROVIDER"))
+        self.assertLess(form.index("NGROK_DOMAIN"), form.index("TUNNEL_PROVIDER"))
+        self.assertIn("固定地址只需配置一次", build_notebook.CELLS[3]["source"])
+        self.assertIn("固定地址（推荐）", build_notebook.QUICK_INTRO)
+
+
 if __name__ == "__main__":
     unittest.main()

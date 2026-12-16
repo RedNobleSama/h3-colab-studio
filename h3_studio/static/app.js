@@ -131,6 +131,40 @@ function escapeHtml(s) {
 // ------------------------------------------------------------------ Colab connection
 
 let colabCheckId = 0;
+let syncCheckId = 0;
+
+async function refreshTunnelSync() {
+  const toggle = $("autoTunnelSync");
+  if (!state.config || toggle.disabled) return;
+  const id = ++syncCheckId;
+  const data = await api("/api/colab/sync");
+  if (id !== syncCheckId || toggle.disabled || !data.state) return;
+  toggle.checked = data.enabled;
+  state.config.auto_tunnel_sync = data.enabled;
+  const labels = {
+    waiting:"等待配对", fixed:"固定域名 · 地址不会变化，无需自动切换。",
+    manual:"需使用临时 HTTPS 地址和已保存的访问口令。固定地址无需切换。",
+    unsupported:"尚未配对。请检查口令和笔记本版本。", off:"已关闭自动切换",
+    paired:"已配对 · 备用通道尚未就绪", ready:"已配对 · 备用通道就绪",
+    retrying:"正在尝试重连原实例。请先保留 Colab 运行时。",
+    different:"检测到不同的 Colab 实例。请手动检测连接，原任务未迁移。",
+  };
+  const status = $("tunnelStatus");
+  const updated = data.changed_at ? " · " + new Date(data.changed_at * 1000).toLocaleTimeString("zh-CN") + " 已切换" : "";
+  status.textContent = data.url ? (labels[data.state] || "等待配对") + updated : "首次连接后，工作台会与原 Colab 实例配对。";
+  const input = $("colabUrlInput");
+  const current = input.value.trim().replace(/\/+$/, "");
+  if (!data.enabled || !data.url || !data.previous?.includes(current) || current === data.url) return;
+  if ($("workerToken").value || current !== state.config.colab_url || $("btnCheckColab").disabled) {
+    status.textContent += " · 正在编辑或检测地址，已保留当前输入。";
+    return;
+  }
+  input.value = state.config.colab_url = data.url;
+  state.colabInfo = null;
+  renderColabStatus(null);
+  toast("已自动切换到原 Colab 实例的新地址，正在核对队列。", "ok");
+  await checkColab(false);
+}
 
 function onColabUrlChanged() {
   // 检测可能还在等待远端响应，旧地址的结果不能覆盖新地址的状态。
@@ -218,7 +252,10 @@ async function checkColab(save = true) {
       body: JSON.stringify({ colab_url: url, save, ...(token ? { colab_token: token } : {}) }),
     });
     if (checkId !== colabCheckId) return;
-    if (save && state.config) state.config.colab_url = info.url || url;
+    if (save && state.config) {
+      state.config.colab_url = info.url || url;
+      $("colabUrlInput").value = state.config.colab_url;
+    }
     if (token && token === $("workerToken").value.trim()) $("workerToken").value = "";
     state.colabInfo = info;
     renderColabStatus(info);
@@ -2122,6 +2159,7 @@ async function loadJobs(poll = false) {
 async function loadConfig() {
   const data = await api("/api/config");
   state.config = data.config;
+  $("autoTunnelSync").checked = state.config.auto_tunnel_sync !== false;
   renderGuidesStatus(data.guides);
   if (colabCheckId || $("colabUrlInput").value.trim()) return;
   $("colabUrlInput").value = state.config.colab_url || "";
@@ -2267,6 +2305,22 @@ function init() {
     } catch (e) { toast(e.message, "err"); }
   });
   $("btnCheckColab").addEventListener("click", () => checkColab(true));
+  $("autoTunnelSync").addEventListener("change", async () => {
+    const toggle = $("autoTunnelSync");
+    toggle.disabled = true;
+    try {
+      const {config} = await api("/api/config", {
+        method: "POST", body: JSON.stringify({auto_tunnel_sync:toggle.checked}),
+      });
+      state.config.auto_tunnel_sync = config.auto_tunnel_sync;
+    } catch (e) {
+      toggle.checked = !toggle.checked;
+      toast(e.message, "err");
+    } finally {
+      toggle.disabled = false;
+      refreshTunnelSync().catch(() => {});
+    }
+  });
   $("btnDiagnoseNet")?.addEventListener("click", async () => {
     const url = ($("colabUrlInput").value || "").trim();
     if (!url) return toast("请先填写 Colab 算力地址。", "err");
@@ -2535,7 +2589,8 @@ function init() {
   syncSecondsUI($("secondsInput").value);
   updateEngineUI();
   updateWordCount();
-  loadConfig().catch((e) => toast(e.message, "err"));
+  loadConfig().then(refreshTunnelSync).catch((e) => toast(e.message, "err"));
+  setInterval(() => refreshTunnelSync().catch(() => {}), 5000);
   loadAssets().then(() => globalThis.studioProjects?.init()).catch((e) => toast(e.message, "err"));
   loadJobs();
   setInterval(() => loadJobs(true), 3000);

@@ -128,8 +128,21 @@ def _clean_ngrok_domain(raw):
     return cleaned.lower()
 
 
+def _fixed_active_url(scope, url):
+    fixed = scope.get("_h3_tunnel_fixed") or {}
+    if fixed.get("provider") == "named":
+        expected = _named_tunnel_url(fixed.get("url", ""))
+        return bool(expected and url and url.rstrip("/") == expected)
+    if fixed.get("provider") == "ngrok":
+        domain = _clean_ngrok_domain(fixed.get("url", ""))
+        return bool(domain and url and url.rstrip("/").lower() == f"https://{domain}")
+    return False
+
+
 def _valid_active_url(scope):
     url = scope.get("tunnel_url")
+    if scope.get("_h3_tunnel_fixed"):
+        return _fixed_active_url(scope, url)
     if scope.get("USE_NAMED_TUNNEL"):
         expected = _named_tunnel_url(scope.get("NAMED_TUNNEL_URL", ""))
         return bool(expected and url and url.rstrip("/") == expected)
@@ -137,6 +150,41 @@ def _valid_active_url(scope):
     if ngrok_domain and (scope.get("TUNNEL_PROVIDER", "auto") in ("auto", "ngrok")):
         return bool(url and url.rstrip("/").lower() == f"https://{ngrok_domain}")
     return _tunnel_url(url) or _ngrok_url(url) or _lhr_url(url)
+
+
+def _tunnel_state_record(scope):
+    import json
+    from pathlib import Path
+    targets = [Path("/content/h3-tunnel-state.json")]
+    root = scope.get("_H3_DRIVE_ROOT")
+    if root:
+        targets.append(Path(root) / "tunnel.json")
+    for path in targets:
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return data
+    return {}
+
+
+def _detect_fixed_tunnel(scope):
+    """Reuse the fixed domain remembered by a previous session once its Colab secret still exists."""
+    fixed = _tunnel_state_record(scope).get("fixed")
+    if not isinstance(fixed, dict):
+        return None
+    if fixed.get("provider") == "named":
+        url = _named_tunnel_url(fixed.get("url", ""))
+        if url and _read_colab_secret("CLOUDFLARE_TUNNEL_TOKEN", required=False):
+            return "named", url
+    elif fixed.get("provider") == "ngrok":
+        domain = _clean_ngrok_domain(fixed.get("url", ""))
+        if domain and _read_colab_secret("NGROK_AUTHTOKEN", required=False):
+            return "ngrok", domain
+    return None
 
 
 def _publish_tunnel_state(scope):
@@ -148,11 +196,20 @@ def _publish_tunnel_state(scope):
     url = (scope.get("tunnel_url") or "").rstrip("/")
     if not url:
         return
+    fixed = scope.get("_h3_tunnel_fixed") or {}
+    if not fixed:
+        # Keep the last fixed-domain hint so the next run can retry it after a temporary fallback.
+        prior = _tunnel_state_record(scope).get("fixed")
+        if isinstance(prior, dict):
+            fixed = prior
     record = {
-        "version": 1,
+        "version": 2,
+        "session": scope.get("_h3_tunnel_session", ""),
+        "backup": scope.get("_h3_backup_url", ""),
         "url": url,
         "provider": scope.get("tunnel_provider", "cloudflare"),
-        "named": bool(scope.get("USE_NAMED_TUNNEL") or _clean_ngrok_domain(scope.get("NGROK_DOMAIN", ""))),
+        "named": bool(fixed or scope.get("USE_NAMED_TUNNEL") or _clean_ngrok_domain(scope.get("NGROK_DOMAIN", ""))),
+        "fixed": {"provider": fixed.get("provider", ""), "url": fixed.get("url", "")} if fixed else None,
         "token_protected": bool(scope.get("ENABLE_TOKEN", True)),
         "updated_at": round(time.time(), 1),
     }
@@ -384,37 +441,123 @@ def _summarize_tunnel_failure(text, exit_code=None, *, redact_secret="", provide
     return "\n".join(parts) or "未收到可用的隧道地址"
 
 
+def _drop_backup(scope, *, promote=False):
+    proc = scope.pop("_h3_backup_proc", None)
+    url = scope.pop("_h3_backup_url", "")
+    log = scope.pop("_h3_backup_log", None)
+    scope.pop("_h3_backup_misses", None)
+    if promote:
+        scope.pop("_h3_backup_after", None)
+        _commit_tunnel(scope, proc, url, "localhost.run", log, scope.get("tunnel_proc"))
+    else:
+        _stop(proc)
+        if log is not None:
+            log.unlink(missing_ok=True)
+
+
+def _wants_backup(scope):
+    import time
+    from pathlib import Path
+    session = scope.get("_h3_tunnel_session")
+    if (not session or not scope.get("ENABLE_TOKEN", True)
+            or scope.get("_h3_tunnel_fixed")
+            or scope.get("TUNNEL_PROVIDER", "auto") != "auto"
+            or scope.get("USE_NAMED_TUNNEL") or scope.get("NGROK_DOMAIN")):
+        return False
+    try:
+        return time.time() - Path("/content", "h3-sync-" + session).stat().st_mtime < 1800
+    except OSError:
+        return False
+
+
+def _local_ready(scope):
+    import urllib.error
+    try:
+        if not _local_json(scope, "/system_stats").get("devices"):
+            return False
+        if not scope.get("ENABLE_TOKEN", True):
+            return True
+        try:
+            _local_json(scope, "/system_stats", anonymous=True)
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            return exc.code == 401
+    except Exception:
+        pass
+    return False
+
+
+def _maintain_tunnels(scope):
+    """Called under the tunnel lock. Never restart the worker or its queue."""
+    import time
+    url = scope.get("tunnel_url", "")
+    alive = _alive(scope.get("tunnel_proc")) and _valid_active_url(scope)
+    auth = bool(scope.get("ENABLE_TOKEN", True))
+    healthy = alive and _probe_public_url(url, expect_auth=auth)[0]
+    misses = 0 if healthy else scope.get("_h3_public_misses", 0) + 1
+    scope["_h3_public_misses"] = misses
+    wanted = _wants_backup(scope)
+    spare = scope.get("_h3_backup_url")
+    usable = False
+    if spare:
+        running = _alive(scope.get("_h3_backup_proc"))
+        usable = running and wanted and _probe_public_url(spare, expect_auth=True)[0]
+        failures = 0 if usable else scope.get("_h3_backup_misses", 0) + 1
+        scope["_h3_backup_misses"] = failures
+        if not running or not wanted or failures >= 3:
+            _drop_backup(scope)
+            _publish_tunnel_state(scope)
+    if not alive or misses >= 3:
+        if not _local_ready(scope):
+            raise RuntimeError("本机 ComfyUI 忙碌或访问保护未确认，暂缓换址。")
+        if usable:
+            _drop_backup(scope, promote=True)
+        else:
+            start_tunnel(scope)
+        print(f"✅ [隧道守护] 原队列已保留，新地址 {scope['tunnel_url']}", flush=True)
+        return
+    if (not healthy or not wanted or scope.get("_h3_backup_url")
+            or time.monotonic() < scope.get("_h3_backup_after", 0)):
+        return
+    scope["_h3_backup_after"] = time.monotonic() + 120
+    if not _local_ready(scope):
+        return
+    proc, other, log, _, _ = _launch_localhost_run(scope, verify_public=True)
+    if proc is None or not other or other == url:
+        _stop(proc)
+        if log is not None:
+            log.unlink(missing_ok=True)
+        return
+    scope.update(_h3_backup_proc=proc, _h3_backup_url=other, _h3_backup_log=log)
+    _publish_tunnel_state(scope)
+    print("✅ [隧道守护] 工作台备用连接已就绪。", flush=True)
+
+
 def start_tunnel_watchdog(scope):
-    """Auto-heal the tunnel if the tunnel process exits while ComfyUI is still alive."""
+    """Probe public reachability, even if the process is still running."""
     import threading
 
     existing = scope.get("_h3_tunnel_watchdog")
-    if existing is not None and existing.is_alive():
+    stop_event = scope.get("_h3_tunnel_watchdog_stop")
+    if existing is not None and existing.is_alive() and stop_event is not None and not stop_event.is_set():
         return
     stop_event = threading.Event()
     scope["_h3_tunnel_watchdog_stop"] = stop_event
 
     def _watch():
-        backoff = 5
-        while not stop_event.wait(15):
+        delay = 15
+        while not stop_event.wait(delay):
             lock = _tunnel_lock(scope)
             if not lock.acquire(blocking=False):
                 continue
             try:
-                if not _alive(scope.get("comfy_proc")):
+                if stop_event.is_set() or not _alive(scope.get("comfy_proc")):
                     return
-                if _alive(scope.get("tunnel_proc")) and _valid_active_url(scope):
-                    backoff = 5
-                    continue
-                print("⚠️ [隧道守护] 检测到公网隧道进程已退出，正在自动重建（保留 ComfyUI 与队列）…", flush=True)
-                _restore_tunnel(scope)
-                print(f"✅ [隧道守护] 已恢复新地址：{scope.get('tunnel_url', '').rstrip('/')}", flush=True)
-                backoff = 5
+                _maintain_tunnels(scope)
+                delay = 15
             except Exception as exc:
-                print(f"⚠️ [隧道守护] 自动重建失败：{exc}，{backoff} 秒后重试…", flush=True)
-                if stop_event.wait(backoff):
-                    return
-                backoff = min(60, backoff * 2)
+                delay = min(120, delay * 2)
+                print(f"⚠️ [隧道守护] 暂未恢复（{type(exc).__name__}），{delay} 秒后再检查。", flush=True)
             finally:
                 lock.release()
 
@@ -646,10 +789,14 @@ def _launch_localhost_run(scope, *, verify_public):
         raise
 
 
-def _commit_tunnel(scope, proc, url, provider, logfile, previous):
+def _commit_tunnel(scope, proc, url, provider, logfile, previous, fixed=None):
     if logfile is not None:
         logfile.replace("/content/cloudflared.log")
-    scope.update(tunnel_proc=proc, tunnel_url=url, tunnel_provider=provider)
+    if fixed:
+        scope["_h3_tunnel_fixed"] = {"provider": fixed[0], "url": fixed[1]}
+    else:
+        scope.pop("_h3_tunnel_fixed", None)
+    scope.update(tunnel_proc=proc, tunnel_url=url, tunnel_provider=provider, _h3_public_misses=0)
     _publish_tunnel_state(scope)
     start_tunnel_watchdog(scope)
     try:
@@ -673,6 +820,16 @@ def start_tunnel(scope):
         if raw_ngrok_domain and not ngrok_domain:
             raise ValueError("NGROK_DOMAIN 格式无效，请填写类似 my-h3.ngrok-free.app 的域名。")
 
+        # Fixed domains configured in a previous session are retried first in auto mode.
+        detected = None
+        if provider == "auto" and not use_named and not ngrok_domain:
+            try:
+                detected = _detect_fixed_tunnel(scope)
+            except Exception:
+                detected = None
+        if detected and detected[0] == "ngrok":
+            ngrok_domain = detected[1]
+
         previous = scope.get("tunnel_proc")
         verify_public = bool(scope.get("_H3_VERIFY_PUBLIC_TUNNEL", True))
         all_logs = []
@@ -685,56 +842,82 @@ def start_tunnel(scope):
             if lf is not None:
                 lf.unlink(missing_ok=True)
 
-        # 1. Cloudflare Named Tunnel (permanent fixed domain — highest priority when enabled)
+        # 1. Cloudflare Named Tunnel (fixed domain — explicit, or remembered from a previous session)
+        named_url = ""
+        named_optional = False
         if use_named:
             named_url = _named_tunnel_url(scope.get("NAMED_TUNNEL_URL", ""))
             if not named_url:
                 raise ValueError("启用固定隧道时，请填写有效的 https:// 固定域名（例如 https://h3.example.com）。")
-            named_token = _read_colab_secret("CLOUDFLARE_TUNNEL_TOKEN", required=True)
-            if not 20 <= len(named_token) <= 4096 or any(not 33 <= ord(c) <= 126 for c in named_token):
-                raise ValueError("CLOUDFLARE_TUNNEL_TOKEN 格式无效，请在 Cloudflare Zero Trust 复制完整隧道令牌。")
-            secret_to_redact = named_token
-            binary = Path(scope.get("_H3_TUNNEL_BIN", "/content/cloudflared"))
-            if not binary.exists():
-                _download_cloudflared(binary)
-            proc_env = dict(_base_tunnel_env(), TUNNEL_TOKEN=named_token)
-            attempts = [
-                ([str(binary), "tunnel", "--no-autoupdate", "run"], 45, "默认协议"),
-                ([str(binary), "tunnel", "--no-autoupdate", "--protocol", "http2", "run"], 45, "HTTP/2"),
-            ]
-            proc, url, lf, logs, last_text, last_rc = _launch_cloudflared_attempts(
-                scope, binary, attempts, proc_env,
-                use_named=True, named_url=named_url, named_token=named_token, verify_public=verify_public,
-            )
-            if proc is not None and url:
-                _commit_tunnel(scope, proc, url, "cloudflare-named", lf, previous)
-                return
-            all_logs.extend(logs)
-            last_logfile = lf
-            _write_failed_log(last_logfile, all_logs, secret_to_redact)
-            summary = _summarize_tunnel_failure(last_text, last_rc, redact_secret=secret_to_redact)
-            suffix = f"\n{summary}" if summary else ""
-            raise RuntimeError(
-                "未能建立 Cloudflare 固定隧道连接。请检查 CLOUDFLARE_TUNNEL_TOKEN 与 /content/cloudflared-failed.log。" + suffix
-            )
+        elif detected and detected[0] == "named":
+            named_url, named_optional = detected[1], True
+            print("✅ 已检测到之前使用的 Cloudflare 固定域名，优先复用固定隧道…", flush=True)
+        if named_url:
+            named_error = None
+            try:
+                named_token = _read_colab_secret("CLOUDFLARE_TUNNEL_TOKEN", required=True)
+                if not 20 <= len(named_token) <= 4096 or any(not 33 <= ord(c) <= 126 for c in named_token):
+                    raise ValueError("CLOUDFLARE_TUNNEL_TOKEN 格式无效，请在 Cloudflare Zero Trust 复制完整隧道令牌。")
+                secret_to_redact = named_token
+                binary = Path(scope.get("_H3_TUNNEL_BIN", "/content/cloudflared"))
+                if not binary.exists():
+                    _download_cloudflared(binary)
+                proc_env = dict(_base_tunnel_env(), TUNNEL_TOKEN=named_token)
+                attempts = [
+                    ([str(binary), "tunnel", "--no-autoupdate", "run"], 45, "默认协议"),
+                    ([str(binary), "tunnel", "--no-autoupdate", "--protocol", "http2", "run"], 45, "HTTP/2"),
+                ]
+                proc, url, lf, logs, last_text, last_rc = _launch_cloudflared_attempts(
+                    scope, binary, attempts, proc_env,
+                    use_named=True, named_url=named_url, named_token=named_token, verify_public=verify_public,
+                )
+                if proc is not None and url:
+                    _commit_tunnel(scope, proc, url, "cloudflare-named", lf, previous, fixed=("named", named_url))
+                    return
+                all_logs.extend(logs)
+                last_logfile = lf
+                _write_failed_log(last_logfile, all_logs, secret_to_redact)
+                summary = _summarize_tunnel_failure(last_text, last_rc, redact_secret=secret_to_redact)
+                suffix = f"\n{summary}" if summary else ""
+                named_error = RuntimeError(
+                    "未能建立 Cloudflare 固定隧道连接。请检查 CLOUDFLARE_TUNNEL_TOKEN 与 /content/cloudflared-failed.log。" + suffix
+                )
+            except (ValueError, RuntimeError) as exc:
+                named_error = exc
+            if named_error is not None:
+                if not named_optional:
+                    raise named_error
+                all_logs.append(f"=== Cloudflare 固定隧道回退 ===\n{named_error}\n")
+                print("⚠️ 之前使用的固定域名隧道暂不可用，回退到临时隧道…", flush=True)
 
-        # 2. Explicit ngrok (or auto with NGROK_DOMAIN configured)
+        # 2. ngrok (explicit domain, or the fixed domain remembered from a previous session)
         if provider == "ngrok" or (provider == "auto" and ngrok_domain):
-            ngrok_token = _read_colab_secret("NGROK_AUTHTOKEN", required=True)
-            secret_to_redact = ngrok_token
-            proc, url, lf, last_text, last_rc = _launch_ngrok(
-                scope, domain=ngrok_domain, token=ngrok_token, verify_public=verify_public,
-            )
-            if proc is not None and url:
-                _commit_tunnel(scope, proc, url, "ngrok", lf, previous)
-                return
-            all_logs.append(f"=== ngrok (rc={last_rc}) ===\n{last_text.strip()}\n")
-            _write_failed_log(lf, all_logs, secret_to_redact)
-            summary = _summarize_tunnel_failure(last_text, last_rc, redact_secret=secret_to_redact, provider="ngrok")
-            suffix = f"\n{summary}" if summary else ""
-            raise RuntimeError(
-                "未能建立 ngrok 隧道连接。请检查 NGROK_AUTHTOKEN、NGROK_DOMAIN 与 /content/cloudflared-failed.log。" + suffix
-            )
+            ngrok_optional = bool(detected and detected[0] == "ngrok")
+            ngrok_error = None
+            try:
+                ngrok_token = _read_colab_secret("NGROK_AUTHTOKEN", required=True)
+                secret_to_redact = ngrok_token
+                proc, url, lf, last_text, last_rc = _launch_ngrok(
+                    scope, domain=ngrok_domain, token=ngrok_token, verify_public=verify_public,
+                )
+                if proc is not None and url:
+                    _commit_tunnel(scope, proc, url, "ngrok", lf, previous,
+                                   fixed=("ngrok", ngrok_domain) if ngrok_domain else None)
+                    return
+                all_logs.append(f"=== ngrok (rc={last_rc}) ===\n{last_text.strip()}\n")
+                _write_failed_log(lf, all_logs, secret_to_redact)
+                summary = _summarize_tunnel_failure(last_text, last_rc, redact_secret=secret_to_redact, provider="ngrok")
+                suffix = f"\n{summary}" if summary else ""
+                ngrok_error = RuntimeError(
+                    "未能建立 ngrok 隧道连接。请检查 NGROK_AUTHTOKEN、NGROK_DOMAIN 与 /content/cloudflared-failed.log。" + suffix
+                )
+            except (ValueError, RuntimeError) as exc:
+                ngrok_error = exc
+            if ngrok_error is not None:
+                if not ngrok_optional:
+                    raise ngrok_error
+                all_logs.append(f"=== ngrok 固定域名回退 ===\n{ngrok_error}\n")
+                print("⚠️ 之前使用的 ngrok 固定域名暂不可用，回退到临时隧道…", flush=True)
 
         # 3. Explicit localhost.run
         if provider == "localhost.run":
@@ -784,7 +967,8 @@ def start_tunnel(scope):
                         scope, domain=ngrok_domain, token=ngrok_token, verify_public=verify_public,
                     )
                     if proc is not None and url:
-                        _commit_tunnel(scope, proc, url, "ngrok", lf, previous)
+                        _commit_tunnel(scope, proc, url, "ngrok", lf, previous,
+                                       fixed=("ngrok", ngrok_domain) if ngrok_domain else None)
                         return
                     all_logs.append(f"=== ngrok fallback (rc={n_rc}) ===\n{n_text.strip()}\n")
                     last_logfile, last_text, last_rc = lf, n_text, n_rc
@@ -926,10 +1110,14 @@ def prepare_worker(scope, enabled, custom):
                 _require_idle(scope, "已读取 Colab 密钥")
         else:
             token = secrets.token_urlsafe(32)
-    stop_event = scope.pop("_h3_tunnel_watchdog_stop", None)
-    if stop_event is not None:
-        stop_event.set()
-    _stop(scope.get("tunnel_proc"))
+    with _tunnel_lock(scope):
+        stop_event = scope.pop("_h3_tunnel_watchdog_stop", None)
+        if stop_event is not None:
+            stop_event.set()
+        _drop_backup(scope)
+        for key in ("_h3_backup_after", "_h3_tunnel_session"):
+            scope.pop(key, None)
+        _stop(scope.get("tunnel_proc"))
     if _alive(scope.get("comfy_proc")):
         # An in-flight submission may have landed while the tunnel drained.
         _require_idle(scope, "原隧道已关闭")
