@@ -357,14 +357,14 @@ class ComfyClient:
             return payload[name]
         return None
 
-    def _fetch_catalog(self, base: str, cfg: dict[str, Any], *, token: str | None) -> dict[str, Any]:
-        """Probe only the node classes the capability check inspects.
+    def _fetch_nodes(self, base: str, types: list[str] | tuple[str, ...], *,
+                     token: str | None = None) -> dict[str, Any]:
+        """Probe only the listed node classes.
 
-        A full /object_info payload takes seconds to trickle through slow free tunnels and times
-        out the pairing check. Per-node payloads stay small and run concurrently under the shared
-        connection-check deadline.
+        A full /object_info payload is multi-megabyte and stalls on slow free tunnels. Per-node
+        payloads stay small and run concurrently under the shared connection-check deadline.
         """
-        types = _required_node_types(cfg)
+        types = sorted(set(types))
         catalog: dict[str, Any] = {}
 
         def fetch(name):
@@ -374,7 +374,7 @@ class ComfyClient:
         error: Exception | None = None
         connection_checks.checkpoint("节点清单")
         pool = concurrent.futures.ThreadPoolExecutor(
-            max_workers=min(10, max(1, len(types))), thread_name_prefix="h3-node-info"
+            max_workers=min(64, max(1, len(types))), thread_name_prefix="h3-node-info"
         )
         futures = {pool.submit(fetch, name): name for name in types}
         try:
@@ -402,6 +402,9 @@ class ComfyClient:
                 future.cancel()
             pool.shutdown(wait=False, cancel_futures=True)
         return catalog
+
+    def _fetch_catalog(self, base: str, cfg: dict[str, Any], *, token: str | None) -> dict[str, Any]:
+        return self._fetch_nodes(base, _required_node_types(cfg), token=token)
 
     def check_connection(self, url: str, *, token: str | None = None) -> dict[str, Any]:
         """Verify reachability, GPU VRAM, and installed H3 enhanced / MiniMax-H3-Image capabilities."""
@@ -455,21 +458,24 @@ class ComfyClient:
     def ensure_video_support(self, url: str, cfg: dict, *, initial_task: str = "Ref2VA",
                              end_guide: bool = False, audio: bool = False, intensity: str = "off") -> None:
         """Check every distinct graph used by this run before uploading or spending GPU time."""
-        catalog = self.request_json(url, "/object_info", timeout=30)
-        if not isinstance(catalog, dict) or not catalog:
-            raise ComfyError("无法读取算力端的节点清单，尚未提交本段。请重新检测连接。")
         ref = {"remote_name": "frame.png"}
         inputs = {"image": [ref], "audio": [{"remote_name": "voice.wav"}] if audio else []}
         motion, *_ = build_enhanced_video_workflow(
             cfg, "", "Ref2VA", inputs, seconds=10, size=(960, 544), seed=0, intensity=intensity,
             extend_tail_remote="tail.mp4", last_frame_remote="end.png" if end_guide else None,
         )
-        missing = set(_missing_items(catalog, motion))
+        graphs = [motion]
         if initial_task != "Ref2VA":
             first, *_ = build_enhanced_video_workflow(
                 cfg, "", initial_task, {"image": [ref]}, seconds=10, size=(960, 544), seed=0, intensity=intensity,
             )
-            missing.update(_missing_items(catalog, first))
+            graphs.append(first)
+        catalog = self._fetch_nodes(url, {node["class_type"] for graph in graphs for node in graph.values()})
+        if not catalog:
+            raise ComfyError("无法读取算力端的节点清单，尚未提交本段。请重新检测连接。")
+        missing = set(_missing_items(catalog, motion))
+        if initial_task != "Ref2VA":
+            missing.update(_missing_items(catalog, graphs[1]))
         if missing:
             raise ComfyError("分段或续拍所需的节点或模型未就绪，尚未提交本段。请检查 Colab 增强套件。缺少 "
                              + "、".join(sorted(missing)[:10]))

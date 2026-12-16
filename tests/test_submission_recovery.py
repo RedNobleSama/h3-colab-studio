@@ -176,7 +176,9 @@ class TestWorkerPreflight(StudioTestCase):
             with self.subTest(name=name), patch.object(COMFY, "request_json", return_value=catalog) as read:
                 with self.assertRaisesRegex(ComfyError, expected):
                     jobs.submit_video_job(dict(mode="text", segmented=True, colab_url=URL, prompt="walk", seconds=16))
-                read.assert_called_once_with(URL, "/object_info", timeout=30)
+                paths = [call.args[1] for call in read.call_args_list]
+                self.assertNotIn("/object_info", paths)
+                self.assertIn("/object_info/MiniMaxH3ImageToVideo", paths)
                 self.assertEqual(jobs._read_jobs(), [])
 
     def test_incompatible_context_or_guide_input_stops_submission(self):
