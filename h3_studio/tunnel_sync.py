@@ -67,6 +67,32 @@ def _pair_path():
     return config.DATA_DIR / "tunnel-sync.json"
 
 
+def _paired_routes(url, token, pair):
+    """Probe each origin once and follow at most one primary hint per standby."""
+    tried = {url}
+
+    def verify(candidate):
+        if not candidate or candidate in tried:
+            return None
+        tried.add(candidate)
+        try:
+            route = _discover(candidate, token)
+        except Exception:
+            return None
+        return route if route["session"] == pair["session"] else None
+
+    for candidate in (pair["backup"], pair["primary"], *_drive_candidates(pair["session"])):
+        route = verify(candidate)
+        if not route:
+            continue
+        # During a rebuild two signed snapshots can advertise each other.
+        # Try the new primary first, then the already verified standby.
+        primary = route["primary"]
+        if promoted := verify(primary):
+            yield primary, promoted
+        yield candidate, route
+
+
 class TunnelSync:
     def __init__(self):
         self.wake = threading.Event()
@@ -106,29 +132,13 @@ class TunnelSync:
             self.failures = 0
             return url, route
         self.failures += 1
-        if not pair or self.failures < 2:
+        if self.failures < 2:
             return "retrying", None
+        if not pair:
+            return "unpaired", None
 
-        # Only use addresses from the last authenticated pair or a local Drive hint.
-        # A backup already promoted by Colab may announce a newer primary.
-        candidates = [pair["backup"], pair["primary"], *_drive_candidates(pair["session"])]
-        verified = {}
-        tried = {url}
-        while candidates:
-            candidate = candidates.pop(0)
-            if not candidate or candidate in tried:
-                continue
+        for candidate, route in _paired_routes(url, token, pair):
             try:
-                route = verified.pop(candidate, None) or _discover(candidate, token)
-                if pair["session"] != route["session"]:
-                    continue
-                # A manual rebuild can keep the same standby. Try its newly
-                # advertised primary first, falling back to this verified path.
-                primary = route["primary"]
-                if primary != candidate and primary not in tried:
-                    verified[candidate] = route
-                    candidates[:0] = [primary, candidate]
-                    continue
                 if config.worker_token(candidate) not in ("", token):
                     continue
                 queue = COMFY.request_json(candidate, "/queue", timeout=8, token=token)
@@ -136,9 +146,6 @@ class TunnelSync:
                     continue
             except Exception:
                 continue
-            finally:
-                if candidate not in verified:
-                    tried.add(candidate)
             return candidate, route
         return "retrying", None
 

@@ -96,6 +96,37 @@ class BrowserWorkflow(unittest.TestCase):
             return json.dumps(report)
         return answer
 
+    def test_mobile_cancel_stalled_inventory_and_retry_while_worker_still_busy(self):
+        release = threading.Event()
+        class SlowWorker(fixture.LocalVideoHandler):
+            def do_GET(self):
+                if self.path == "/object_info" and self.server.stall:
+                    self.server.stall = False
+                    release.wait(20)
+                super().do_GET()
+
+        page = self.open(360)
+        get = page.locator
+        self.worker.RequestHandlerClass = SlowWorker
+        self.worker.stall = True
+        get("#workerOpen").click()
+        try:
+            get("#btnCheckColab").click()
+            expect(get("#colabCheckProgress")).to_have_text("节点清单")
+            expect(get("#btnCancelColab")).to_be_visible()
+            self.assertFalse(get("#workerDialog").evaluate("el => el.scrollWidth > el.clientWidth + 2"))
+            with page.expect_response("**/api/colab/check/cancel") as cancelled:
+                get("#btnCancelColab").click()
+            self.assertTrue(cancelled.value.json()["cancelled"])
+            expect(get("#btnCheckColab")).to_be_enabled()
+            get("#btnCheckColab").click()
+            expect(get("#workerLabel")).to_have_text("Colab 已连接")
+            expect(get("#colabCheckRow")).to_be_hidden()
+            self.assertFalse(self.worker.prompts)
+            self.assertFalse(self.errors + self.outside)
+        finally:
+            release.set()
+
     def test_mobile_follows_paired_worker_without_reloading_or_submitting(self):
         import hashlib
         import hmac

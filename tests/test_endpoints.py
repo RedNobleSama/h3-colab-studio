@@ -4,12 +4,14 @@ from __future__ import annotations
 import io
 import json
 import threading
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
-from http.client import HTTPConnection
+from http.client import HTTPConnection, IncompleteRead
 from http.server import ThreadingHTTPServer
 from unittest.mock import call, patch
 
-from h3_studio import cli, config, server, workflows
+from h3_studio import cli, config, connection_checks, server, workflows
 from h3_studio.comfy_client import COMFY, MONITOR, ComfyError, WebSocketMonitor
 from tests.studio_test_case import StudioTestCase
 
@@ -81,8 +83,105 @@ class TestStudioEndpoints(StudioTestCase):
             return {"ok": True, "url": url}
 
         with patch.object(COMFY, "check_connection", side_effect=delayed_check):
-            self.request("/api/colab/check", {"colab_url": NEW, "save": True})
+            result = self.request("/api/colab/check", {"colab_url": NEW, "save": True})
+            self.assertTrue(result["stale"])
+            self.request("/api/colab/check", {"colab_url": NEW, "check_id": uuid.uuid4().hex, "save": True},
+                         expected=409)
         self.assertEqual(config.load_config()["colab_url"], OLD)
+
+    def test_cancel_during_inventory_then_retry_before_old_read_finishes(self):
+        started, release, finished = threading.Event(), threading.Event(), threading.Event()
+        probe = {"colab_url": NEW, "check_id": uuid.uuid4().hex, "save": True, "colab_token": "not-saved"}
+        paths = []
+
+        def read(url, path, *args):
+            paths.append(path)
+            if path == "/system_stats":
+                return {"devices": [{"name": "Mock GPU"}]}
+            started.set()
+            release.wait(3)
+            finished.set()
+            return {"node": {}}
+
+        with patch.object(COMFY, "_request_once", side_effect=read), ThreadPoolExecutor(1) as pool:
+            first = pool.submit(self.request, "/api/colab/check", probe, expected=409)
+            try:
+                self.assertTrue(started.wait(2))
+                url = "/api/colab/check/status?check_id=" + probe["check_id"]
+                self.assertEqual(self.request(url, method="GET"), {"ok": True, "stage": "节点清单"})
+                self.request("/api/colab/check", probe, expected=409)
+                self.assertTrue(self.request("/api/colab/check/cancel", {"check_id": probe["check_id"]})["cancelled"])
+                self.assertIn("取消", first.result(timeout=1)["error"])
+                self.assertEqual(self.request(url, method="GET")["stage"], "")
+                with patch.object(COMFY, "check_connection", return_value={"ok": True, "url": OLD}):
+                    self.request("/api/colab/check", {"colab_url": OLD, "save": True, "check_id": uuid.uuid4().hex})
+                self.assertFalse(finished.is_set())
+            finally:
+                release.set()
+                finished.wait(1)
+        self.assertEqual(paths, ["/system_stats", "/object_info"])
+        self.assertEqual(config.load_config()["colab_url"], OLD)
+        self.assertFalse(config.worker_token(NEW))
+
+    def test_total_timeout_includes_blocked_resolution_and_rejects_late_success(self):
+        for path, fn, label in [("check", "check_connection", "设备检测"), ("diagnose", "diagnose_network", "DNS")]:
+            with self.subTest(path=path):
+                ready, done = threading.Event(), threading.Event()
+
+                def slow(*args, **kwargs):
+                    ready.wait(2)
+                    done.set()
+                    return {"ok": True, "url": NEW}
+
+                with patch.object(COMFY, fn, side_effect=slow), patch.object(connection_checks, "TIMEOUT", 0.15):
+                    try:
+                        failure = self.request("/api/colab/" + path, {"colab_url": NEW, "save": True}, expected=504)
+                        self.assertIn(label, failure["error"])
+                        self.assertIn("超时", failure["error"])
+                        self.assertFalse(done.is_set())
+                    finally:
+                        ready.set()
+                        self.assertTrue(done.wait(1))
+                self.assertEqual(config.load_config()["colab_url"], OLD)
+
+    def test_cancel_before_check_and_bad_ids(self):
+        cid = uuid.uuid4().hex
+        self.request("/api/colab/check/cancel", {"check_id": cid})
+        with patch.object(COMFY, "check_connection") as check:
+            self.request("/api/colab/check", {"check_id": cid}, expected=409)
+            self.request("/api/colab/check/status?check_id=no", method="GET", expected=400)
+            self.request("/api/colab/check/cancel", {}, expected=400)
+            self.request("/api/colab/check", {"check_id": []}, expected=400)
+            check.assert_not_called()
+
+    def test_cancel_during_stream_stops_next_read_and_frees_capacity(self):
+        cid = uuid.uuid4().hex
+        slots = threading.BoundedSemaphore(1)
+
+        class SlowBody:
+            def read1(self, size):
+                self.reads += 1
+                if self.reads > 1:
+                    raise AssertionError("read after cancellation")
+                connection_checks.cancel(cid)
+                return b"x"
+
+        body = SlowBody()
+        body.reads = 0
+        with patch.object(connection_checks, "_slots", slots):
+            with self.assertRaises(connection_checks.CheckError) as caught:
+                connection_checks.run(cid, "节点清单", connection_checks.read_response, body)
+            self.assertEqual(caught.exception.status, 409)
+            self.assertTrue(slots.acquire(timeout=1))
+            try:
+                self.assertEqual(body.reads, 1)
+                self.request("/api/colab/check", {"colab_url": NEW}, expected=503)
+            finally:
+                slots.release()
+            truncated = io.BytesIO(b"{")
+            truncated.length = 1
+            with self.assertRaises(IncompleteRead):
+                connection_checks.run(None, "节点清单", connection_checks.read_response, truncated)
 
     def test_job_list_is_local_and_polling_runs_in_background(self):
         with patch.object(server, "refresh_jobs") as refresh:

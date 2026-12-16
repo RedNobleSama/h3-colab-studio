@@ -83,7 +83,9 @@ async function studio({workspace = false, assets = [], cache = new Map(), refere
   const responses = { "/api/config": { config: { colab_url: "", rewriter: {provider: "gemini", gemini: {has_key:true}} } } };
   const ctx = vm.createContext({
     document: { getElementById: $, querySelectorAll: () => [], createElement },
-    setInterval() {}, setTimeout() {}, confirm: message => message.includes("将把描述") && !message.includes("替换现有分镜"),
+    AbortController, crypto: require("node:crypto").webcrypto,
+    setInterval() {}, setTimeout() {}, clearInterval() {}, clearTimeout() {},
+    confirm: message => message.includes("将把描述") && !message.includes("替换现有分镜"),
     async fetch(url, { method = "GET", body, headers }) {
       const call = { url, method, body: typeof body === "string" ? JSON.parse(body) : body };
       if (body && typeof body !== "string") call.type = headers?.["Content-Type"];
@@ -158,6 +160,149 @@ test("旧地址的迟到响应不会点亮新地址的连接状态", async () =>
   await old;
   assert.equal(state.colabInfo.gpu, "B");
   assert.equal(state.config.colab_url, "https://b.invalid");
+});
+
+test("自动检测未响应时，手动检测能立即取代它，重复点击不会重复请求", async () => {
+  const {ctx, $, state, responses, calls, setUrl} = await studio();
+  const url = "https://worker.invalid";
+  setUrl(url);
+  responses["/api/colab/check"] = new Promise(() => {});
+  const automatic = ctx.checkColab(false);
+  const old = state.colabProbe;
+  assert.equal($("btnCheckColab").disabled, false);
+  assert.equal($("colabCheckProgress").textContent, "自动检测");
+  let finish;
+  responses["/api/colab/check"] = new Promise(resolve => { finish = resolve; });
+  const manual = ctx.checkColab();
+  await automatic;
+  assert.ok(old.controller.signal.aborted);
+  assert.equal($("btnCheckColab").disabled, true);
+  assert.equal($("workerLabel").textContent, "检测中");
+  await ctx.checkColab();
+  await ctx.checkColab(false);
+  assert.deepEqual(calls.map(c=>c.url), ["/api/colab/check", "/api/colab/check/cancel", "/api/colab/check"]);
+  assert.match(old.id, /^[a-f0-9]{32}$/);
+  assert.deepEqual(calls[1].body, {check_id:old.id});
+  assert.notEqual(calls[2].body.check_id, old.id);
+  finish({url, gpu:"L4"});
+  await manual;
+  assert.equal(state.colabInfo.gpu, "L4");
+  assert.equal($("workerLabel").textContent, "Colab 已连接");
+  assert.equal($("colabCheckRow").hidden, true);
+  assert.equal($("btnCheckColab").disabled, false);
+});
+
+test("检测进度来自服务端，取消或编辑口令后不等待远端，迟到回执不会覆盖输入", async () => {
+  const {ctx, $, calls, responses, state, setUrl} = await studio();
+  setUrl("https://worker.invalid");
+  const token = $("workerToken");
+  token.value = "original-secret";
+  const pending = [];
+  responses["/api/colab/check"] = () => new Promise(resolve => pending.push(resolve));
+  const first = ctx.checkColab();
+  const probe = state.colabProbe;
+  responses["/api/colab/check/status?check_id=" + probe.id] = {stage:"节点清单"};
+  probe.started -= 2000;
+  await ctx.updateColabProgress(probe);
+  assert.equal($("colabCheckProgress").textContent, "节点清单");
+  assert.equal($("colabCheckClock").textContent, "2 / 28 秒");
+  $("btnCancelColab").onclick();
+  await first;
+  assert.equal(token.value, "original-secret");
+  assert.equal(state.colabProbe, null);
+  assert.equal($("btnCheckColab").disabled, false);
+  const second = ctx.checkColab();
+  token.value = "changed-secret";
+  token.oninput();
+  await second;
+  pending.forEach(resolve => resolve({url:"https://stale.invalid", gpu:"stale"}));
+  await new Promise(setImmediate);
+  assert.equal(state.colabInfo, null);
+  assert.equal(state.config.colab_url, "");
+  assert.equal($("colabUrlInput").value, "https://worker.invalid");
+  assert.equal(token.value, "changed-secret");
+  assert.equal(calls.filter(c => c.url.endsWith("/cancel")).length, 2);
+  assert.ok(calls.filter(c => c.url !== "/api/colab/check").every(c => !JSON.stringify(c).includes("secret")));
+});
+
+test("工作台未返回时，检测及诊断到 28 秒会解锁按钮，可马上重试", async () => {
+  const {ctx, $, calls, responses, state, setUrl} = await studio();
+  setUrl("https://worker.invalid");
+  const timers = new Set();
+  ctx.setTimeout = (callback, ms) => {
+    if (ms === 28000) timers.add(callback);
+    return callback;
+  };
+  ctx.clearTimeout = handle => timers.delete(handle);
+  ctx.setInterval = callback => callback;
+  ctx.clearInterval = handle => assert.equal(typeof handle, "function");
+  responses["/api/colab/check"] = responses["/api/colab/diagnose"] = new Promise(() => {});
+  const manual = ctx.checkColab();
+  assert.equal(timers.size, 1);
+  [...timers][0]();
+  await manual;
+  assert.equal(timers.size, 0);
+  assert.equal(state.colabProbe, null);
+  assert.equal($("btnCheckColab").disabled, false);
+  assert.equal($("btnDiagnoseNet").disabled, false);
+  assert.match($("gpuSummary").markup, /28 秒.*工作台未及时响应/);
+  const diagnostic = $("btnDiagnoseNet").onclick();
+  const probe = state.colabProbe;
+  assert.match(probe.id, /^[a-f0-9]{32}$/);
+  assert.deepEqual(calls.at(-1).body, {colab_url:"https://worker.invalid", check_id:probe.id});
+  responses["/api/colab/check/status?check_id=" + probe.id] = {stage:"TLS 握手"};
+  probe.started -= 1000;
+  await ctx.updateColabProgress(probe);
+  assert.equal($("colabCheckProgress").textContent, "TLS 握手");
+  [...timers][0]();
+  await diagnostic;
+  assert.equal(timers.size, 0);
+  assert.equal($("btnDiagnoseNet").disabled, false);
+  assert.match($("networkReport").textContent, /网络诊断.*28 秒/);
+  assert.equal(calls.filter(c => c.url.endsWith("/cancel")).length, 2);
+  assert.deepEqual(calls.at(-1).body, {check_id:probe.id});
+  responses["/api/colab/check"] = {url:"https://worker.invalid", gpu:"L4"};
+  await ctx.checkColab();
+  assert.equal(state.colabInfo.gpu,"L4");
+  assert.equal($("networkReport").hidden, true);
+  assert.equal(timers.size, 0);
+});
+
+test("手动检测能中止网络诊断，旧阶段和报告即使迟到也不会覆盖检测进度", async () => {
+  const {ctx, $, responses, state, setUrl} = await studio();
+  const url = "https://worker.invalid";
+  setUrl(url);
+  let report, stage, result;
+  responses["/api/colab/diagnose"] = new Promise(resolve => { report = resolve; });
+  const diagnostic = $("btnDiagnoseNet").onclick();
+  const probe = state.colabProbe;
+  probe.started -= 1100;
+  responses["/api/colab/check/status?check_id=" + probe.id] = new Promise(resolve => { stage = resolve; });
+  const update = ctx.updateColabProgress(probe);
+  responses["/api/colab/check"] = new Promise(resolve => { result = resolve; });
+  const manual = ctx.checkColab();
+  await diagnostic;
+  assert.ok(probe.controller.signal.aborted);
+  stage({stage:"旧阶段"});
+  report({report:{tls_ok:true}});
+  await update;
+  assert.equal($("colabCheckProgress").textContent, "正在连接");
+  assert.equal($("networkReport").hidden, true);
+  result({url, gpu:"L4"});
+  await manual;
+  assert.equal(state.colabInfo.gpu, "L4");
+});
+
+test("网络诊断结果不会被后台任务轮询覆盖", async () => {
+  const {ctx, $, responses, setUrl} = await studio();
+  setUrl("https://worker.invalid");
+  responses["/api/colab/diagnose"] = {report:{dns_ok:true, dns_ms:3, tls_ok:false, tls_error:"TLS EOF"}};
+  await $("btnDiagnoseNet").onclick();
+  ctx.studioUI.connection(null);
+  assert.equal($("networkReport").hidden, false);
+  assert.match($("networkReport").textContent, /DNS.*正常.*3 ms.*TLS EOF/s);
+  setUrl("https://new.invalid");
+  assert.equal($("networkReport").hidden, true);
 });
 
 test("改写过期时可以取消提交，保留手动输入", async () => {
@@ -3089,6 +3234,13 @@ test("剪辑另存时创建独立项目，切换到新项目并保留当前创�
   assert.equal(JSON.parse(stored.serialized).edit, undefined);
 });
 
+test("首次配对前原地址不可达时，提示核对地址和口令", async () => {
+  const {ctx, $, responses} = await studio();
+  responses["/api/colab/sync"] = {enabled:true, state:"unpaired", url:"https://a.trycloudflare.com"};
+  await ctx.refreshTunnelSync();
+  assert.match($("tunnelStatus").textContent, /尚未配对.*地址和口令/);
+});
+
 test("自动换址只跟随已配对的原地址，保留用户输入及未保存的口令", async () => {
   const {ctx, $, state, responses, calls} = await studio();
   const old = "https://a.trycloudflare.com", url = "https://b.app.lhr.life";
@@ -3108,5 +3260,25 @@ test("自动换址只跟随已配对的原地址，保留用户输入及未保�
   assert.equal($("colabUrlInput").value, url);
   assert.equal(state.config.colab_url, url);
   assert.match($("tunnelStatus").textContent, /备用通道就绪/);
-  assert.deepEqual(calls.filter(c=>c.url.endsWith("/check")).map(c=>c.body), [{colab_url:url,save:false}]);
+  const checks = calls.filter(c=>c.url.endsWith("/check"));
+  assert.equal(checks.length, 1);
+  const {check_id, ...fields} = checks[0].body;
+  assert.match(check_id, /^[a-f0-9]{32}$/);
+  assert.deepEqual(fields, {colab_url:url,save:false});
+});
+
+test("已验证的新隧道会立即取代旧地址上未响应的自动检测", async () => {
+  const {ctx, $, state, responses, calls} = await studio();
+  const old = "https://old.trycloudflare.com", url = "https://new.app.lhr.life";
+  $("colabUrlInput").value = state.config.colab_url = old;
+  responses["/api/colab/sync"] = {enabled:true, state:"ready", previous:[old], url};
+  responses["/api/colab/check"] = new Promise(() => {});
+  const first = ctx.checkColab(false);
+  responses["/api/colab/check"] = {url, gpu:"L4"};
+  await ctx.refreshTunnelSync();
+  await first;
+  assert.equal($("colabUrlInput").value, url);
+  assert.equal(state.colabInfo.gpu, "L4");
+  assert.equal(calls.filter(c=>c.url.endsWith("/cancel")).length, 1);
+  assert.deepEqual(calls.filter(c=>c.url.endsWith("/check")).map(c=>c.body.colab_url), [old, url]);
 });

@@ -16,6 +16,7 @@ const state = {
   clearGeminiKey: false,
   clearOpenaiKey: false,
   colabInfo: null,
+  colabProbe: null,
   rewriteSource: null,
   segmented: false,
   segmentPreference: null,
@@ -132,6 +133,7 @@ function escapeHtml(s) {
 
 let colabCheckId = 0;
 let syncCheckId = 0;
+const COLAB_PROBE_SECONDS = 28;
 
 async function refreshTunnelSync() {
   const toggle = $("autoTunnelSync");
@@ -147,6 +149,7 @@ async function refreshTunnelSync() {
     unsupported:"尚未配对。请检查口令和笔记本版本。", off:"已关闭自动切换",
     paired:"已配对 · 备用通道尚未就绪", ready:"已配对 · 备用通道就绪",
     retrying:"正在尝试重连原实例。请先保留 Colab 运行时。",
+    unpaired:"尚未配对，无法自动获取新地址。请核对 Colab 当前地址和口令，重新检测连接。",
     different:"检测到不同的 Colab 实例。请手动检测连接，原任务未迁移。",
   };
   const status = $("tunnelStatus");
@@ -155,11 +158,13 @@ async function refreshTunnelSync() {
   const input = $("colabUrlInput");
   const current = input.value.trim().replace(/\/+$/, "");
   if (!data.enabled || !data.url || !data.previous?.includes(current) || current === data.url) return;
-  if ($("workerToken").value || current !== state.config.colab_url || $("btnCheckColab").disabled) {
+  if ($("workerToken").value || current !== state.config.colab_url || (state.colabProbe && state.colabProbe.kind !== "auto")) {
     status.textContent += " · 正在编辑或检测地址，已保留当前输入。";
     return;
   }
+  stopColabProbe(true);
   input.value = state.config.colab_url = data.url;
+  $("networkReport").hidden = true;
   state.colabInfo = null;
   renderColabStatus(null);
   toast("已自动切换到原 Colab 实例的新地址，正在核对队列。", "ok");
@@ -167,17 +172,21 @@ async function refreshTunnelSync() {
 }
 
 function onColabUrlChanged() {
-  // 检测可能还在等待远端响应，旧地址的结果不能覆盖新地址的状态。
-  colabCheckId++;
   $("workerToken").value = "";
   $("workerToken").placeholder = "Colab 口令";
   for (const id of ["sdCheckpointInput", "sdLora", "sdStyleLora"]) {
     $(id).dataset.engine = "";
     $(id).value = "";
   }
+  onColabCredentialsChanged();
+}
+
+function onColabCredentialsChanged() {
+  colabCheckId++;
+  syncCheckId++;
+  stopColabProbe(true);
+  $("networkReport").hidden = true;
   state.colabInfo = null;
-  $("btnCheckColab").disabled = false;
-  $("btnCheckColab").textContent = "连接检测";
   renderColabStatus(null);
 }
 
@@ -234,44 +243,132 @@ function renderColabStatus(info, errMsg = "") {
   }
 }
 
-async function checkColab(save = true) {
+async function updateColabProgress(probe) {
+  if (state.colabProbe !== probe) return;
+  const elapsed = Math.floor((Date.now() - probe.started) / 1000);
+  $("colabCheckClock").textContent = `${elapsed} / ${COLAB_PROBE_SECONDS} 秒`;
+  if (!elapsed || probe.polling) return;
+  probe.polling = true;
+  try {
+    const {stage} = await api("/api/colab/check/status?check_id=" + probe.id, {
+      cache: "no-store", signal: probe.controller.signal,
+    });
+    if (state.colabProbe === probe && stage) $("colabCheckProgress").textContent = stage;
+  } catch {
+    // The status endpoint is optional. The main request owns the result and deadline.
+  } finally {
+    probe.polling = false;
+  }
+}
+
+function stopColabProbe(cancel = false) {
+  const probe = state.colabProbe;
+  if (!probe) return;
+  state.colabProbe = null;
+  clearTimeout(probe.deadline);
+  clearInterval(probe.clock);
+  probe.controller.abort();
+  $("colabCheckRow").hidden = true;
+  $("btnCheckColab").disabled = false;
+  $("btnCheckColab").textContent = "连接检测";
+  $("btnDiagnoseNet").disabled = false;
+  if (cancel) {
+    // Aborting fetch alone cannot prevent a slow server from saving the old address.
+    api("/api/colab/check/cancel", {
+      method:"POST", body:JSON.stringify({check_id:probe.id}), signal:globalThis.AbortSignal?.timeout?.(3000),
+    }).catch(() => {});
+  }
+}
+
+function showNetworkReport(text) {
+  const box = $("networkReport");
+  box.textContent = text;
+  box.hidden = false;
+  box.scrollIntoView?.({block:"nearest"});
+}
+
+function checkColab(save = true) {
+  return runColabProbe(save ? "manual" : "auto");
+}
+
+async function runColabProbe(kind) {
+  const save = kind === "manual";
+  const diagnose = kind === "diagnose";
   const url = $("colabUrlInput").value.trim();
   if (!url) {
-    toast("请先粘贴 Colab ③ 输出的 trycloudflare 链接", "err");
+    toast("请先填写 Colab 算力地址。", "err");
     return;
   }
-  const btn = $("btnCheckColab");
-  if (btn.disabled) return;
-  const checkId = ++colabCheckId;
-  const token = save ? $("workerToken").value.trim() : "";
-  btn.disabled = true;
-  btn.textContent = "检测中...";
+  const token = $("workerToken").value.trim();
+  if (kind === "auto" && (state.colabProbe || token)) return;
+  if (state.colabProbe?.kind === "manual" || (diagnose && state.colabProbe?.kind === "diagnose")) return;
+  stopColabProbe(true);
+  colabCheckId++;
+  if (save) syncCheckId++;
+  const id = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    n => n.toString(16).padStart(2, "0")).join("");
+  const probe = state.colabProbe = {kind, id, started:Date.now(), controller:new AbortController()};
+  const signal = probe.controller.signal;
+  const label = diagnose ? "网络诊断" : "连接检测";
+  $("btnCheckColab").disabled = save;
+  $("btnCheckColab").textContent = save ? "检测中…" : "连接检测";
+  $("btnDiagnoseNet").disabled = kind !== "auto";
+  $("networkReport").hidden = true;
+  $("colabCheckRow").hidden = false;
+  $("colabCheckProgress").textContent = diagnose ? label : save ? "正在连接" : "自动检测";
+  $("btnCancelColab").textContent = diagnose ? "取消诊断" : "取消检测";
+  globalThis.studioUI?.connection(state.colabInfo);
+  updateColabProgress(probe);
+  probe.clock = setInterval(() => updateColabProgress(probe), 1000);
+  probe.deadline = setTimeout(() => probe.controller.abort(), COLAB_PROBE_SECONDS * 1000);
+  let info;
   try {
-    const info = await api("/api/colab/check", {
-      method: "POST",
-      body: JSON.stringify({ colab_url: url, save, ...(token ? { colab_token: token } : {}) }),
+    const request = api(diagnose ? "/api/colab/diagnose" : "/api/colab/check", {
+      method: "POST", signal,
+      body: JSON.stringify({ colab_url:url, check_id:id, ...(diagnose ? {} : {save}), ...(token ? {colab_token:token} : {}) }),
     });
-    if (checkId !== colabCheckId) return;
-    if (save && state.config) {
-      state.config.colab_url = info.url || url;
-      $("colabUrlInput").value = state.config.colab_url;
-    }
-    if (token && token === $("workerToken").value.trim()) $("workerToken").value = "";
-    state.colabInfo = info;
-    renderColabStatus(info);
-    if (info.queue_error) toast("设备可用，任务队列暂时无法读取。", "err");
-    else toast(`已连接 ${info.gpu} (${info.vram_total_gb} GiB)`, "ok");
+    const aborted = new Promise(resolve => signal.addEventListener("abort", resolve, {once:true}));
+    info = await Promise.race([request, aborted]);
+    if (state.colabProbe !== probe) return;
+    if (signal.aborted) throw new Error("timeout");
   } catch (e) {
-    if (checkId !== colabCheckId) return;
-    state.colabInfo = null;
-    renderColabStatus(null, e.message);
-    toast(e.message, "err");
-  } finally {
-    if (checkId === colabCheckId) {
-      btn.disabled = false;
-      btn.textContent = "连接检测";
+    if (state.colabProbe !== probe) return;
+    const message = signal.aborted
+      ? `${label}已超过 ${COLAB_PROBE_SECONDS} 秒，工作台未及时响应。请检查本机服务和网络后重试。`
+      : e instanceof TypeError ? "浏览器无法连接工作台，请检查本机服务和网络后重试。" : e.message;
+    stopColabProbe(signal.aborted);
+    if (diagnose) {
+      showNetworkReport(message);
+      globalThis.studioUI?.connection(state.colabInfo);
+    } else {
+      state.colabInfo = null;
+      renderColabStatus(null, message);
     }
+    toast(message, "err");
+    return;
   }
+  stopColabProbe();
+  if (diagnose) {
+    globalThis.studioUI?.connection(state.colabInfo);
+    const r = info.report || {};
+    showNetworkReport([
+      `DNS · ${r.dns_ok ? `正常 (${r.dns_ms ?? 0} ms)` : `失败 ${r.dns_error || ""}`}`,
+      `HTTPS/TLS · ${r.tls_ok ? `正常 (${r.tls_ms ?? 0} ms)` : `失败 ${r.tls_error || ""}`}`,
+      `ComfyUI · ${r.api_ok ? "正常" : `异常 ${r.api_error || ""}`}`,
+      r.proxy_env?.length ? `代理环境 · ${r.proxy_env.join(", ")}` : "",
+      ...(r.advice || []),
+    ].filter(Boolean).join("\n"));
+    return;
+  }
+  if (save && state.config) {
+    state.config.colab_url = info.url || url;
+    $("colabUrlInput").value = state.config.colab_url;
+  }
+  if (token && token === $("workerToken").value.trim()) $("workerToken").value = "";
+  state.colabInfo = info;
+  renderColabStatus(info);
+  if (info.queue_error) toast("设备可用，任务队列暂时无法读取。", "err");
+  else toast(`已连接 ${info.gpu} (${info.vram_total_gb} GiB)`, "ok");
 }
 
 // ------------------------------------------------------------------ Assets
@@ -2297,6 +2394,8 @@ function init() {
   $("forgetToken").addEventListener("click", async () => {
     const url = $("colabUrlInput").value.trim();
     if (!url || !confirm("清除当前地址已保存的口令？使用它的任务可能暂时无法同步。")) return;
+    stopColabProbe(true);
+    globalThis.studioUI?.connection(state.colabInfo);
     try {
       const res = await api("/api/config", { method: "POST", body: JSON.stringify({colab_url:url, colab_token:"__CLEAR__"}) });
       state.config = res.config;
@@ -2321,32 +2420,15 @@ function init() {
       refreshTunnelSync().catch(() => {});
     }
   });
-  $("btnDiagnoseNet")?.addEventListener("click", async () => {
-    const url = ($("colabUrlInput").value || "").trim();
-    if (!url) return toast("请先填写 Colab 算力地址。", "err");
-    const box = $("workerSync");
-    if (box) { box.hidden = false; box.textContent = "正在诊断 DNS、TLS 握手与 ComfyUI 连通性…"; }
-    try {
-      const token = ($("workerToken").value || "").trim();
-      const res = await api("/api/colab/diagnose", {
-        method: "POST",
-        body: JSON.stringify({ colab_url: url, ...(token ? { colab_token: token } : {}) }),
-      });
-      const r = res.report || {};
-      const lines = [
-        `DNS: ${r.dns_ok ? `正常(${r.dns_ms ?? 0}ms)` : `失败(${r.dns_error || ""})`}`,
-        `HTTPS/TLS: ${r.tls_ok ? `正常(${r.tls_ms ?? 0}ms)` : `失败(${r.tls_error || ""})`}`,
-        `ComfyUI: ${r.api_ok ? "正常" : `异常(${r.api_error || ""})`}`,
-        r.proxy_env?.length ? `代理环境: ${r.proxy_env.join(", ")}` : "",
-        ...(r.advice || []),
-      ].filter(Boolean);
-      if (box) { box.hidden = false; box.textContent = lines.join(" | "); }
-      toast(r.api_ok ? "网络诊断正常。" : "检测到网络异常，请查看诊断提示。", r.api_ok ? "ok" : "err");
-    } catch (e) {
-      if (box) { box.hidden = false; box.textContent = "诊断失败：" + e.message; }
-      toast(e.message, "err");
-    }
+  $("btnDiagnoseNet").addEventListener("click", () => runColabProbe("diagnose"));
+  $("btnCancelColab").addEventListener("click", () => {
+    const label = state.colabProbe?.kind === "diagnose" ? "网络诊断" : "连接检测";
+    stopColabProbe(true);
+    globalThis.studioUI?.connection(state.colabInfo);
+    toast("已取消" + label + "，可以立即重试。");
   });
+  $("workerToken").addEventListener("input", onColabCredentialsChanged);
+  $("workerToken").addEventListener("keydown", e => { if (e.key === "Enter") checkColab(true); });
   $("colabUrlInput").addEventListener("input", onColabUrlChanged);
   $("colabUrlInput").addEventListener("keydown", (e) => { if (e.key === "Enter") checkColab(true); });
   $("btnRecoverAll")?.addEventListener("click", async () => {

@@ -162,6 +162,7 @@
         <p>临时地址（trycloudflare / ngrok 免费域名）会在断线时自动换址，保留原队列、不重复提交。固定域名（推荐）地址不会变化，无需切换。关闭开关可停止本机自动切换。</p>
       </div>
       <div class="cap-strip" id="capStrip"><span id="gpuSummary" role="status">尚未连接。连接前可以先准备素材和分镜。</span><div class="cap-badges" id="capBadges"></div></div>
+      <div id="networkReport" role="status" hidden></div>
       <div id="workerSync" class="worker-sync" role="status" hidden></div>
       <details id="workerRecovery" hidden>
         <summary>怎样恢复原任务？</summary>
@@ -176,6 +177,11 @@
     </div>
     <div class="dialog-toasts" role="status"></div>
     <div class="modal-footer">
+      <div id="colabCheckRow" hidden>
+        <span id="colabCheckProgress" role="status"></span>
+        <span id="colabCheckClock"></span>
+        <button class="btn btn-secondary" id="btnCancelColab">取消检测</button>
+      </div>
       <button class="btn btn-ghost" id="btnFreeMem" title="队列空闲时可卸载已加载的模型">释放显存</button>
       <button class="btn btn-ghost" id="btnDiagnoseNet" title="检测 DNS、HTTPS/TLS 握手、代理环境与 ComfyUI 连通性">网络诊断</button>
       <button class="btn btn-secondary" id="btnRecoverAll" title="先尝试从当前队列/历史或 Drive 备份找回成品（零算力），其余可一键从断点续跑">恢复断线任务</button>

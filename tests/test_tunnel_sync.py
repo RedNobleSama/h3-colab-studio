@@ -134,6 +134,15 @@ class TestPair(StudioTestCase):
         self.assertNotIn(TOKEN, json.dumps(self.sync.snapshot()))
         self.assertTrue(all(path in ("/h3/tunnel", "/queue") for _, path in self.calls))
 
+    def test_unreachable_before_pairing_shows_action_then_recovers(self):
+        self.unreachable.add(A)
+        self.tick()
+        self.assertEqual(self.sync.snapshot()["state"], "retrying")
+        self.tick()
+        self.assertEqual(self.sync.snapshot()["state"], "unpaired")
+        self.unreachable.clear()
+        self.pair()
+
     def test_local_network_failure_only_and_no_flapping(self):
         self.pair()
         self.unreachable.add(A)
@@ -148,6 +157,51 @@ class TestPair(StudioTestCase):
         self.tick()
         self.assertEqual(config.load_config()["colab_url"], A)
         self.assertEqual(self.sync.snapshot()["previous"], [B])
+
+    def test_circular_signed_hints_probe_once_and_prefer_new_primary(self):
+        self.pair()
+        self.unreachable.add(A)
+        self.tick()
+        self.calls.clear()
+
+        def rotating(req, **kwargs):
+            origin = "https://" + req.host
+            if req.selector == "/h3/tunnel" and origin in (B, C):
+                self.scope.update(tunnel_url=C if origin == B else B, _h3_backup_url=origin)
+                self.publish()
+            return self.handle(req, **kwargs)
+
+        self.open.side_effect = rotating
+        self.tick()
+        self.assertEqual(self.calls, [(A, "/h3/tunnel"), (B, "/h3/tunnel"), (C, "/h3/tunnel"), (C, "/queue")])
+        self.assertEqual(config.load_config()["colab_url"], C)
+        self.assertFalse(config.worker_token(B))
+
+    def test_new_primary_needs_same_session_and_readable_queue_before_switching(self):
+        self.pair()
+        self.unreachable.add(A)
+        self.scope.update(tunnel_url=C)
+        self.publish()
+        self.tick()
+        self.calls.clear()
+        with patch.object(tunnel_sync.COMFY, "request_json", return_value={}) as unreadable:
+            self.tick()
+        self.assertEqual([call.args[0] for call in unreadable.call_args_list], [C, B])
+        self.assertEqual(config.load_config()["colab_url"], A)
+        self.assertFalse(config.worker_token(C))
+        self.calls.clear()
+
+        def different_session(req, **kwargs):
+            if "https://" + req.host == C:
+                self.scope["_h3_tunnel_session"] = self.worker["_session"] = "2" * 32
+                self.publish()
+            return self.handle(req, **kwargs)
+
+        self.open.side_effect = different_session
+        self.tick()
+        self.assertEqual(self.calls, [(A, "/h3/tunnel"), (B, "/h3/tunnel"), (C, "/h3/tunnel"), (B, "/queue")])
+        self.assertEqual(config.load_config()["colab_url"], B)
+        self.assertFalse(config.worker_token(C))
 
     def test_spare_expiry_fixed_and_auth_protection(self):
         self.pair()

@@ -52,6 +52,8 @@ globalThis.studioUI = (() => {
     if (state.jobsOffline) {
       label = "工作台未响应";
       note = "浏览器无法连接本地工作台，任务列表可能已过期。请检查工作台进程和本地网络。";
+    } else if (state.colabProbe) {
+      label = state.colabProbe.kind === "diagnose" ? "诊断中" : "检测中";
     } else if (info?.queue_error) {
       label = "队列异常";
       note = "设备和节点可用。" + info.queue_error;
@@ -66,7 +68,7 @@ globalThis.studioUI = (() => {
     $("workerOpen").classList.toggle("sync-warning", !!note || !!error);
     $("workerOpen").title = note || error || info?.gpu || "设置算力地址和口令";
     $("workerLabel").textContent = label;
-    $("workerDone").classList.toggle("hidden", !info);
+    $("workerDone").classList.toggle("hidden", !info || !!state.colabProbe);
     $("workerSync").hidden = !note;
     if ($("workerSync").textContent !== note) $("workerSync").textContent = note;
     $("workerRecovery").hidden = !!state.jobsOffline || !(error || info?.queue_error || alert === "interrupted");

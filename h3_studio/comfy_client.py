@@ -21,7 +21,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import USER_AGENT, enhance_graph, sd, transfers
+from . import USER_AGENT, connection_checks, enhance_graph, sd, transfers
 from .config import checked_worker_token, load_config, normalize_url, worker_token
 from .workflows import (
     N_IMG_SAMPLER, build_enhanced_video_workflow, build_h3_image_workflow,
@@ -280,10 +280,14 @@ class ComfyClient:
 
         # A fresh request may recover a broken tunnel socket. Bound the second
         # attempt by the remaining read budget. Never replay a mutation.
+        timeout = connection_checks.checkpoint(stage, timeout)
         deadline = time.monotonic() + timeout
         for attempt in range(2):
             try:
-                return self._request_once(base, path, None, timeout, token)
+                timeout = connection_checks.checkpoint(timeout=timeout)
+                result = self._request_once(base, path, None, timeout, token)
+                connection_checks.checkpoint()
+                return result
             except (ComfyError, OSError, http.client.HTTPException, ValueError) as exc:
                 if isinstance(exc, urllib.error.HTTPError):
                     exc.close()
@@ -304,7 +308,7 @@ class ComfyClient:
         )
         try:
             with _open_worker(base, req, timeout, token) as resp:
-                raw = resp.read()
+                raw = connection_checks.read_response(resp)
                 if not raw:
                     if data is None:
                         raise http.client.IncompleteRead(raw)
@@ -325,25 +329,23 @@ class ComfyClient:
         base = self._require_url(url)
         t0 = time.time()
         token = worker_token(base) if token is None else checked_worker_token(base, token)
-        stats = self.request_json(base, "/system_stats", timeout=20, token=token)
+        stats = self.request_json(base, "/system_stats", timeout=8, token=token)
         latency_ms = int((time.time() - t0) * 1000)
         if (not isinstance(stats, dict) or not isinstance(stats.get("devices"), list)
                 or not stats["devices"] or not isinstance(stats["devices"][0], dict)):
             raise ComfyError("设备检测 · 未收到 ComfyUI 设备信息，请检查算力地址。")
         dev = stats["devices"][0]
         # A single inventory avoids sequential network round-trips per loader.
-        catalog = self.request_json(base, "/object_info", timeout=30, token=token)
+        catalog = self.request_json(base, "/object_info", timeout=16, token=token)
         if not isinstance(catalog, dict) or not catalog:
             raise ComfyError("无法读取 ComfyUI 节点清单，请检查算力地址。")
         cfg = load_config()
         capabilities = _capabilities(catalog, cfg)
-        with self._lock:
-            self._h3_image_models[base] = _resolve_h3_image_models(catalog, cfg)
 
         queue_info = {}
         queue_error = "任务队列 · 队列格式异常，请确认地址指向 ComfyUI。"
         try:
-            q = self.request_json(base, "/queue", timeout=10, token=token)
+            q = self.request_json(base, "/queue", timeout=5, token=token)
             if isinstance(q, dict) and all(isinstance(q.get(k), list) for k in ("queue_running", "queue_pending")):
                 queue_info = {"running": len(q["queue_running"]), "pending": len(q["queue_pending"])}
         except WorkerReadError as exc:
@@ -353,6 +355,9 @@ class ComfyClient:
         advice = _advice(capabilities, dev)
         if not queue_info:
             advice.append(queue_error)
+        connection_checks.checkpoint()
+        with self._lock:
+            self._h3_image_models[base] = _resolve_h3_image_models(catalog, cfg)
 
         return {
             "ok": True,
@@ -750,6 +755,7 @@ class ComfyClient:
             "api_ok": False,
             "advice": [],
         }
+        connection_checks.checkpoint("DNS 解析")
         t0 = time.monotonic()
         try:
             socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
@@ -761,10 +767,11 @@ class ComfyClient:
             return checks
 
         if parsed.scheme == "https":
+            connection_checks.checkpoint("HTTPS 握手")
             t1 = time.monotonic()
             try:
                 ctx = ssl.create_default_context()
-                with socket.create_connection((host, port), timeout=10) as raw_sock:
+                with socket.create_connection((host, port), timeout=6) as raw_sock:
                     with ctx.wrap_socket(raw_sock, server_hostname=host):
                         checks["tls_ok"] = True
                         checks["tls_ms"] = int((time.monotonic() - t1) * 1000)
@@ -775,7 +782,7 @@ class ComfyClient:
                     "建议在 Colab 使用默认 TUNNEL_PROVIDER=auto（含公网自检与自动切换），或配置免费 ngrok 固定域名（NGROK_DOMAIN）/ Cloudflare 固定隧道（USE_NAMED_TUNNEL）。"
                 )
         try:
-            stats = self.request_json(base, "/system_stats", timeout=15, token=token)
+            stats = self.request_json(base, "/system_stats", timeout=8, token=token)
             checks["api_ok"] = isinstance(stats, dict) and bool(stats.get("devices"))
         except Exception as exc:
             checks["api_error"] = str(exc)

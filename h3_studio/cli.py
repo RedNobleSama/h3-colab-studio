@@ -14,7 +14,7 @@ from typing import Any
 
 from PIL import Image
 
-from . import (__version__, action_logic, batch, cast_review, direction, drafts, enhance, jobs, lora_jobs, portable_videos, postprocess, project_package, projects,
+from . import (__version__, action_logic, batch, cast_review, connection_checks, direction, drafts, enhance, jobs, lora_jobs, portable_videos, postprocess, project_package, projects,
                performance, reference_check, rewriter, sd, sound_prompt, storyboard)
 from .comfy_client import COMFY, MONITOR
 from .config import FPS, OUTPUTS_DIR, PROJECT_ROOT, load_config, save_config
@@ -77,7 +77,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
     token = getpass.getpass("Colab 访问令牌：").strip() if args.ask_token else None
     if args.ask_token and not token:
         raise ValueError("访问令牌不能为空。")
-    info = COMFY.check_connection(url, token=token) if token else COMFY.check_connection(url)
+    info = connection_checks.run(None, "设备检测", COMFY.check_connection, url, **({"token": token} if token else {}))
     if args.save and (args.url or token) and info.get("ok"):
         patch = {"colab_url": info["url"]}
         if token:

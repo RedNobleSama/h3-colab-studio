@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from . import (action_logic, action_review, cast_review, checkpoints, clips, cut_preview, drafts, edit_drafts, edit_queue, edit_timeline, edit_usage, editing, enhance, history,
+from . import (action_logic, action_review, cast_review, checkpoints, clips, connection_checks, cut_preview, drafts, edit_drafts, edit_queue, edit_timeline, edit_usage, editing, enhance, history,
                lora_jobs, package_transfers, postprocess, presets, project_package, projects, recovery, reference_check)
 from .batch import submit_images, submit_videos, submit_views
 from .comfy_client import COMFY, MONITOR, ComfyError
@@ -278,6 +278,15 @@ class StudioHandler(BaseHTTPRequestHandler):
                 self._serve_file(target, cache="public, max-age=3600")
                 return
 
+            if path == "/api/colab/check/status":
+                check_id = urllib.parse.parse_qs(parsed.query).get("check_id", [""])[0]
+                try:
+                    label = connection_checks.stage(check_id)
+                except ValueError as exc:
+                    self._send_error(str(exc), status=400)
+                    return
+                self._send_json({"ok": True, "stage": label})
+                return
             if path == "/api/colab/sync":
                 self._send_json({"ok": True, **SYNC.snapshot()})
                 return
@@ -539,26 +548,38 @@ class StudioHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "config": public_config(cfg)})
                 return
 
-            if path == "/api/colab/check":
+            if path == "/api/colab/check/cancel":
+                cancelled = connection_checks.cancel(body.get("check_id"))
+                self._send_json({"ok": True, "cancelled": cancelled})
+                return
+
+            if path in ("/api/colab/check", "/api/colab/diagnose"):
                 started = time.monotonic_ns()
                 url = _request_url(body)
                 token = body.get("colab_token", "")
                 if not isinstance(token, str):
                     raise ValueError("Colab 访问令牌应为文本。")
                 token = token.strip()
-                if token:
-                    info = COMFY.check_connection(url, token="" if token == "__CLEAR__" else token)
-                else:
-                    info = COMFY.check_connection(url)
+                options = {"token": "" if token == "__CLEAR__" else token} if token else {}
+                check_id = body.get("check_id")
+                if path == "/api/colab/diagnose":
+                    report = connection_checks.run(check_id, "DNS 解析", COMFY.diagnose_network, url, **options)
+                    self._send_json({"ok": True, "report": report})
+                    return
+                info = connection_checks.run(check_id, "设备检测", COMFY.check_connection, url, **options)
                 if body.get("save") and info.get("ok"):
                     patch = {"colab_url": info["url"]}
                     if token:
                         patch["colab_token"] = token
                     with STORAGE_LOCK:
                         saved = _save_config(patch, started=started)
-                        if saved["colab_url"] == info["url"] and started == _last_url_update:
+                        if started != _last_url_update:
+                            if check_id:
+                                raise connection_checks.CheckError("连接设置已更新，已忽略较早的检测结果。", 409)
+                            info = dict(info, stale=True)
+                        elif saved["colab_url"] == info["url"]:
                             SYNC.reset()
-                    if info.get("queue") and saved.get("colab_url") == info["url"]:
+                    if info.get("queue") and not info.get("stale") and saved.get("colab_url") == info["url"]:
                         wake_reconnected(info["url"])
                 self._send_json(info)
                 return
@@ -566,16 +587,6 @@ class StudioHandler(BaseHTTPRequestHandler):
             if path == "/api/colab/free":
                 COMFY.free_memory(_request_url(body))
                 self._send_json({"ok": True})
-                return
-
-            if path == "/api/colab/diagnose":
-                url = _request_url(body)
-                token = body.get("colab_token", "")
-                if not isinstance(token, str):
-                    raise ValueError("Colab 访问令牌应为文本。")
-                token = token.strip()
-                report = COMFY.diagnose_network(url, token="" if token == "__CLEAR__" else (token or None))
-                self._send_json({"ok": True, "report": report})
                 return
 
             if path == "/api/rewriter/test":
@@ -736,6 +747,8 @@ class StudioHandler(BaseHTTPRequestHandler):
             self._send_error("未知接口", status=404)
         except ValueError as exc:
             self._request_failed(exc, status=400)
+        except connection_checks.CheckError as exc:
+            self._request_failed(exc, status=exc.status)
         except ComfyError as exc:
             self._request_failed(exc, status=502)
         except Exception as exc:

@@ -46,6 +46,14 @@ textarea::placeholder, input::placeholder { color: #8396a4; }
 .worker-open.sync-warning { background: #30271c; color: #ffda98; border-color: #745633; }
 .status-dot.warn { background: #f5bb65; box-shadow: 0 0 0 3px #f5bb651c; }
 .worker-sync, .sync-delay { background: #30271c; color: #ffda98; padding: 9px 12px; border-radius: 8px; line-height: 1.6; }
+#workerDialog[open] { display: flex; flex-direction: column; max-height: 92dvh; }
+#workerDialog .help-body { overflow-y: auto; }
+#colabCheckRow:not([hidden]) {
+  display: flex; align-items: center; flex: 1 0 100%; gap: 8px; font-size: 13px;
+  color: var(--primary); border-bottom: 1px solid var(--border); padding-bottom: 9px;
+}
+#colabCheckClock { color: var(--muted); font-variant-numeric: tabular-nums; margin-right: auto; }
+#networkReport { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--inset); border-radius: 8px; padding: 12px; line-height: 1.6; font-size: 13px; }
 .sync-timing { font-variant-numeric: tabular-nums; line-height: 1.55; }
 #workerRecovery { line-height: 1.65; overflow-wrap: anywhere; }
 #workerRecovery summary { cursor: pointer; color: var(--accent); }
