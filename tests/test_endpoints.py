@@ -119,7 +119,10 @@ class TestStudioEndpoints(StudioTestCase):
             finally:
                 release.set()
                 finished.wait(1)
-        self.assertEqual(paths, ["/system_stats", "/object_info"])
+        self.assertEqual(paths[0], "/system_stats")
+        self.assertTrue(paths[1].startswith("/object_info/"))
+        self.assertTrue(all(path.startswith("/object_info/") for path in paths[1:]))
+        self.assertNotIn("/object_info", paths)
         self.assertEqual(config.load_config()["colab_url"], OLD)
         self.assertFalse(config.worker_token(NEW))
 
@@ -263,7 +266,16 @@ class TestWorkerClient(StudioTestCase):
         video_unet = next(n["inputs"]["unet_name"] for n in graph.values() if n["class_type"] == "UNETLoader")
         catalog["UNETLoader"]["input"]["required"]["unet_name"] = ["COMBO", {"options": [video_unet]}]
         stats = {"devices": [{"name": "Fake GPU"}]}
-        with patch.object(COMFY, "request_json", side_effect=[stats, catalog, {}] * 4):
+
+        def route(url, path, **kwargs):
+            if path == "/system_stats":
+                return stats
+            if path.startswith("/object_info/"):
+                name = path.rsplit("/", 1)[-1]
+                return {name: catalog[name]} if name in catalog else {}
+            return {}
+
+        with patch.object(COMFY, "request_json", side_effect=route):
             self.assertTrue(COMFY.check_connection(NEW)["capabilities"]["motion_context"])
             required = catalog["MiniMaxH3MotionContext"]["input"]["required"]
             required["hold"] = [["masked"]]
@@ -295,7 +307,16 @@ class TestWorkerClient(StudioTestCase):
             "LoadImage": {"input": {"required": {}}},
         }
         stats = {"devices": [{"name": "A100"}]}
-        with patch.object(COMFY, "request_json", side_effect=[stats, h3_nodes, {}]):
+
+        def route(url, path, **kwargs):
+            if path == "/system_stats":
+                return stats
+            if path.startswith("/object_info/"):
+                name = path.rsplit("/", 1)[-1]
+                return {name: h3_nodes[name]} if name in h3_nodes else {}
+            return {}
+
+        with patch.object(COMFY, "request_json", side_effect=route):
             caps = COMFY.check_connection(NEW)["capabilities"]
         self.assertTrue(caps["h3_image"])
         self.assertEqual(caps["h3_image_unet"], "minimax_h3_image_pruned_int8_convrot.safetensors")

@@ -5,6 +5,7 @@ import base64
 import copy
 import hashlib
 import http.client
+import concurrent.futures
 import json
 import mimetypes
 import os
@@ -218,8 +219,7 @@ def _resolve_h3_image_models(catalog: dict[str, Any], cfg: dict[str, Any]) -> tu
     return unet, clip
 
 
-def _capabilities(catalog: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
-    """Compare the default workflows against ComfyUI's installed nodes and model choices."""
+def _base_graphs(cfg: dict[str, Any]):
     size = (960, 544)
     lite, *_ = build_lite_video_workflow("", "Ref2VA", {}, seconds=10, size=size, seed=0)
     enhanced, *_ = build_enhanced_video_workflow(cfg, "", "Ref2VA", {}, seconds=10, size=size, seed=0)
@@ -227,14 +227,34 @@ def _capabilities(catalog: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any
     motion, *_ = build_enhanced_video_workflow(
         cfg, "", "Ref2VA", {"image": [ref]}, seconds=10, size=size, seed=0, extend_tail_remote="tail.mp4"
     )
-    h3_unet, h3_clip = _resolve_h3_image_models(catalog, cfg)
-    h3_img, _ = build_h3_image_workflow(
-        cfg, "", (1024, 1024), [ref], seed=0, unet_name=h3_unet, clip_name=h3_clip
-    )
-    checkpoints = _sd_checkpoints(catalog)
     options = sd.options({"engine": "sdxl"}, has_image=True)
     sd_graph, _ = build_sd_image_workflow("", (1024, 1024), options, source_image="frame.png", seed=0)
     sd_graph["empty"] = {"class_type": "EmptyLatentImage", "inputs": {}}
+    return lite, enhanced, motion, sd_graph
+
+
+def _required_node_types(cfg: dict[str, Any]) -> list[str]:
+    """Node classes inspected by the capability check; never fetch the full inventory."""
+    graphs = _base_graphs(cfg)
+    h3_img, _ = build_h3_image_workflow(
+        cfg, "", (1024, 1024), [{"remote_name": "frame.png"}], seed=0,
+        unet_name=cfg["h3_image"]["unet"], clip_name=cfg["h3_image"]["clip"],
+    )
+    names = {node["class_type"] for graph in (*graphs, h3_img) for node in graph.values()}
+    names.update(enhance_graph.required_node_types())
+    names.update(("CheckpointLoaderSimple", "LoraLoader", "MiniMaxH3AddGuide"))
+    return sorted(names)
+
+
+def _capabilities(catalog: dict[str, Any], cfg: dict[str, Any], base_graphs=None) -> dict[str, Any]:
+    """Compare the default workflows against ComfyUI's installed nodes and model choices."""
+    lite, enhanced, motion, sd_graph = base_graphs or _base_graphs(cfg)
+    h3_unet, h3_clip = _resolve_h3_image_models(catalog, cfg)
+    h3_img, _ = build_h3_image_workflow(
+        cfg, "", (1024, 1024), [{"remote_name": "frame.png"}], seed=0,
+        unet_name=h3_unet, clip_name=h3_clip
+    )
+    checkpoints = _sd_checkpoints(catalog)
 
     # The core badge represents shared video weights, not Lite-only sampler nodes.
     core = {key: node for key, node in lite.items() if node["class_type"] in {"UNETLoader", "VAELoader", "CLIPLoader"}}
@@ -324,6 +344,65 @@ class ComfyClient:
                 raise
             raise ComfyError(f"无法连接 Colab ComfyUI（{base}）：{exc.reason}") from exc
 
+    def _fetch_node_info(self, base: str, name: str, token: str | None):
+        try:
+            payload = self.request_json(
+                base, "/object_info/" + urllib.parse.quote(name, safe=""), timeout=10, token=token
+            )
+        except WorkerReadError as exc:
+            if exc.status == 404:
+                return None
+            raise
+        if isinstance(payload, dict) and isinstance(payload.get(name), dict):
+            return payload[name]
+        return None
+
+    def _fetch_catalog(self, base: str, cfg: dict[str, Any], *, token: str | None) -> dict[str, Any]:
+        """Probe only the node classes the capability check inspects.
+
+        A full /object_info payload takes seconds to trickle through slow free tunnels and times
+        out the pairing check. Per-node payloads stay small and run concurrently under the shared
+        connection-check deadline.
+        """
+        types = _required_node_types(cfg)
+        catalog: dict[str, Any] = {}
+
+        def fetch(name):
+            with connection_checks.follow():
+                return self._fetch_node_info(base, name, token)
+
+        error: Exception | None = None
+        connection_checks.checkpoint("节点清单")
+        pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(10, max(1, len(types))), thread_name_prefix="h3-node-info"
+        )
+        futures = {pool.submit(fetch, name): name for name in types}
+        try:
+            pending = set(futures)
+            while pending:
+                left = connection_checks.checkpoint("节点清单", timeout=1.0)
+                done, pending = concurrent.futures.wait(
+                    pending, timeout=max(0.02, left), return_when=concurrent.futures.FIRST_COMPLETED
+                )
+                for future in done:
+                    try:
+                        info = future.result()
+                    except Exception as exc:
+                        if error is None:
+                            error = exc
+                        continue
+                    if isinstance(info, dict):
+                        catalog[futures[future]] = info
+                if error is not None:
+                    break
+            if error is not None:
+                raise error
+        finally:
+            for future in futures:
+                future.cancel()
+            pool.shutdown(wait=False, cancel_futures=True)
+        return catalog
+
     def check_connection(self, url: str, *, token: str | None = None) -> dict[str, Any]:
         """Verify reachability, GPU VRAM, and installed H3 enhanced / MiniMax-H3-Image capabilities."""
         base = self._require_url(url)
@@ -335,11 +414,10 @@ class ComfyClient:
                 or not stats["devices"] or not isinstance(stats["devices"][0], dict)):
             raise ComfyError("设备检测 · 未收到 ComfyUI 设备信息，请检查算力地址。")
         dev = stats["devices"][0]
-        # A single inventory avoids sequential network round-trips per loader.
-        catalog = self.request_json(base, "/object_info", timeout=16, token=token)
-        if not isinstance(catalog, dict) or not catalog:
-            raise ComfyError("无法读取 ComfyUI 节点清单，请检查算力地址。")
         cfg = load_config()
+        catalog = self._fetch_catalog(base, cfg, token=token)
+        if not catalog:
+            raise ComfyError("无法读取 ComfyUI 节点清单，请检查算力地址。")
         capabilities = _capabilities(catalog, cfg)
 
         queue_info = {}

@@ -6,6 +6,7 @@ import re
 import threading
 import time
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 TIMEOUT = 22.0
@@ -66,6 +67,20 @@ def cancel(check_id):
             if len(_cancelled) > 256:
                 _cancelled.popitem(last=False)
         return bool(check)
+
+
+@contextmanager
+def follow():
+    """Share the caller's deadline and cancellation with one helper thread."""
+    check = getattr(_local, "check", None)
+    if check is None:
+        yield
+        return
+    _local.check = check
+    try:
+        yield
+    finally:
+        del _local.check
 
 
 def checkpoint(label=None, timeout=None):

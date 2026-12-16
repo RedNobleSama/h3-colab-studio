@@ -67,15 +67,50 @@ class ReadRetries(StudioTestCase):
         self.sleep.assert_not_called()
 
     def test_recover_node_inventory_and_report_queue_failure_separately(self):
-        self._open_worker.side_effect = [
-            response({"devices": [{"name": "test"}]}), tls(), response({"node": {}}), tls(), tls()]
+        attempts = {}
+
+        def open_worker(base, request, timeout, token=None):
+            path = request.full_url[len(URL):]
+            attempts[path] = attempts.get(path, 0) + 1
+            if path == "/system_stats":
+                return response({"devices": [{"name": "test"}]})
+            if path.startswith("/object_info/"):
+                name = path.rsplit("/", 1)[-1]
+                if name == "UNETLoader" and attempts[path] == 1:
+                    raise tls()
+                return response({name: {}})
+            if path == "/queue":
+                raise tls()
+            raise AssertionError(path)
+
+        self._open_worker.side_effect = open_worker
         result = COMFY.check_connection(URL)
         self.assertEqual(result["gpu"], "test")
         self.assertIn("任务队列", result["queue_error"])
         self.assertIn("TLS EOF", result["queue_error"])
+        self.assertEqual(attempts["/object_info/UNETLoader"], 2)
+        self.assertEqual(attempts["/queue"], 2)
+        self.assertNotIn("/object_info", attempts)
         self.assertNotIn("private", str(result))
         self.assertFalse(result["queue"])
-        self.assertEqual(self._open_worker.call_count, 5)
+
+    def test_missing_node_404_is_reported_as_missing_not_as_check_failure(self):
+        def open_worker(base, request, timeout, token=None):
+            path = request.full_url[len(URL):]
+            if path == "/system_stats":
+                return response({"devices": [{"name": "test"}]})
+            name = path.rsplit("/", 1)[-1]
+            if path.startswith("/object_info/") and name == "UNETLoader":
+                raise urllib.error.HTTPError(URL + path, 404, "missing", {}, io.BytesIO(b""))
+            if path.startswith("/object_info/"):
+                return response({name: {}})
+            return response({"queue_pending": [], "queue_running": []})
+
+        self._open_worker.side_effect = open_worker
+        result = COMFY.check_connection(URL)
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["capabilities"]["core_h3"])
+        self.assertTrue(any("/object_info/" in c.args[1].full_url for c in self._open_worker.call_args_list))
 
     def test_unknown_endpoint_is_redacted_but_never_replayed(self):
         self._open_worker.side_effect = tls()

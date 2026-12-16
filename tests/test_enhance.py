@@ -23,7 +23,7 @@ from tests.test_sd_workflow import LocalComfyHandler, local_worker
 class EnhancementWorker(LocalComfyHandler):
     def do_GET(self):
         path = urlparse(self.path).path
-        if path == "/object_info":
+        if path == "/object_info" or path.startswith("/object_info/"):
             self.respond(self.server.catalog)
         elif path.startswith("/history/"):
             pid = path.split("/")[-1]

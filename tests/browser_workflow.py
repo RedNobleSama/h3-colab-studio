@@ -100,7 +100,7 @@ class BrowserWorkflow(unittest.TestCase):
         release = threading.Event()
         class SlowWorker(fixture.LocalVideoHandler):
             def do_GET(self):
-                if self.path == "/object_info" and self.server.stall:
+                if self.path.startswith("/object_info") and self.server.stall:
                     self.server.stall = False
                     release.wait(20)
                 super().do_GET()

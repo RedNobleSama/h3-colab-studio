@@ -77,6 +77,16 @@ def _choices(spec: Any) -> list:
     return []
 
 
+def required_node_types() -> set[str]:
+    """Node classes inspected by missing_features, for per-node inventory probes."""
+    names: set[str] = set()
+    for feature, native in _NATIVE.items():
+        names.update(native)
+        flags = {key: key == feature for key in _NATIVE}
+        names.update(node["class_type"] for node in build_workflow("check.mp4", **flags).values())
+    return names
+
+
 def missing_features(catalog: dict[str, Any]) -> dict[str, list[str]]:
     """Return per-feature deficits, including nodes, incompatible inputs and weights."""
     deficits = {}
